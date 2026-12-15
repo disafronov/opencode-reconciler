@@ -107,7 +107,7 @@ function runShell(script, env, files, apiHandler, gitHandler) {
       const payload = dataIndex === -1 ? undefined : JSON.parse(args[dataIndex + 1]);
       calls.push({ method, endpoint, payload });
       const result = apiHandler(method, endpoint, payload);
-      return result === undefined || result === null ? "" : JSON.stringify(result);
+      return typeof result === "string" ? result : result === undefined || result === null ? "" : JSON.stringify(result);
     }
   };
   const sandbox = {
@@ -376,136 +376,173 @@ test("runner retries a one-off report on a healthy pass", () => {
 // Nudger
 // ---------------------------------------------------------------------------
 
-function nudgerApi(overrides = {}) {
+const NUDGER_ID = "ses_github_owner_repo_issue_1_deadbeef";
+const NUDGER_ENDPOINT = "/api/session/" + NUDGER_ID;
+const NUDGER_TIME = { created: 1, busy: 2, idle: 3, updated: 3 };
+function nudgerApi(overrides = {}, state = {}) {
+  const session = { id: NUDGER_ID, title: "owner/repo#1: work", time: NUDGER_TIME, outcome: "succeeded", ...state.session };
+  const messages = state.messages || [
+    { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 3 } },
+    { id: "msg_answer", type: "assistant", time: { created: 2, completed: 3 }, content: [{ type: "text", text: "still working" }] },
+    { id: "msg_task", type: "user", text: "do work", time: { created: 1 } }
+  ];
   const defaults = {
     "get /api/session/active": () => ({ data: {} }),
-    "get /api/session": () => ({
-      data: [{ id: "ses_ticket", title: "owner/repo#1: work", time: { updated: Date.now() } }]
-    }),
-    "get /api/session/ses_ticket/message?limit=20&order=desc": () => ({
-      data: [{ type: "assistant", content: [{ type: "text", text: "still working" }] }]
-    }),
-    "post /api/session/ses_ticket/prompt": () => {
-      throw new Error("nudge delivery failed");
-    },
+    "get /api/session?limit=100&order=asc": () => ({ data: [session], cursor: { next: null } }),
+    ["get " + NUDGER_ENDPOINT]: () => ({ data: session }),
+    ["get " + NUDGER_ENDPOINT + "/inbox"]: () => ({ data: [] }),
+    ["get " + NUDGER_ENDPOINT + "/message?limit=100&order=desc"]: () => ({ data: messages, cursor: { next: null } }),
+    ["post " + NUDGER_ENDPOINT + "/prompt"]: () => { throw new Error("nudge delivery failed"); },
     "post /api/session/ses_system/prompt": () => null
   };
   return (method, endpoint, payload) => {
-    const key = method + " " + endpoint;
-    if (overrides[key]) return overrides[key](payload);
-    if (defaults[key]) return defaults[key](payload);
-    return null;
+    const fn = overrides[method + " " + endpoint] || defaults[method + " " + endpoint];
+    if (!fn) throw new Error("unexpected API " + method + " " + endpoint);
+    return fn(payload);
   };
 }
-
-test("nudger reports a nudge that could not be delivered", () => {
+function runNudger(files, handler, env = {}) {
+  return runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), {...NUDGER_ENV, ...env}, files, handler);
+}
+function recoveryCalls(calls) {
+  return calls.filter(c => c.method === "post" && c.endpoint === NUDGER_ENDPOINT + "/prompt");
+}
+test("nudger reports failed delivery and retries the same durable prompt ID", () => {
   const files = new Map();
-  const { calls } = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, nudgerApi());
-
-  const prompts = reportPrompts(calls);
-  assert.equal(prompts.length, 1);
-  assert.match(prompts[0].payload.text, /nudger automation failure:/);
-  assert.match(prompts[0].payload.text, /nudge ses_ticket/);
-  assert.match(prompts[0].payload.text, /nudge delivery failed/);
-});
-
-test("nudger reports each distinct failure independently", () => {
-  const files = new Map();
-  const api = nudgerApi({
-    "get /api/session": () => ({
-      data: [
-        { id: "ses_ticket_a", title: "owner/repo#1: a", time: { updated: Date.now() } },
-        { id: "ses_ticket_b", title: "owner/repo#2: b", time: { updated: Date.now() } }
-      ]
-    }),
-    "get /api/session/ses_ticket_a/message?limit=20&order=desc": () => ({
-      data: [{ type: "assistant", content: [{ type: "text", text: "still working" }] }]
-    }),
-    "get /api/session/ses_ticket_b/message?limit=20&order=desc": () => ({
-      data: [{ type: "assistant", content: [{ type: "text", text: "still working" }] }]
-    }),
-    "post /api/session/ses_ticket_a/prompt": () => {
-      throw new Error("delivery a failed");
-    },
-    "post /api/session/ses_ticket_b/prompt": () => {
-      throw new Error("delivery b failed");
-    }
-  });
-  const { calls } = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, api);
-
-  const prompts = reportPrompts(calls);
-  assert.equal(prompts.length, 2, "one notification per distinct failure");
-  assert.ok(prompts.some((prompt) => /ses_ticket_a/.test(prompt.payload.text)));
-  assert.ok(prompts.some((prompt) => /ses_ticket_b/.test(prompt.payload.text)));
-});
-
-test("nudger deduplicates an unchanged failure across passes", () => {
-  const files = new Map();
-  const first = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, nudgerApi());
+  const first = runNudger(files, nudgerApi());
   assert.equal(reportPrompts(first.calls).length, 1);
-
-  const second = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, nudgerApi());
+  assert.match(reportPrompts(first.calls)[0].payload.text, /nudge delivery failed/);
+  const second = runNudger(files, nudgerApi());
   assert.equal(reportPrompts(second.calls).length, 0);
+  assert.equal(recoveryCalls(first.calls)[0].payload.id, recoveryCalls(second.calls)[0].payload.id);
 });
-
-test("nudger retries a report whose delivery failed without a prompt storm", () => {
+test("nudger retries undelivered system reports", () => {
   const files = new Map();
-  const failing = nudgerApi({
-    "post /api/session/ses_system/prompt": () => {
-      throw new Error("delivery down");
-    }
-  });
-
-  const first = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, failing);
-  assert.equal(reportPrompts(first.calls).length, 1, "the failed nudge delivery is reported once");
-  const queued = JSON.parse(files.get("/state/nudger-reports.json"));
-  assert.deepEqual(queued.notified, {});
-  assert.equal(Object.keys(queued.pending).length, 1);
-
-  const second = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, nudgerApi());
-  assert.equal(reportPrompts(second.calls).length, 1);
-  const recorded = JSON.parse(files.get("/state/nudger-reports.json"));
-  assert.deepEqual(recorded.pending, {});
-  assert.equal(Object.keys(recorded.notified).length, 1);
-});
-
-test("nudger retries a one-off report on a healthy pass", () => {
-  const files = new Map();
-  const failing = nudgerApi({
-    "post /api/session/ses_system/prompt": () => {
-      throw new Error("delivery down");
-    }
-  });
-
-  const first = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, failing);
+  const first = runNudger(files, nudgerApi({"post /api/session/ses_system/prompt": () => {throw new Error("delivery down");}}));
   assert.equal(reportPrompts(first.calls).length, 1);
-
-  // A concluded session means the nudge failure does not recur, yet its
-  // undelivered report is retried.
-  const concluded = () =>
-    nudgerApi({
-      "get /api/session/ses_ticket/message?limit=20&order=desc": () => ({
-        data: [{ type: "assistant", content: [{ type: "text", text: "already concluded" }] }]
-      })
-    });
-  const second = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, concluded());
+  assert.equal(Object.keys(JSON.parse(files.get("/state/nudger-reports.json")).pending).length, 1);
+  const second = runNudger(files, nudgerApi());
   assert.equal(reportPrompts(second.calls).length, 1);
-  const recorded = JSON.parse(files.get("/state/nudger-reports.json"));
-  assert.deepEqual(recorded.pending, {});
-  assert.equal(Object.keys(recorded.notified).length, 1);
-
-  const third = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, concluded());
-  assert.equal(reportPrompts(third.calls).length, 0, "the delivered report is not repeated");
+  assert.equal(reportPrompts(runNudger(files, nudgerApi()).calls).length, 0);
+});
+test("nudger skips only an exact standalone marker with successful idle", () => {
+  for (const [reply, expected] of [["[DISPATCH:COMPLETED]",0],["done\n[DISPATCH:COMPLETED]",1],["[DISPATCH:COMPLETED]\n[DISPATCH:COMPLETED]",1],["",1]]) {
+    const messages = [
+      {type:"idle",outcome:"succeeded"},
+      {type:"assistant",time:{completed:3},content:[{type:"text",text:reply}]},
+      {type:"user",id:"msg_task",text:"task"}
+    ];
+    assert.equal(recoveryCalls(runNudger(new Map(),nudgerApi({}, {messages})).calls).length,expected);
+  }
+});
+test("nudger persists exhaustion, reports once, and resets on a new task", () => {
+  const files = new Map();
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
+  const env = {NUDGER_MAX_RECOVERY_PROMPTS:"2"};
+  for (let i=0;i<2;i++) {
+    const result=runNudger(files,nudgerApi(accept),env);
+    assert.equal(recoveryCalls(result.calls).length,1);
+    assert.equal(reportPrompts(result.calls).length,0);
+  }
+  const third=runNudger(files,nudgerApi(accept),env);
+  assert.equal(recoveryCalls(third.calls).length,0);
+  assert.equal(reportPrompts(third.calls).length,1);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID].status,"exhausted");
+  const fourth=runNudger(files,nudgerApi(accept),env);
+  assert.equal(recoveryCalls(fourth.calls).length,0);
+  assert.equal(reportPrompts(fourth.calls).length,0);
+  const messages=[{type:"idle",outcome:"succeeded"},{type:"assistant",time:{completed:3},content:[{type:"text",text:"work"}]},{type:"user",id:"msg_new"}];
+  assert.equal(recoveryCalls(runNudger(files,nudgerApi(accept,{messages}),env).calls).length,1);
+});
+test("nudger zero limit and invalid limit", () => {
+  const zero=runNudger(new Map(),nudgerApi(),{NUDGER_MAX_RECOVERY_PROMPTS:"0"});
+  assert.equal(recoveryCalls(zero.calls).length,0);
+  assert.equal(reportPrompts(zero.calls).length,1);
+  const invalid=runNudger(new Map(),nudgerApi(),{NUDGER_MAX_RECOVERY_PROMPTS:"-1"});
+  assert.match(reportPrompts(invalid.calls)[0].payload.text,/invalid NUDGER_MAX_RECOVERY_PROMPTS/);
+});
+test("nudger reports corrupt ledger", () => {
+  const result=runNudger(new Map([["/state/nudger.json","not json"]]),nudgerApi());
+  assert.match(reportPrompts(result.calls)[0].payload.text,/ledger corrupt/);
 });
 
-test("nudger reports a corrupt ledger instead of silently skipping", () => {
-  const files = new Map([["/state/nudger.json", "not json"]]);
-  const { calls } = runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), NUDGER_ENV, files, nudgerApi());
 
-  const prompts = reportPrompts(calls);
-  assert.equal(prompts.length, 1);
-  assert.match(prompts[0].payload.text, /nudger pass/);
-  assert.match(prompts[0].payload.text, /ledger corrupt/);
+function executionLog(reason) {
+  return [
+    {type:"session.execution.started"},
+    {type:"session.execution.interrupted",data:{reason}},
+    {type:"log.synced"}
+  ].map(event => "data: " + JSON.stringify(event) + "\n\n").join("");
+}
+const NUDGER_LOG = "/api/experimental/session/" + NUDGER_ID + "/log?follow=false";
+test("nudger investigates shutdown and resumes via a prompt if no native input exists", () => {
+  const result = runNudger(new Map(), nudgerApi({
+    ["get " + NUDGER_LOG]: () => executionLog("shutdown"),
+    ["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})
+  }, {session:{outcome:"interrupted",time:{...NUDGER_TIME,busy:4}}}));
+  assert.equal(recoveryCalls(result.calls).length,1);
+});
+test("nudger never resumes explicit user interruption", () => {
+  const result = runNudger(new Map(), nudgerApi({
+    ["get " + NUDGER_LOG]: () => executionLog("user")
+  }, {session:{outcome:"interrupted"}}));
+  assert.equal(recoveryCalls(result.calls).length,0);
+  assert.equal(reportPrompts(result.calls).length,0);
+});
+test("nudger wakes existing inbox input before sending a new prompt", () => {
+  const files=new Map();
+  const handler=nudgerApi({
+    ["get " + NUDGER_ENDPOINT + "/inbox"]: () => ({data:[{id:"msg_pending",type:"user",payload:{text:"new task"}}]}),
+    ["patch " + NUDGER_ENDPOINT + "/inbox/msg_pending"]: p => {assert.equal(p.delivery,"steer");}
+  });
+  const first=runNudger(files,handler);
+  assert.equal(first.calls.filter(c=>c.method==="patch").length,1);
+  assert.equal(recoveryCalls(first.calls).length,0);
+  const second=runNudger(files,handler);
+  assert.equal(second.calls.filter(c=>c.method==="patch").length,0);
+  assert.equal(recoveryCalls(second.calls).length,0);
+  assert.equal(reportPrompts(second.calls).length,1);
+});
+test("nudger reconciles accepted recovery after crash without duplicate prompt", () => {
+  const files=new Map();
+  const first=runNudger(files,nudgerApi());
+  const id=recoveryCalls(first.calls)[0].payload.id;
+  const messages=[
+    {type:"idle",outcome:"succeeded"},
+    {type:"assistant",time:{completed:3},content:[{type:"text",text:"not done"}]},
+    {type:"user",id,metadata:{nudgerRecovery:true}},
+    {type:"user",id:"msg_task"}
+  ];
+  const second=runNudger(files,nudgerApi({}, {messages}),{NUDGER_MAX_RECOVERY_PROMPTS:"1"});
+  assert.equal(recoveryCalls(second.calls).length,0);
+  assert.equal(reportPrompts(second.calls).length,1);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID].recoveryPrompts,1);
+});
+test("nudger does not accept a marker after failed execution", () => {
+  const messages=[
+    {type:"idle",outcome:"failed"},
+    {type:"assistant",time:{completed:3},content:[{type:"text",text:"[DISPATCH:COMPLETED]"}]},
+    {type:"user",id:"msg_task"}
+  ];
+  const result=runNudger(new Map(),nudgerApi({}, {messages,session:{outcome:"failed"}}));
+  assert.equal(recoveryCalls(result.calls).length,1);
+});
+test("nudger does not act on a session that became active during inspection", () => {
+  let reads=0;
+  const result=runNudger(new Map(),nudgerApi({
+    "get /api/session/active":()=>({data:++reads===1?{}:{[NUDGER_ID]:true}})
+  }));
+  assert.equal(recoveryCalls(result.calls).length,0);
+  assert.equal(reportPrompts(result.calls).length,0);
+});
+test("nudger does not accept a stale marker preceding a newer prompt", () => {
+  const messages=[
+    {type:"idle",outcome:"succeeded"},
+    {type:"user",id:"msg_recovery",metadata:{nudgerRecovery:true}},
+    {type:"assistant",time:{completed:3},content:[{type:"text",text:"[DISPATCH:COMPLETED]"}]},
+    {type:"user",id:"msg_task"}
+  ];
+  assert.equal(recoveryCalls(runNudger(new Map(),nudgerApi({}, {messages})).calls).length,1);
 });
 
 // ---------------------------------------------------------------------------

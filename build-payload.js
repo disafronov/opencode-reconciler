@@ -62,7 +62,12 @@ console.log("poller-github.automation.json written");
 // embedded in the command, so they need no file at runtime. One role per
 // automation: the nudger only nudges, the cleaner only cleans.
 function shellPayload(name, source, interval, heredoc, libs) {
-  const program = bundle(libs || [], fs.readFileSync(path.join(here, source), "utf8"));
+  let body = fs.readFileSync(path.join(here, source), "utf8");
+  if (name === "nudger") {
+    body = body.replace(/\/\* NUDGER_TEXT:(recovery|exhausted) \*\/ null/g, (_, name) =>
+      JSON.stringify(fs.readFileSync(path.join(here, "nudger", name + ".txt"), "utf8").trimEnd()));
+  }
+  const program = bundle(libs || [], body);
   return {
     name,
     trigger: { type: "every", every: interval },
