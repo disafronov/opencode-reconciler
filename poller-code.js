@@ -54,22 +54,25 @@ function canStartRead(calls) {
 // instead of classifying it from a partial view.
 const WORK_DEFERRED = { deferred: true };
 
-// Rules every queued session gets. Only dispatch-specific rules: workspace
-// layout, git identity, branching and sign-off already come from AGENTS.md
-// and rules/.
-const ITEM_RULES = [
-  "Dispatch rules:",
-  "- Isolation: you should already be in a dedicated git worktree. If you are not (a fallback happened), create one immediately with tools.opencode.worktree_create and move there before any edit. Never edit another session's checkout or the shared main checkout.",
-  "- Assignment policy: GitHub does not expose who assigned you. If disafronov opened the item or asked in the thread, just do it. If someone else assigned you and he has not asked, do NOT start: post one short comment mentioning @disafronov asking whether to take it, then stop.",
-  "- Check first for existing branches, open PRs and recent comments; if the work is already in progress or done, report the status and stop.",
-  "- Completion contract: an item is done only with a verifiable result - a pushed branch with an open PR (link it in the thread), a submitted review, or an answered thread. Verify it yourself (clean tree, nothing unpushed, the PR is open) before reporting success. If you stop earlier, say exactly what blocks you and ask a precise question in the thread.",
-  "- Report the result in the GitHub thread."
-].join("\n");
+// Only GitHub policy belongs here. Runner supplies the execution contract.
+const GITHUB_INSTRUCTIONS = /* POLLER_TEXT:instructions */ null;
 
-// The text a session receives for one queued item.
 function itemText(entry) {
   return "- [" + entry.kind + "] " + entry.title + " (" + entry.repo + "): " + entry.url +
-    (entry.author ? " [opened by " + entry.author + "]" : "") + "\n\n" + ITEM_RULES;
+    (entry.author ? " [opened by " + entry.author + "]" : "") + "\n\n" + GITHUB_INSTRUCTIONS;
+}
+
+// The v1 queue contained only generated GitHub item prompts. Rebuild those
+// prompts on the producer side, without changing the identity, stamp or event.
+function versionEntry(entry) {
+  if (!entry || entry.contractVersion === 2) return entry;
+  const migrated = {
+    ...entry,
+    contractVersion: 2,
+    ticketType: /\/pull\/\d+/.test(entry.url || "") || /^PR\b/.test(entry.kind || "") ? "pr" : "issue"
+  };
+  migrated.text = itemText(migrated);
+  return migrated;
 }
 
 function repoOf(item) {
@@ -510,7 +513,8 @@ const baseState = state && typeof state === "object" ? state : null;
 // seed - checking individual fields would silently forget new ones (the
 // notification cursor was lost that way).
 const hasPersistedState = !!baseState && Object.keys(baseState).length > 0;
-const previous = (hasPersistedState ? baseState : seed) || { seen: {}, reviewEpoch: {}, pending: [], lastError: null };
+const previousState = (hasPersistedState ? baseState : seed) || { seen: {}, reviewEpoch: {}, pending: [], lastError: null };
+const previous = { ...previousState, pending: (previousState.pending || []).map(versionEntry) };
 
 // Invitations are an independent phase: run them before the search so an
 // early search failure can never skip them, and carry their outcome into the
@@ -649,8 +653,7 @@ async function trackItem(item, kind) {
       ? "/srv"
       : "/srv/github.com/" + repo
   };
-  entry.text = itemText(entry);
-  pendingByKey[key] = entry;
+  pendingByKey[key] = versionEntry(entry);
   console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
   return "queued";
 }
@@ -828,7 +831,7 @@ for (const item of reviews) {
   reviewEpoch[key] = true;
   if ((previous.reviewEpoch || {})[key]) continue;
   const repo = repoOf(item);
-  pendingByKey[key] = {
+  pendingByKey[key] = versionEntry({
     key,
     number: item.number,
     stamp: item.updated_at || "",
@@ -836,8 +839,10 @@ for (const item of reviews) {
     title: item.title || "",
     repo,
     kind: "PR review requested",
+    author: item.user && item.user.login ? item.user.login : "",
+    dispatch: true,
     directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0 ? "/srv" : "/srv/github.com/" + repo
-  };
+  });
 }
 
 // ---- notifications --------------------------------------------------------

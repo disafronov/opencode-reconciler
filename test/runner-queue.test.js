@@ -7,7 +7,8 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawnSync } = require("node:child_process");
+const { spawnSync, execFileSync } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
@@ -40,7 +41,12 @@ else if (method === "get" && endpoint === "/api/experimental/automation") respon
 else if (method === "get" && endpoint === "/api/session/active") response = fixture.active || {};
 else if (method === "get" && (endpoint === "/api/session" || endpoint.indexOf("/api/session?") === 0)) response = fixture.sessions || [];
 else if (method === "get" && endpoint === "/api/model/default") response = fixture.model || null;
-else if (method === "post" && endpoint === "/api/session") response = { id: fixture.newSessionId || "ses_new" };
+else if (method === "get" && endpoint.startsWith("/api/session/")) {
+  const id = endpoint.split("/").pop();
+  response = (fixture.sessions || []).find(s => s.id === id);
+  if (!response) { process.stderr.write("HTTP 404 Not Found\\n"); process.exit(1); }
+}
+else if (method === "post" && endpoint === "/api/session") response = { id: payload.id, location: payload.location };
 else if (method === "post" && endpoint.indexOf("/api/session/") === 0 && endpoint.endsWith("/prompt")) {
   if (fixture.failPrompt) {
     process.stderr.write("prompt failed\\n");
@@ -85,9 +91,16 @@ function sandbox() {
     worktreeLock: "runner-queue-" + path.basename(dir) + "-worktree"
   };
   for (const sub of [box.state, box.bin, box.workspace, box.worktrees]) fs.mkdirSync(sub);
-  // A non-empty project directory: the runner never clones into it.
+  // Real Git repository and linked worktrees; only the OpenCode API is mocked.
   fs.mkdirSync(box.work, { recursive: true });
   fs.writeFileSync(path.join(box.work, "README.md"), "demo\n");
+  const git = args => execFileSync("git", ["-C", box.work, ...args], { encoding: "utf8" });
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "Runner Test"]);
+  git(["config", "user.email", "runner@example.test"]);
+  git(["add", "."]);
+  git(["commit", "-m", "init"]);
+  git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
   fs.writeFileSync(path.join(box.bin, "opencode"), FAKE_CLI, { mode: 0o755 });
   return box;
 }
@@ -103,6 +116,8 @@ function systemSession() {
 function item(box, overrides) {
   return Object.assign({
     key: KEY,
+    contractVersion: 2,
+    ticketType: "issue",
     number: 28,
     stamp: STAMP,
     url: "https://github.com/disafronov/opencode-worker/issues/28",
@@ -119,6 +134,12 @@ function item(box, overrides) {
 
 // Poller state with one pending item from the maintainer. `seen` deliberately
 // describes a newer bot event in some tests: the runner must not use it.
+function workerId(entry, poller = "poller-github") {
+  const service = poller.replace(/^poller-/, "").replace(/[^A-Za-z0-9]+/g, "_");
+  const repo = entry.repo.replace(/[^A-Za-z0-9]+/g, "_");
+  const digest = crypto.createHash("sha1").update([poller,entry.repo,entry.ticketType,entry.number].join("|")).digest("hex").slice(0,8);
+  return ("ses_" + service + "_" + repo + "_" + entry.ticketType + "_" + entry.number + "_" + digest).toLowerCase();
+}
 function fixture(box, overrides) {
   const entry = item(box);
   return Object.assign({
@@ -196,7 +217,7 @@ test("a pending entry is delivered even when seen describes a newer bot event", 
   const result = run(box, fixture(box));
   assert.equal(result.status, 0, result.stderr);
   assert.equal(workPrompts(result).length, 1, "the queued human activity is delivered");
-  assert.equal(workPrompts(result)[0].payload.text, entry.text);
+  assert.ok(workPrompts(result)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -211,8 +232,8 @@ test("a follow-up during active work stays pending until a worker receives it", 
   // a stale and a fresh timestamp must leave the follow-up pending.
   for (const updated of [0, Date.now()]) {
     const busy = fixture(box, {
-      active: { ses_worker: true },
-      sessions: [systemSession(), { id: "ses_worker", title: entry.title, time: { updated } }]
+      active: { [workerId(entry)]: true },
+      sessions: [systemSession(), { id: workerId(entry), title: entry.title, location: {directory:box.work}, time: { updated } }]
     });
     const result = run(box, busy, { ledger });
     assert.equal(result.status, 0, result.stderr);
@@ -225,7 +246,7 @@ test("a follow-up during active work stays pending until a worker receives it", 
   const next = run(box, fixture(box));
   const created = posts(next).filter((call) => call.endpoint === "/api/session");
   assert.equal(created.length, 1);
-  assert.equal(prompts(next)[0].payload.text, entry.text);
+  assert.ok(prompts(next)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
   assert.equal(JSON.parse(next.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -241,7 +262,7 @@ test("a failed delivery is retried and never acknowledged", (t) => {
 
   // The next pass delivers the same activity.
   const retried = run(box, fixture(box));
-  assert.equal(prompts(retried)[0].payload.text, entry.text);
+  assert.ok(prompts(retried)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
   assert.equal(JSON.parse(retried.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -332,7 +353,7 @@ test("a crash between the accepted prompt and the ledger commit re-delivers", (t
   // Delivery is at-least-once: the next pass sends the same activity again.
   const retried = run(box, fixture(box));
   assert.equal(prompts(retried).length, 1, "the activity is re-delivered");
-  assert.equal(prompts(retried)[0].payload.text, entry.text);
+  assert.ok(prompts(retried)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
   assert.equal(JSON.parse(retried.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -354,4 +375,74 @@ test("a stale finished ticket session is removed, a recent one is kept", (t) => 
   const result = run(box, fixture(box, { sessions: [systemSession(), stale, fresh] }));
   const deletes = result.calls.filter((call) => call.method === "delete").map((call) => call.endpoint);
   assert.deepEqual(deletes, ["/api/session/" + stale.id]);
+});
+
+
+test("runner fails closed on an existing session in the shared checkout", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry = item(box);
+  const result = run(box, fixture(box,{sessions:[systemSession(),{id:workerId(entry),title:entry.title,location:{directory:box.work},time:{updated:Date.now()}}]}));
+  assert.equal(workPrompts(result).length,0);
+  assert.equal(result.ledgerText,null);
+  assert.ok(prompts(result).some(p=>/not a dedicated managed worktree/.test(p.payload.text)));
+});
+
+test("runner delivers to a verified existing legacy worktree", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry = item(box);
+  const directory = path.join(box.worktrees,"legacy");
+  execFileSync("git",["-C",box.work,"worktree","add","-b","issue-28",directory,"origin/main"]);
+  const result=run(box,fixture(box,{sessions:[systemSession(),{id:workerId(entry),title:entry.title,location:{directory},time:{updated:Date.now()}}]}));
+  assert.equal(workPrompts(result).length,1);
+  assert.equal(workPosts(result).filter(p=>p.endpoint==="/api/session").length,0);
+  assert.match(workPrompts(result)[0].payload.text,/\[DISPATCH:COMPLETED\]/);
+  assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
+});
+
+test("runner cannot provision a worktree from a non-repository checkout", (t) => {
+  const box=sandbox();
+  t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
+  fs.rmSync(path.join(box.work,".git"),{recursive:true,force:true});
+  const result=run(box,fixture(box));
+  assert.equal(workPosts(result).length,0);
+  assert.equal(result.ledgerText,null);
+  assert.ok(prompts(result).some(p=>/nonempty project directory/.test(p.payload.text)));
+});
+
+test("runner waits for producer migration without acknowledging legacy queue entries", (t) => {
+  const box=sandbox();
+  t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry=item(box,{contractVersion:undefined});
+  const result=run(box,fixture(box,{automations:[{name:"poller-github",state:{pending:[entry]}}]}));
+  assert.equal(workPosts(result).length,0);
+  assert.equal(result.ledgerText,null);
+  assert.match(result.stdout,/waiting for producer queue contract v2/);
+});
+
+test("runner identifies sessions by source and item, not the display title", (t) => {
+  const box=sandbox();
+  t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry=item(box);
+  const other=workerId(entry,"poller-gitlab");
+  const result=run(box,fixture(box,{active:{[other]:true},sessions:[systemSession(),{id:other,title:entry.title,location:{directory:box.work},time:{updated:Date.now()}}]}));
+  assert.equal(workPrompts(result).length,1);
+  assert.equal(workPrompts(result)[0].endpoint,"/api/session/"+workerId(entry)+"/prompt");
+});
+
+test("runner keeps different sources' worktrees and prompts isolated", (t) => {
+  const box=sandbox();
+  t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry=item(box);
+  const result=run(box,fixture(box,{automations:[
+    {name:"poller-github",state:{pending:[entry]}},
+    {name:"poller-gitlab",state:{pending:[{...entry,text:"GitLab task"}]}}
+  ]}));
+  const creates=workPosts(result).filter(p=>p.endpoint==="/api/session");
+  assert.equal(creates.length,2);
+  assert.notEqual(creates[0].payload.location.directory,creates[1].payload.location.directory);
+  assert.equal(workPrompts(result).length,2);
+  assert.match(workPrompts(result)[1].payload.text,/^GitLab task\n\nExecution contract:/);
+  assert.doesNotMatch(workPrompts(result)[1].payload.text,/Closes #N|GitHub task instructions/);
 });

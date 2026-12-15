@@ -166,6 +166,35 @@ call; that pass persists nothing and is simply repeated. A read whose calls
 cost more than the budget keeps being deferred while latency stays that high,
 but it never corrupts state, and short reads keep progressing.
 
+## Responsibility boundary and queue contract
+
+Pollers own external-system event interpretation, assignment policy, task
+context, and source-specific reporting. GitHub policy (including PR closing
+keywords) lives in `poller/instructions.txt`. Runner owns generic execution
+and isolation; its final-response contract lives in `runner/instructions.txt`.
+The two texts are embedded at build time. Successful, verified completion
+returns only `[DISPATCH:COMPLETED]`, which Nudger already recognizes.
+
+Queue contract v2 adds `contractVersion: 2` and `ticketType: "issue" | "pr"`.
+The existing key, stamp, event, repo, number, directory, title and text remain.
+GitHub Poller rebuilds v1 generated prompts in its retained queue (including
+old review entries without text), preserving all activity identity and delivery
+stamps, even on a search failure. Runner leaves unversioned work pending until
+its producer migrates it; no legacy policy parsing or acknowledgement occurs
+in Runner. Explicit no-dispatch entries keep their previous acknowledgement
+semantics. During rollout prefer replacing Runner before Poller, or pausing
+Runner while both payloads are replaced; the old Runner does not enforce v2.
+
+Runner uses the source-scoped deterministic session ID, not a display title,
+for active-session ownership. It validates a real linked worktree against the
+repository, managed roots and complete session inventory before delivery.
+An existing session keeps its verified legacy worktree. New worktrees use a
+source-scoped branch and directory derived from session identity. A retained
+legacy orphan is reported for reconciliation instead of silently starting
+duplicate work; a failed checkout/worktree validation never falls back to the
+shared checkout or acknowledges the activity. Failures are reported to the
+system session; pending work remains retryable.
+
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source

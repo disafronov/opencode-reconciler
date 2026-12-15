@@ -158,7 +158,9 @@ test("a pending human activity survives newer bot activity and stays self-contai
   assert.equal(queued.stamp, "2026-12-11T10:05:00Z");
   assert.deepEqual(queued.event, { at: "2026-12-11T10:05:00Z", author: "human", source: "comment", id: 101 });
   assert.equal(queued.dispatch, true);
-  assert.match(queued.text, /Dispatch rules:/);
+  assert.match(queued.text, /GitHub task instructions:/);
+  assert.equal(queued.contractVersion, 2);
+  assert.equal(queued.ticketType, "issue");
 
   // Second pass: the bot comments. The seen cache moves to the bot event, but
   // the queued human activity must not be replaced, mutated or acknowledged:
@@ -793,4 +795,38 @@ test("an unchanged item is not deferred by the budget", async () => {
     runPoller(chargeTools(toolsFor(fixture), () => advance(1800)), null, previous)
   );
   assert.notEqual(result.state.lastPoll, previous.lastPoll, "an unchanged item does not mark the run incomplete");
+test("GitHub task policy contains closing keywords but no generic execution or worktree instructions", async () => {
+  const result=await poll({assigned:[item(81)]},null);
+  const entry=result.state.pending[0];
+  assert.equal(entry.contractVersion,2);
+  assert.match(entry.text,/Closes #N/);
+  assert.match(entry.text,/Closes owner\/repo#N/);
+  assert.match(entry.text,/Refs #N/);
+  assert.doesNotMatch(entry.text,/worktree|DISPATCH:COMPLETED|Execution contract:/);
+});
+test("review request carries a deliverable v2 prompt",async()=>{
+  const result=await poll({reviews:[item(82,{pr:true})]},null);
+  const entry=result.state.pending[0];
+  assert.equal(entry.kind,"PR review requested");
+  assert.equal(entry.ticketType,"pr");
+  assert.equal(entry.contractVersion,2);
+  assert.equal(entry.dispatch,true);
+  assert.match(entry.text,/PR review requested/);
+  assert.match(entry.text,/GitHub task instructions:/);
+});
+test("legacy queue migration preserves task identity, stamp and event even on search failure",async()=>{
+  const first=await poll({assigned:[item(83)],comments:{83:[HUMAN]}},null);
+  const current=first.state.pending[0];
+  const legacy={...current,text:"old mixed policy and worktree fallback"};
+  delete legacy.contractVersion;
+  delete legacy.ticketType;
+  const result=await poll({searchError:true},{...first.state,pending:[legacy]});
+  const entry=result.state.pending[0];
+  assert.equal(entry.key,legacy.key);
+  assert.equal(entry.stamp,legacy.stamp);
+  assert.deepEqual(entry.event,legacy.event);
+  assert.equal(entry.contractVersion,2);
+  assert.equal(entry.ticketType,"issue");
+  assert.doesNotMatch(entry.text,/old mixed policy|worktree/);
+  assert.match(entry.text,/Closes #N/);
 });

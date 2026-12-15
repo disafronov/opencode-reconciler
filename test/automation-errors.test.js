@@ -214,7 +214,9 @@ test("runner stays quiet on a healthy pass", () => {
 // Runs one runner pass with one queued pending item; sessionLookup decides how
 // the ticket session lookup answers.
 function runPendingRunner(sessionLookup) {
-  const files = new Map([["/srv/github.com/owner/repo/.git", ""]]);
+  const repo = "/srv/github.com/owner/repo";
+  const files = new Map([["/srv", ""], ["/worktrees", ""], [repo, ""], [repo + "/.git", ""]]);
+  let worktree;
   const base = runnerApi({
     "get /api/experimental/automation": () => ({
       data: [
@@ -224,6 +226,8 @@ function runPendingRunner(sessionLookup) {
             pending: [
               {
                 stamp: "stamp-1",
+                contractVersion: 2,
+                ticketType: "issue",
                 key: "owner/repo#17",
                 title: "owner/repo#17: fix it",
                 text: "fix it",
@@ -237,14 +241,21 @@ function runPendingRunner(sessionLookup) {
         }
       ]
     }),
-    "post /api/session": () => ({ data: { id: "ses_new" } }),
-    "post /api/session/ses_new/prompt": () => null
+    "post /api/session": p => ({ data: { id: p.id, location: p.location } })
   });
   const api = (method, endpoint, payload) => {
     if (method === "get" && endpoint.indexOf("/api/session/ses_github_") === 0) return sessionLookup(endpoint);
+    if (method === "post" && endpoint.indexOf("/api/session/ses_github_") === 0 && endpoint.endsWith("/prompt")) return null;
     return base(method, endpoint, payload);
   };
-  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const git = args => {
+    if (args[2] === "rev-parse" && args[3] === "--show-toplevel") return args[1];
+    if (args[2] === "rev-parse" && args[3] === "--path-format=absolute") return repo + "/.git";
+    if (args[2] === "worktree" && args[3] === "add") { worktree = args[6]; files.set(worktree, ""); return ""; }
+    if (args[2] === "worktree" && args[3] === "list") return "worktree " + repo + "\n" + (worktree ? "worktree " + worktree + "\n" : "");
+    throw new Error("unexpected git " + args.join(" "));
+  };
+  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api, git);
 }
 
 test("runner does not report a missing pending session", () => {
@@ -254,7 +265,7 @@ test("runner does not report a missing pending session", () => {
 
   assert.deepEqual(reportPrompts(calls), [], "a session that does not exist yet is not a failure");
   assert.ok(calls.some((call) => call.method === "post" && call.endpoint === "/api/session"), "the session is provisioned");
-  assert.ok(calls.some((call) => call.method === "post" && call.endpoint === "/api/session/ses_new/prompt"), "the work is delivered");
+  assert.ok(calls.some((call) => call.method === "post" && call.endpoint.startsWith("/api/session/ses_github_") && call.endpoint.endsWith("/prompt")), "the work is delivered");
 });
 
 test("runner still reports a genuine pending session lookup failure", () => {
