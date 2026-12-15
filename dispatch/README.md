@@ -11,7 +11,7 @@ No dispatcher plugin is required.
 | Reconciler | 10 seconds (`RECONCILE_INTERVAL`; same default in `reconciler.js`) | Converges the system session and automation definitions. |
 | GitHub poller | 5 minutes | Detects GitHub activity and queues work. |
 | Runner | 1 minute | Delivers queued work, provisions worktrees and performs cleanup. |
-| Nudger | 10 minutes | Nudges recently stopped ticket sessions without a detected result or conclusion. |
+| Nudger | 10 minutes | Recovers and verifies dispatcher-owned sessions. |
 
 The reconciler runs in a separate Compose service. The other three loops use
 native OpenCode automations.
@@ -147,11 +147,16 @@ has unpushed commits or has live processes inside it is kept - processes are
 never killed - and removal uses `git worktree remove` without `--force`, so git
 itself refuses a worktree that changed after the check.
 
-The nudger does not clean worktrees. It considers recently stopped ticket
-sessions (within two hours), checks recent messages for evidence of work or an
-explicit conclusion, and sends at most three nudges per pass. Its ledger
-records sessions already nudged. These checks are heuristic, not proof of
-completion.
+The nudger does not clean worktrees. It inspects all pages of dispatcher-owned
+sessions, ignores active/archived/explicitly stopped sessions, and accepts only a
+successful execution whose final assistant text is exactly `[DISPATCH:COMPLETED]`.
+It wakes an existing inbox item before adding a verification prompt, using the
+OpenCode 2.5.0 HTTP API (no standalone resume endpoint is exposed). Recovery
+prompts carry durable IDs and metadata. `NUDGER_MAX_RECOVERY_PROMPTS` defaults
+to 3; set it in the reconciler environment (`.reconciler.env`), with 0 disabling
+extra prompts. Exhaustion is persisted per assignment in `nudger.json` and
+reported once to the system session; new assignments get a fresh budget.
+Text templates live in `nudger/` and are embedded only during payload generation.
 
 The reconciler talks to the server over plain HTTP with Basic auth (user
 `opencode`), so it needs the OpenCode server password when the server enables

@@ -1,0 +1,1 @@
+Nudger exhausted automatic recovery for session {session}, assignment {task}, after {attempts} recovery prompts. Last outcome: {outcome}. Automatic recovery is disabled for this assignment. Investigate the session and report or resolve the underlying problem. Do not treat this as successful completion.
