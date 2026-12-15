@@ -1,0 +1,1027 @@
+// Deployment parameters: {{NAME}} (mandatory) and {{NAME:default}} (optional)
+// are substituted by the reconciler from its environment before the
+// automation is published.
+const BOT_LOGIN = "{{BOT_LOGIN}}";
+const BOT_EMAIL = "{{BOT_EMAIL}}";
+// The maintainer whose repositories are scanned for comment mentions.
+const MAINTAINER_LOGIN = "{{MAINTAINER_LOGIN}}";
+// Overlap for the incremental comment scan (index lag and clock skew).
+const MENTION_OVERLAP_MS = 10 * 60 * 1000;
+// Upper bound of recently updated items scanned per run.
+const MAX_SCAN = 20;
+// Notification channel (declared early: the listing runs before the search).
+const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_mention"];
+const NOTIFICATION_PAGE_SIZE = 50;
+const MAX_NOTIFICATION_PAGES = 4;
+const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
+// Failure reporting to the system session: a code automation returns at most
+// one `send`, so distinct failures are queued in the state and handed off one
+// per run (see takeReport).
+const AUTOMATION = "poller-github";
+const REPORT_LIMIT = 100;
+const failures = [];
+
+// Rules every queued session gets. Only dispatch-specific rules: workspace
+// layout, git identity, branching and sign-off already come from AGENTS.md
+// and rules/.
+const ITEM_RULES = [
+  "Dispatch rules:",
+  "- Isolation: you should already be in a dedicated git worktree. If you are not (a fallback happened), create one immediately with tools.opencode.worktree_create and move there before any edit. Never edit another session's checkout or the shared main checkout.",
+  "- Assignment policy: GitHub does not expose who assigned you. If disafronov opened the item or asked in the thread, just do it. If someone else assigned you and he has not asked, do NOT start: post one short comment mentioning @disafronov asking whether to take it, then stop.",
+  "- Check first for existing branches, open PRs and recent comments; if the work is already in progress or done, report the status and stop.",
+  "- Completion contract: an item is done only with a verifiable result - a pushed branch with an open PR (link it in the thread), a submitted review, or an answered thread. Verify it yourself (clean tree, nothing unpushed, the PR is open) before reporting success. If you stop earlier, say exactly what blocks you and ask a precise question in the thread.",
+  "- Report the result in the GitHub thread."
+].join("\n");
+
+// The text a session receives for one queued item.
+function itemText(entry) {
+  return "- [" + entry.kind + "] " + entry.title + " (" + entry.repo + "): " + entry.url +
+    (entry.author ? " [opened by " + entry.author + "]" : "") + "\n\n" + ITEM_RULES;
+}
+
+function repoOf(item) {
+  const url = item.repository_url || "";
+  const marker = "/repos/";
+  if (url.indexOf(marker) !== -1) return url.split(marker)[1];
+  const html = item.html_url || "";
+  const parts = html.split("/");
+  if (parts.length >= 5) return parts[3] + "/" + parts[4];
+  return "unknown/unknown";
+}
+
+function keyOf(item) {
+  return repoOf(item) + "#" + item.number;
+}
+
+// ---- MCP tool results ------------------------------------------------------
+// Code Mode usually unwraps an MCP result already (structured content as an
+// object, a single text block as a string), but the raw CallToolResult shape
+// is still possible. Both are normalized here. An error envelope (isError) is
+// always an error - never an empty list or a silent success.
+
+// The text blocks of a raw MCP result, joined.
+function mcpText(result) {
+  return (Array.isArray(result && result.content) ? result.content : [])
+    .map((part) => (part && typeof part.text === "string" ? part.text : ""))
+    .join("\n")
+    .trim();
+}
+
+// The usable payload of a tool result; throws on an MCP error envelope.
+function mcpPayload(result) {
+  if (result === undefined || result === null) return "";
+  if (typeof result === "string" || Array.isArray(result)) return result;
+  if (typeof result === "object") {
+    if (result.isError) throw new Error(mcpText(result) || "MCP tool error");
+    if (result.structuredContent !== undefined) return result.structuredContent;
+    if (Array.isArray(result.content)) return mcpText(result);
+  }
+  return result;
+}
+
+// The text blocks of the OpenAPI-backed tools carry JSON; parse when possible.
+function mcpJson(result) {
+  const value = mcpPayload(result);
+  if (typeof value !== "string") return value;
+  const text = value.trim();
+  if (!text) return "";
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    return value;
+  }
+}
+
+// A short bounded rendering for error messages (never the whole body).
+function describeResult(result) {
+  let text;
+  try {
+    text = typeof result === "string" ? result : JSON.stringify(result);
+  } catch (err) {
+    text = String(result);
+  }
+  text = String(text || "").replace(/\s+/g, " ").trim();
+  return text.length > 200 ? text.slice(0, 197) + "..." : text;
+}
+
+// Remove credentials and collapse whitespace before a diagnostic leaves the
+// process. The report is read by an agent, never by a machine.
+function sanitize(value) {
+  return String(value === undefined || value === null ? "" : value)
+    .replace(/gh[pousr]_[A-Za-z0-9]{16,}/g, "<redacted>")
+    .replace(/sk-[A-Za-z0-9_-]{16,}/g, "<redacted>")
+    .replace(/((?:authorization|token|password|secret|api[_-]?key)\s*["']?\s*[:=]\s*)("[^"]*"|'[^']*'|\S+)/gi, "$1<redacted>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 400);
+}
+
+// Genuine failures are queued and handed off one per run, because a code
+// action returns at most one `send`: each distinct failure gets its own
+// notification. The runtime commits the state only after the handoff is
+// durable, so an undelivered report stays queued for the next run.
+function reportFailure(operation, err, context) {
+  const message = sanitize(err && err.message ? err.message : err);
+  const key = operation + "|" + message;
+  if (failures.some((failure) => failure.key === key)) return;
+  failures.push({ key, operation, message, context: sanitize(context) });
+  console.error(operation + " failed: " + message + (context ? " (" + sanitize(context) + ")" : ""));
+}
+
+// Merge this run's failures into the queue kept in the state and take the next
+// one to hand off. Only that failure is marked as reported; the rest stays
+// queued, and the state write happens only when the handoff succeeds.
+function takeReport(previousState) {
+  const source = previousState.reported && typeof previousState.reported === "object" && !Array.isArray(previousState.reported)
+    ? previousState.reported
+    : {};
+  const reported = { ...source };
+  const queued = Array.isArray(previousState.pendingReports)
+    ? previousState.pendingReports.filter((entry) => entry && typeof entry.key === "string")
+    : [];
+  const pendingReports = queued.filter((entry) => !reported[entry.key]);
+  const pendingKeys = new Set(pendingReports.map((entry) => entry.key));
+  for (const failure of failures) {
+    if (reported[failure.key] || pendingKeys.has(failure.key)) continue;
+    pendingReports.push({ key: failure.key, operation: failure.operation, message: failure.message, context: failure.context });
+    pendingKeys.add(failure.key);
+  }
+  if (pendingReports.length === 0) return { reported, pendingReports, prompt: null };
+  const next = pendingReports.shift();
+  reported[next.key] = new Date().toISOString();
+  const all = Object.keys(reported);
+  for (const key of all.slice(0, Math.max(0, all.length - REPORT_LIMIT))) delete reported[key];
+  return {
+    reported,
+    pendingReports,
+    prompt: AUTOMATION + " automation failure: " + next.operation + ": " + next.message +
+      (next.context ? "\nContext: " + next.context : "") +
+      "\nInvestigate the poller-github automation and fix it or report it."
+  };
+}
+
+// The bot's own comments, reviews and commits bump updated_at. Wake only when
+// the latest visible activity is someone else's.
+async function latestActivity(item) {
+  const parts = repoOf(item).split("/");
+  if (parts.length !== 2) return null;
+  const owner = parts[0];
+  const repo = parts[1];
+  const events = [];
+
+  try {
+    const thread = await tools.github.issue_read({
+      owner,
+      repo,
+      issue_number: item.number,
+      method: "get_comments",
+      perPage: 100
+    });
+    for (const comment of thread.comments || []) {
+      events.push({ at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "comment" });
+    }
+  } catch (err) {
+    // Fail open: unknown activity keeps the item eligible.
+    reportFailure("read activity for " + keyOf(item), err);
+  }
+
+  if (item.pull_request) {
+    try {
+      const reviews = await tools.github.pull_request_read({
+        owner,
+        repo,
+        pullNumber: item.number,
+        method: "get_reviews",
+        perPage: 100
+      });
+      for (const review of reviews || []) {
+        events.push({ at: review.submitted_at || "", author: review.user ? review.user.login : null, source: "review" });
+      }
+    } catch (err) {
+      // Fail open.
+      reportFailure("read reviews for " + keyOf(item), err);
+    }
+    try {
+      // Inline review comments carry mentions too; a submitted review alone
+      // does not reveal them.
+      const threads = await tools.github.pull_request_read({
+        owner,
+        repo,
+        pullNumber: item.number,
+        method: "get_review_comments",
+        perPage: 100
+      });
+      for (const thread of threads.review_threads || []) {
+        for (const comment of thread.comments || []) {
+          events.push({ at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "review_comment" });
+        }
+      }
+    } catch (err) {
+      // Fail open.
+      reportFailure("read review comments for " + keyOf(item), err);
+    }
+    try {
+      const commits = await tools.github.pull_request_read({
+        owner,
+        repo,
+        pullNumber: item.number,
+        method: "get_commits",
+        perPage: 100
+      });
+      for (const commit of commits || []) {
+        const author = commit.author || {};
+        events.push({
+          at: author.date || "",
+          author: author.email === BOT_EMAIL ? BOT_LOGIN : null,
+          source: "commit"
+        });
+      }
+    } catch (err) {
+      // Fail open.
+      reportFailure("read commits for " + keyOf(item), err);
+    }
+  }
+
+  let latest = null;
+  for (const event of events) {
+    if (!event.at) continue;
+    if (!latest || event.at > latest.at) latest = event;
+  }
+  return latest;
+}
+
+// Comment mentions are invisible to the GitHub search index (comment text is
+// not indexed), so recently updated items are read directly.
+async function hasRecentMention(item, sinceIso) {
+  const parts = repoOf(item).split("/");
+  if (parts.length !== 2) return false;
+  const owner = parts[0];
+  const repo = parts[1];
+  const events = [];
+  try {
+    const thread = await tools.github.issue_read({
+      owner,
+      repo,
+      issue_number: item.number,
+      method: "get_comments",
+      perPage: 100
+    });
+    for (const comment of thread.comments || []) {
+      events.push({ at: comment.created_at || "", by: comment.user ? comment.user.login : "", body: comment.body || "" });
+    }
+  } catch (err) {
+    // Fail open: the window is retried on the next run.
+    reportFailure("read mention activity for " + keyOf(item), err);
+  }
+  if (item.pull_request) {
+    try {
+      const threads = await tools.github.pull_request_read({
+        owner,
+        repo,
+        pullNumber: item.number,
+        method: "get_review_comments",
+        perPage: 100
+      });
+      for (const thread of threads.review_threads || []) {
+        for (const comment of thread.comments || []) {
+          events.push({ at: comment.created_at || "", by: comment.user ? comment.user.login : "", body: comment.body || "" });
+        }
+      }
+    } catch (err) {
+      // Fail open.
+      reportFailure("read mention review comments for " + keyOf(item), err);
+    }
+  }
+  const mention = new RegExp("@" + BOT_LOGIN + "\\b", "i");
+  return events.some((event) => event.at >= sinceIso && event.by && event.by !== BOT_LOGIN && mention.test(event.body));
+}
+
+// ---- repository invitations ----------------------------------------------
+// Invitations are accepted through the optional github-extra MCP backend
+// (the two invitation tools of the GitHub invitations OpenAPI subset). When
+// that backend is not deployed, or a call fails, the phase is skipped and the
+// normal polling is untouched.
+//
+// The policy is data: an invitation is accepted only when its inviter or its
+// repository owner is trusted. Everything else stays pending for a human.
+const INVITATION_POLICY = {
+  inviters: ["disafronov"],
+  owners: ["disafronov"]
+};
+// The GET endpoint pages; ask for the maximum and cap the loop so a broken
+// pagination can never spin forever.
+const INVITATION_PAGE_SIZE = 100;
+const MAX_INVITATION_PAGES = 5;
+// A failing acceptance backs off across runs, with a cap so it always retries
+// eventually: transient failures are never abandoned permanently.
+const INVITATION_BACKOFF_BASE_MS = 5 * 60 * 1000;
+const INVITATION_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
+const INVITATION_MAX_EXPONENT = 10;
+
+// The backend answers with the GitHub JSON array (as an MCP text block or as
+// structured content). Any other shape is an error, not an empty list.
+function invitationItems(result) {
+  const value = mcpJson(result);
+  if (Array.isArray(value)) return value;
+  if (value && Array.isArray(value.items)) return value.items;
+  throw new Error("unexpected invitation response: " + describeResult(result));
+}
+
+// The acceptance answers 204 No Content: an empty result is success, an MCP
+// error envelope is not.
+function checkToolSuccess(result) {
+  mcpPayload(result);
+}
+
+function trustedLogin(list, login) {
+  const value = String(login || "").toLowerCase();
+  return !!value && list.some((candidate) => String(candidate).toLowerCase() === value);
+}
+
+// Accept trusted invitations deterministically: the complete pending list is
+// read first, deduplicated and accepted in id order, so a mutation never
+// changes what the same run would list afterwards. Never throws.
+async function acceptInvitations(previous) {
+  const tracked = previous.invitations && typeof previous.invitations === "object" ? previous.invitations : {};
+  const outcome = { invitations: tracked, invitationsError: previous.invitationsError || null };
+  // The backend is optional: a missing tool throws inside the try below and
+  // skips the phase (the platform forbids inspecting the tools object).
+  let listed = [];
+  try {
+    for (let page = 1; page <= MAX_INVITATION_PAGES; page += 1) {
+      const pageItems = invitationItems(
+        await tools["github-extra"].github_user_repository_invitations({ page, per_page: INVITATION_PAGE_SIZE })
+      );
+      listed.push(...pageItems);
+      // A short page is the last one.
+      if (pageItems.length < INVITATION_PAGE_SIZE) break;
+    }
+  } catch (err) {
+    // Keep the previous tracking; the next run retries.
+    outcome.invitationsError = String(err && err.message ? err.message : err);
+    reportFailure("list invitations", err);
+    return outcome;
+  }
+  outcome.invitationsError = null;
+
+  // Snapshot complete: the same invitation can be listed on several pages.
+  const byId = {};
+  for (const invitation of listed) {
+    if (invitation && invitation.id !== undefined && invitation.id !== null) {
+      byId[String(invitation.id)] = invitation;
+    }
+  }
+  const next = {};
+  const ids = Object.keys(byId).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
+  for (const id of ids) {
+    const before = tracked[id];
+    // Accepted or gone: wait until it leaves the listing, then forget it.
+    if (before && (before.state === "accepted" || before.state === "gone")) {
+      next[id] = before;
+      continue;
+    }
+    const inviter = byId[id].inviter && byId[id].inviter.login;
+    const owner = byId[id].repository && byId[id].repository.owner && byId[id].repository.owner.login;
+    if (!trustedLogin(INVITATION_POLICY.inviters, inviter) && !trustedLogin(INVITATION_POLICY.owners, owner)) {
+      // Unknown inviter/owner: left pending for a human.
+      next[id] = before || { attempts: 0 };
+      continue;
+    }
+    const attempts = (before && before.attempts) || 0;
+    if (!/^\d+$/.test(id)) {
+      // An id that is not a number can never be accepted; keep it visible.
+      next[id] = before || { attempts: 0, lastError: "invalid invitation id" };
+      continue;
+    }
+    // Exponential backoff across runs, capped: after a burst of failures the
+    // invitation is retried later instead of being abandoned forever.
+    if (before && before.nextAttemptAt && Date.parse(before.nextAttemptAt) > Date.now()) {
+      next[id] = before;
+      continue;
+    }
+    try {
+      // HTTP 204: the invitation is accepted and the repository is already
+      // usable by Git and the official MCP. An MCP error envelope is not a
+      // success even though the tool call resolved.
+      checkToolSuccess(await tools["github-extra"].github_user_repository_invitations_invitation_id({ invitation_id: Number(id) }));
+      next[id] = { attempts: attempts + 1, state: "accepted", at: new Date().toISOString() };
+      console.log("invitation accepted " + id);
+    } catch (err) {
+      const message = String(err && err.message ? err.message : err);
+      console.error("invitation " + id + " failed: " + message);
+      // The item is retried with backoff, so a single failure is normal; a
+      // repeated one is reported once per message.
+      if (attempts + 1 >= 3 && !/404|not found|already accepted|expired/i.test(message)) {
+        reportFailure("accept invitation " + id, message);
+      }
+      if (/404|not found|already accepted|expired/i.test(message)) {
+        // Expired, revoked or accepted elsewhere: never retried.
+        next[id] = { attempts: attempts + 1, state: "gone", lastError: message };
+      } else {
+        const delay = Math.min(
+          INVITATION_BACKOFF_MAX_MS,
+          INVITATION_BACKOFF_BASE_MS * Math.pow(2, Math.min(attempts, INVITATION_MAX_EXPONENT))
+        );
+        next[id] = {
+          attempts: attempts + 1,
+          lastError: message,
+          nextAttemptAt: new Date(Date.now() + delay).toISOString()
+        };
+      }
+    }
+  }
+  outcome.invitations = next;
+  return outcome;
+}
+
+const fields = ["number", "title", "html_url", "updated_at", "comments", "repository_url", "pull_request", "user"];
+const assignedQuery = "assignee:@me is:open -author:" + BOT_LOGIN;
+const reviewQuery = "review-requested:@me is:open -author:" + BOT_LOGIN;
+const authoredQuery = "author:@me is:pr is:open";
+// A mention is an explicit request for the bot, in the body or a comment.
+const mentionQuery = "mentions:@me is:open -author:" + BOT_LOGIN;
+
+const seed = args && typeof args === "object" ? args : null;
+const baseState = state && typeof state === "object" ? state : null;
+// One-shot bootstrap: `args` is the state snapshot taken when this automation
+// was (re)created. It is consumed only while no persisted state exists; after
+// the first run `state` is the single source of truth. A stale `args` can
+// therefore never override newer state or resurrect forgotten entries.
+// The runtime passes `state` only when an earlier run produced one, while
+// `args` is the one-shot bootstrap seed. So any non-empty state wins over the
+// seed - checking individual fields would silently forget new ones (the
+// notification cursor was lost that way).
+const hasPersistedState = !!baseState && Object.keys(baseState).length > 0;
+const previous = (hasPersistedState ? baseState : seed) || { seen: {}, reviewEpoch: {}, pending: [], lastError: null };
+
+// Invitations are an independent phase: run them before the search so an
+// early search failure can never skip them, and carry their outcome into the
+// error return below.
+const invitationOutcome = await acceptInvitations(previous);
+
+// Notifications are the primary trigger: they natively carry mentions,
+// assignments and review requests. The search channel is only a fallback -
+// when the notification tools are unavailable or the previous notification
+// pass failed.
+// The notification tools are optional: if they are missing the listing below
+// throws and the search fallback takes over (the platform forbids inspecting
+// the tools object).
+const notificationSource = previous.notifications && typeof previous.notifications === "object" ? previous.notifications : {};
+const notificationSeen = { ...(notificationSource.seen || {}) };
+// Threads whose work was queued by an earlier run and only wait for their read
+// marker: { <thread id>: { key, stamp, attempts, lastError? } }.
+const notificationAck = { ...(notificationSource.ack || {}) };
+// Rotating pagination cursor: a fixed first window would let persistent unread
+// noise starve every thread behind it forever. Each run reads a bounded window
+// and advances; a short page wraps back to the newest threads.
+let nextNotificationPage = Number(notificationSource.page) > 0 ? Number(notificationSource.page) : 1;
+let lastNotificationsError = previous.lastNotificationsError || null;
+// The listing happens before the search so a failure falls back to search in
+// the same run instead of the next one. Both tools are needed: list to find
+// the threads, dismiss to acknowledge them. Never mark_all_notifications_read.
+let notificationThreads = null;
+{
+  try {
+    notificationThreads = [];
+    let page = nextNotificationPage;
+    for (let index = 0; index < MAX_NOTIFICATION_PAGES; index += 1) {
+      const pageItems = notificationItems(
+        await tools.github.list_notifications({ page, perPage: NOTIFICATION_PAGE_SIZE })
+      );
+      notificationThreads.push(...pageItems);
+      if (pageItems.length < NOTIFICATION_PAGE_SIZE) {
+        // The last page: the next run starts over at the newest threads.
+        nextNotificationPage = 1;
+        break;
+      }
+      page += 1;
+      nextNotificationPage = page;
+    }
+    lastNotificationsError = null;
+  } catch (err) {
+    lastNotificationsError = String(err && err.message ? err.message : err);
+    notificationThreads = null;
+    console.error("notifications failed: " + lastNotificationsError + "; falling back to search");
+    reportFailure("list notifications", err);
+  }
+}
+const searchFallback = notificationThreads === null;
+
+let assigned = [];
+let reviews = [];
+let authored = [];
+let mentioned = [];
+let error = null;
+if (searchFallback) {
+try {
+  const assignedResult = await tools.github.search_issues({
+    query: assignedQuery,
+    fields,
+    perPage: 100
+  });
+  assigned = assignedResult.items || [];
+  const reviewResult = await tools.github.search_issues({
+    query: reviewQuery,
+    fields,
+    perPage: 100
+  });
+  reviews = reviewResult.items || [];
+  const authoredResult = await tools.github.search_issues({
+    query: authoredQuery,
+    fields,
+    perPage: 100
+  });
+  authored = authoredResult.items || [];
+  const mentionResult = await tools.github.search_issues({
+    query: mentionQuery,
+    fields,
+    perPage: 100
+  });
+  mentioned = mentionResult.items || [];
+} catch (err) {
+  error = String(err && err.message ? err.message : err);
+  reportFailure("search issues", err);
+}
+}
+
+if (error) {
+  console.error("poller error: " + error);
+  // Keep every other field (queue, invitation tracking, notification acks):
+  // the automation state is replaced by the returned object.
+  const report = takeReport(previous);
+  const failed = {
+    ...previous,
+    invitations: invitationOutcome.invitations,
+    invitationsError: invitationOutcome.invitationsError,
+    lastError: error,
+    reported: report.reported,
+    pendingReports: report.pendingReports
+  };
+  // One queued failure is handed to the system session per run; the rest
+  // stays queued. The state is committed with the handoff.
+  if (report.prompt) return { state: failed, send: { prompt: report.prompt } };
+  return { state: failed };
+}
+
+// Incremental comment scan: read items updated since the last pass and look
+// for a human comment that mentions the bot. The window is kept in state.
+const nowMs = Date.now();
+const sinceIso = previous.lastPoll
+  ? new Date(Date.parse(previous.lastPoll) - MENTION_OVERLAP_MS).toISOString()
+  : new Date(nowMs - 15 * 60 * 1000).toISOString();
+const recentlyUpdated = [];
+let scanFailed = false;
+if (searchFallback) {
+  try {
+    for (const scope of ["user:" + MAINTAINER_LOGIN, "user:" + BOT_LOGIN]) {
+      const result = await tools.github.search_issues({
+        query: scope + " is:open updated:>=" + sinceIso + " sort:updated-desc",
+        fields,
+        perPage: MAX_SCAN
+      });
+      recentlyUpdated.push(...(result.items || []));
+    }
+  } catch (err) {
+    // Keep the previous window; the scan is retried on the next run.
+    scanFailed = true;
+    reportFailure("scan recently updated items", err);
+  }
+}
+// The mention window only advances when the scan actually ran.
+const nextPoll = !searchFallback
+  ? previous.lastPoll
+  : scanFailed
+    ? previous.lastPoll
+    : new Date(nowMs).toISOString();
+
+const seen = {};
+const pendingByKey = {};
+for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
+
+// Tracked items (assigned, authored, or mentioning the bot): queue them for
+// new human activity. When updated_at changes but the latest visible event did
+// not, the change is invisible (body edit, label, review request): queue it
+// once instead of silently shadowing it. A new bot event is still ignored.
+//
+// The outcome is returned for callers that must acknowledge their source
+// (notifications): "skipped" (already tracked this run), "unchanged" (nothing
+// new), "ignored" (only bot activity) or "queued".
+const trackedKeys = {};
+async function trackItem(item, kind) {
+  if (!item.number) return "skipped";
+  const key = keyOf(item);
+  // The same item can match several searches; the first (highest-priority)
+  // kind wins and the item is tracked once per run.
+  if (trackedKeys[key]) return "skipped";
+  trackedKeys[key] = true;
+  const stamp = { u: item.updated_at || "", c: item.comments || 0 };
+  const old = (previous.seen || {})[key];
+  if (old && old.u === stamp.u && old.c === stamp.c) {
+    seen[key] = old;
+    return "unchanged";
+  }
+  const latest = await latestActivity(item);
+  const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
+  seen[key] = { ...stamp, e: eventKey };
+  if (latest && latest.author === BOT_LOGIN) {
+    const invisibleChange = old && eventKey === old.e;
+    if (!invisibleChange) return "ignored";
+  }
+  const repo = repoOf(item);
+  const entry = {
+    key,
+    number: item.number,
+    // The activity stamp this entry was queued for; a new stamp re-queues it.
+    stamp: stamp.u,
+    url: item.html_url || "",
+    title: item.title || "",
+    repo,
+    kind,
+    author: item.user && item.user.login ? item.user.login : "",
+    // The event that caused the queueing; the reaction goes on it when it is
+    // a comment, and the runner dispatches the entry as it is.
+    event: latest ? { at: latest.at, author: latest.author, id: latest.id || null, source: latest.source || null } : null,
+    dispatch: true,
+    commentId: latest && latest.id ? latest.id : null,
+    commentSource: latest ? latest.source || null : null,
+    // The session starts in its repository directory (the deployment layout).
+    directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0
+      ? "/srv"
+      : "/srv/github.com/" + repo
+  };
+  entry.text = itemText(entry);
+  pendingByKey[key] = entry;
+  console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
+  return "queued";
+}
+
+for (const item of assigned) {
+  await trackItem(item, item.pull_request ? "PR assigned" : "issue assigned");
+}
+// Own PRs need review feedback too: a human review or comment wakes the worker.
+for (const item of authored) {
+  await trackItem(item, "PR authored");
+}
+// Mentions are an explicit ask; track them after the higher-priority kinds.
+for (const item of mentioned) {
+  await trackItem(item, item.pull_request ? "PR mentioned" : "issue mentioned");
+}
+// Mentions written in comments cannot be found by search; use the scan.
+for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
+  if (!item.number) continue;
+  if (await hasRecentMention(item, sinceIso)) {
+    await trackItem(item, item.pull_request ? "PR mentioned in comment" : "issue mentioned in comment");
+  }
+}
+
+// Review requests: queue once per request epoch. GitHub removes the request
+// after a review is submitted, so a later re-request starts a new epoch;
+// comments made inside one epoch do not retrigger.
+const reviewEpoch = {};
+for (const item of reviews) {
+  if (!item.number) continue;
+  const key = keyOf(item);
+  reviewEpoch[key] = true;
+  if ((previous.reviewEpoch || {})[key]) continue;
+  const repo = repoOf(item);
+  pendingByKey[key] = {
+    key,
+    number: item.number,
+    stamp: item.updated_at || "",
+    url: item.html_url || "",
+    title: item.title || "",
+    repo,
+    kind: "PR review requested",
+    directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0 ? "/srv" : "/srv/github.com/" + repo
+  };
+}
+
+// ---- notifications --------------------------------------------------------
+// The official GitHub MCP notification tools are optional (the deployment has
+// to expose the notifications toolset). They are a faster trigger for the same
+// queue, never a second dispatcher: every thread is resolved back to its issue
+// or PR and goes through trackItem, so the search-based polling above stays
+// the fallback and the seen cache deduplicates both channels.
+// A notification-only queue entry is kept until the search sees the item or
+// this long after it was queued: the runner delivers it, and the poller must
+// not prune it in between just because the search index lags.
+const NOTIFICATION_PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+// The backend answers with the GitHub JSON array of threads (as an MCP text
+// block or structured content). Any other shape is an error, not an empty list.
+function notificationItems(result) {
+  const value = mcpJson(result);
+  if (Array.isArray(value)) return value;
+  if (value && Array.isArray(value.notifications)) return value.notifications;
+  throw new Error("unexpected notification response: " + describeResult(result));
+}
+
+// The issue or PR a notification thread points at, if any.
+function notificationTarget(thread) {
+  const subject = (thread && thread.subject) || {};
+  const match = /\/repos\/([^/]+)\/([^/]+)\/(issues|pulls)\/(\d+)(?:$|[?#])/.exec(String(subject.url || ""));
+  if (!match) return null;
+  return {
+    owner: match[1],
+    repo: match[2],
+    number: Number(match[4]),
+    pull: match[3] === "pulls" || subject.type === "PullRequest"
+  };
+}
+
+function notificationKind(reason, pull) {
+  if (reason === "assign") return pull ? "PR assigned" : "issue assigned";
+  if (reason === "review_requested") return "PR review requested";
+  if (reason === "mention" || reason === "team_mention") return pull ? "PR mentioned" : "issue mentioned";
+  return pull ? "PR activity" : "issue activity";
+}
+
+  if (notificationThreads) {
+    const threads = notificationThreads;
+    const listed = {};
+    for (const thread of threads) {
+      if (thread && thread.id !== undefined && thread.id !== null) listed[String(thread.id)] = thread;
+    }
+    // Threads acknowledged by this run: the listing still shows them unread.
+    const ackedThisRun = {};
+    // An ack recorded by an earlier run is safe to apply: that run's queued
+    // state was persisted. It is dismissed only when this listing confirms
+    // that no newer event arrived since it was recorded; newer activity is
+    // handed back to the main loop first (seen cache reset). A thread outside
+    // the rotating window is left alone until its page comes around.
+    // Unavoidable race: an event arriving between this listing and the dismiss
+    // can still be marked read - the queued work is already durable, so
+    // nothing is lost, but the marker cannot be atomic with the listing.
+    for (const [threadId, record] of Object.entries(notificationAck)) {
+      const thread = listed[threadId];
+      if (!thread) continue;
+      const threadStamp = String(thread.updated_at || "");
+      if (record.stamp && threadStamp && threadStamp > record.stamp) {
+        delete notificationAck[threadId];
+        delete notificationSeen[threadId];
+        continue;
+      }
+      try {
+        // A 204/empty result is success; an MCP error envelope is not.
+        checkToolSuccess(await tools.github.dismiss_notification({ threadID: threadId, state: "read" }));
+        ackedThisRun[threadId] = true;
+        notificationSeen[threadId] = record.stamp || threadStamp || notificationSeen[threadId] || "";
+        delete notificationAck[threadId];
+      } catch (err) {
+        const message = String(err && err.message ? err.message : err);
+        if (/404|not found/i.test(message)) {
+          // The thread is gone: nothing left to mark.
+          delete notificationAck[threadId];
+          continue;
+        }
+        record.attempts = (record.attempts || 0) + 1;
+        record.lastError = message;
+        console.error("dismiss failed for thread " + threadId + ": " + message);
+        if (record.attempts >= MAX_NOTIFICATION_ACK_ATTEMPTS) {
+          // Give up on the read marker only: the queued work is not lost.
+          reportFailure("dismiss notification " + threadId, message);
+          delete notificationAck[threadId];
+        }
+      }
+    }
+    // Sweep a thread that needs no work: mark it read and remember it. The
+    // inbox belongs to the bot, so inspected threads do not pile up; a failed
+    // dismiss leaves it unread and is retried on the next run. A thread
+    // acknowledged in this same run is not swept twice.
+    async function markThreadRead(threadId, threadStamp) {
+      if (ackedThisRun[threadId]) return true;
+      try {
+        checkToolSuccess(await tools.github.dismiss_notification({ threadID: threadId, state: "read" }));
+        notificationSeen[threadId] = threadStamp;
+        return true;
+      } catch (err) {
+        const message = String(err && err.message ? err.message : err);
+        // A 404 means the thread is gone; anything else is retried next run.
+        if (!/404|not found/i.test(message)) reportFailure("mark notification read " + threadId, message);
+        return false;
+      }
+    }
+    for (const thread of threads) {
+      if (!thread || thread.unread === false) continue;
+      const threadId = String(thread.id || "");
+      if (!threadId) continue;
+      const threadStamp = String(thread.updated_at || "");
+      // Already inspected at this thread state: nothing new to queue, but an
+      // inspected thread must not stay unread forever - sweep it.
+      if (notificationSeen[threadId] === threadStamp) {
+        if (thread.unread !== false) await markThreadRead(threadId, threadStamp);
+        continue;
+      }
+      const reason = String(thread.reason || "");
+      // CI activity points at a workflow run, not at an issue: map a failed
+      // run back to its open pull request and queue that.
+      if (reason === "ci_activity") {
+        const subject = thread.subject || {};
+        const runId = (/(\d+)(?:[?#]|$)/.exec(String(subject.url || "")) || [])[1];
+        const repoFull = String((thread.repository && thread.repository.full_name) || "");
+        const parts = repoFull.split("/");
+        let ciKey = null;
+        if (runId && /fail/i.test(String(subject.title || "")) && parts.length === 2) {
+          try {
+            const runResult = await tools.github.actions_get({
+              method: "get_workflow_run",
+              owner: parts[0],
+              repo: parts[1],
+              resource_id: runId
+            });
+            const runData = JSON.parse(JSON.stringify(runResult)).workflow_run;
+            const runInfo = (runData && runData.workflow_run) || runData;
+            const branch = runInfo && runInfo.conclusion === "failure" ? runInfo.head_branch : null;
+            if (branch) {
+              const openPrs = await tools.github.list_pull_requests({ owner: parts[0], repo: parts[1], state: "open", perPage: 100 });
+              const pull = (openPrs || []).find((entry) => entry.head && entry.head.ref === branch);
+              if (pull) {
+                ciKey = repoFull + "#" + pull.number;
+                pull.repository_url = "https://api.github.com/repos/" + repoFull;
+                await trackItem(pull, "CI failed");
+              }
+            }
+          } catch (err) {
+            // Left unread: retried on the next run.
+            reportFailure("read CI workflow run", err, repoFull + "#" + runId);
+            continue;
+          }
+        }
+        if (ciKey && pendingByKey[ciKey]) {
+          if (!notificationAck[threadId]) notificationAck[threadId] = { key: ciKey, stamp: threadStamp, attempts: 0 };
+        } else {
+          // Nothing to dispatch (no failed run or no open PR): clear it.
+          try {
+            checkToolSuccess(await tools.github.dismiss_notification({ threadID: threadId, state: "read" }));
+            notificationSeen[threadId] = threadStamp;
+          } catch (err) {
+            // Retried on the next run.
+            reportFailure("dismiss CI notification " + threadId, err);
+          }
+        }
+        continue;
+      }
+      const target = notificationTarget(thread);
+      if (!target) {
+        await markThreadRead(threadId, threadStamp);
+        continue;
+      }
+      const key = target.owner + "/" + target.repo + "#" + target.number;
+      // Only explicit asks and items the poller already tracks are dispatched;
+      // arbitrary subscription noise is swept unread -> read without work.
+      if (ACTIONABLE_REASONS.indexOf(reason) === -1 && !trackedKeys[key] && !(previous.seen || {})[key]) {
+        await markThreadRead(threadId, threadStamp);
+        continue;
+      }
+      let issue = null;
+      try {
+        const read = await tools.github.issue_read({
+          owner: target.owner,
+          repo: target.repo,
+          issue_number: target.number,
+          method: "get"
+        });
+        issue = read && read.issue ? read.issue : read;
+      } catch (err) {
+        // Left unread and unacknowledged: retried on the next run.
+        reportFailure("read notification target", err, key);
+        continue;
+      }
+      if (!issue || !issue.number) {
+        await markThreadRead(threadId, threadStamp);
+        continue;
+      }
+      const htmlUrl =
+        issue.html_url ||
+        "https://github.com/" + target.owner + "/" + target.repo + (target.pull ? "/pull/" : "/issues/") + target.number;
+      // The same shape the search API returns, so the same trackItem logic
+      // (stamps, bot attribution, queueing) applies to both channels.
+      const item = {
+        number: issue.number,
+        title: issue.title || (thread.subject && thread.subject.title) || "",
+        html_url: htmlUrl,
+        repository_url: "https://api.github.com/repos/" + target.owner + "/" + target.repo,
+        updated_at: issue.updated_at || threadStamp,
+        comments: issue.comments || 0,
+        user: issue.user,
+        pull_request: target.pull ? { html_url: htmlUrl } : undefined
+      };
+      // Whether the search already tracks this item this run (then normal
+      // pruning applies); a notification-only entry is retained below.
+      const searchTracked = !!trackedKeys[key];
+      const status = await trackItem(item, notificationKind(reason, target.pull));
+      if (status === "ignored") {
+        // Bot noise: nothing to dispatch.
+        await markThreadRead(threadId, threadStamp);
+        continue;
+      }
+      if (pendingByKey[key]) {
+        // Queued by this notification alone (no search result tracks the
+        // item yet): keep it across polls until the runner delivers it.
+        if (!searchTracked) {
+          pendingByKey[key].notification = true;
+          pendingByKey[key].queuedAt = pendingByKey[key].queuedAt || new Date().toISOString();
+        }
+        // Durable once this run's state is persisted; marked read next run.
+        if (!notificationAck[threadId]) {
+          notificationAck[threadId] = { key, stamp: threadStamp, attempts: 0 };
+        }
+      } else {
+        await markThreadRead(threadId, threadStamp);
+      }
+    }
+    // Forget threads that are no longer listed.
+    for (const threadId of Object.keys(notificationSeen)) {
+      if (!listed[threadId] && !notificationAck[threadId]) delete notificationSeen[threadId];
+    }
+  }
+
+// Preserve previous cache entries for items that are not in the current
+// search results, so an already handled item does not re-wake when it
+// reappears. The review epoch is NOT preserved: it must mirror the currently
+// outstanding requests, otherwise a re-request could never start a new epoch.
+for (const key of Object.keys(previous.seen || {})) {
+  if (!Object.prototype.hasOwnProperty.call(seen, key)) seen[key] = previous.seen[key];
+}
+
+const allowed = {};
+for (const key of Object.keys(trackedKeys)) allowed[key] = true;
+for (const key of Object.keys(reviewEpoch)) allowed[key] = true;
+// Notification-only entries are durable work the runner has not necessarily
+// delivered yet; the search may not see the item for a while, so they are
+// kept for a bounded time instead of being pruned on the next poll.
+const retained = {};
+for (const entry of previous.pending || []) {
+  if (!entry || !entry.notification) continue;
+  const queuedAt = Date.parse(entry.queuedAt || "");
+  if (Number.isFinite(queuedAt) && nowMs - queuedAt < NOTIFICATION_PENDING_TTL_MS) retained[entry.key] = true;
+}
+// The queue holds everything still tracked; the runner drains it by stamp.
+const pending = Object.keys(pendingByKey)
+  .filter((key) => allowed[key] || retained[key])
+  .map((key) => pendingByKey[key]);
+
+// Mark newly queued items with an eyes reaction so the maintainer can see
+// that the bot picked them up. Best effort: a failed call never blocks.
+const previousByKey = {};
+for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
+for (const entry of pending) {
+  // React once per activity stamp, not only when the item first appears.
+  const before = previousByKey[entry.key];
+  if (before && before.stamp === entry.stamp) continue;
+  // The bot's own activity is not an acknowledgement target.
+  if (String((seen[entry.key] && seen[entry.key].e) || "").endsWith("|" + BOT_LOGIN)) continue;
+  const parts = entry.repo.split("/");
+  if (parts.length !== 2) continue;
+  try {
+    if (entry.commentId && entry.commentSource === "comment") {
+      // React on the comment that caused the work, not only on the item.
+      await tools.github.add_issue_comment({
+        owner: parts[0],
+        repo: parts[1],
+        issue_number: entry.number,
+        comment_id: entry.commentId,
+        reaction: "eyes"
+      });
+    } else if (entry.commentId && entry.commentSource === "review_comment") {
+      await tools.github.add_reply_to_pull_request_comment({
+        owner: parts[0],
+        repo: parts[1],
+        commentId: entry.commentId,
+        reaction: "eyes"
+      });
+    } else {
+      await tools.github.add_issue_comment({
+        owner: parts[0],
+        repo: parts[1],
+        issue_number: entry.number,
+        reaction: "eyes"
+      });
+    }
+  } catch (err) {
+    // The marker is optional; the queue is not.
+    const message = String(err && err.message ? err.message : err);
+    console.error("reaction failed for " + entry.key + ": " + message);
+    // A 404 is a deleted comment; anything else is a real API failure.
+    if (!/404|not found/i.test(message)) reportFailure("add reaction", message, entry.key);
+  }
+}
+
+// Hand off at most one queued failure per run; the rest stays in the state.
+const report = takeReport(previous);
+return {
+  state: {
+    seen,
+    reviewEpoch,
+    pending,
+    lastError: null,
+    lastPoll: nextPoll,
+    invitations: invitationOutcome.invitations,
+    invitationsError: invitationOutcome.invitationsError,
+    notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage },
+    lastNotificationsError,
+    reported: report.reported,
+    pendingReports: report.pendingReports
+  },
+  ...(report.prompt ? { send: { prompt: report.prompt } } : {})
+};

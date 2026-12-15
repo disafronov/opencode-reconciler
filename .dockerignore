@@ -1,0 +1,5 @@
+# The image only needs the runtime bundle; keep the build context minimal.
+*
+!dispatch/
+!dispatch/reconciler.js
+!dispatch/*.automation.json

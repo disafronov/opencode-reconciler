@@ -1,0 +1,428 @@
+// Tests for the GitHub poller queue.
+//
+// The poller in dispatch/poller-github.automation.json is the deployed code
+// automation. The tests run it exactly as the OpenCode runtime does - as an
+// async function with `tools`, `args` and `state` - against a fake GitHub API
+// and assert on the state it returns. No network is touched.
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const test = require("node:test");
+
+const ROOT = path.resolve(__dirname, "..");
+const { renderDefaults } = require("./helpers");
+const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+PAYLOAD.action.code = renderDefaults(PAYLOAD.action.code);
+// The automation body uses top-level await and return, like a module. Wrap it
+// in an async function with the runtime's globals.
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+const runPoller = new AsyncFunction("tools", "args", "state", PAYLOAD.action.code);
+
+const BOT = "disafronov-bot";
+
+// The actual MCP tool result shape: a text block carrying JSON (verified
+// against openapi-to-mcp for the invitation backend and the official GitHub
+// MCP for notifications), or an isError envelope instead of a thrown error.
+function mcpResult(payload) {
+  return { content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }] };
+}
+
+function mcpError(message) {
+  return { content: [{ type: "text", text: "Error: " + message }], isError: true };
+}
+
+// A GitHub item as the search API returns it.
+function item(number, options) {
+  const opts = options || {};
+  return {
+    number,
+    title: "item " + number,
+    html_url: "https://github.com/o/r/issues/" + number,
+    repository_url: "https://api.github.com/repos/o/r",
+    updated_at: opts.updated || "2026-12-11T10:00:00Z",
+    comments: opts.comments || 0,
+    user: { login: opts.author || "human" },
+    pull_request: opts.pr ? { html_url: "https://github.com/o/r/pull/" + number } : undefined
+  };
+}
+
+// Fake `tools.github` backed by a fixture; reactions are recorded in it too.
+function toolsFor(fixture) {
+  const github = {
+    search_issues: async (request) => {
+      if (fixture.searchError) throw new Error("search failed");
+      const query = request.query;
+      if (query.indexOf("assignee") === 0) return { items: fixture.assigned || [] };
+      if (query.indexOf("review-requested") === 0) return { items: fixture.reviews || [] };
+      if (query.indexOf("author") === 0) return { items: fixture.authored || [] };
+      if (query.indexOf("mentions") === 0) return { items: fixture.mentions || [] };
+      if (query.indexOf("user:") === 0) return { items: fixture.recentlyUpdated || [] };
+      throw new Error("unexpected query: " + query);
+    },
+    issue_read: async (request) => {
+      if (request.method === "get") {
+        const entry = (fixture.items || {})[request.issue_number];
+        if (!entry) throw new Error("unknown item " + request.issue_number);
+        return { issue: entry };
+      }
+      return { comments: (fixture.comments || {})[request.issue_number] || [] };
+    },
+    pull_request_read: async (request) => {
+      if (request.method === "get_reviews") return (fixture.reviewsByPr || {})[request.pullNumber] || [];
+      if (request.method === "get_commits") return (fixture.commitsByPr || {})[request.pullNumber] || [];
+      if (request.method === "get_review_comments") {
+        return { review_threads: (fixture.reviewThreadsByPr || {})[request.pullNumber] || [] };
+      }
+      throw new Error("unexpected method: " + request.method);
+    },
+    add_issue_comment: async (request) => {
+      (fixture.reactions = fixture.reactions || []).push(request);
+      return { id: "reaction" };
+    },
+    add_reply_to_pull_request_comment: async (request) => {
+      (fixture.reactions = fixture.reactions || []).push(request);
+      return { id: "reaction" };
+    }
+  };
+  // The notification and invitation tools are optional backends: a fixture
+  // that does not provide them runs the poller exactly as a deployment
+  // without them.
+  if (fixture.notifications !== undefined) {
+    github.list_notifications = async (request) => {
+      if (fixture.notificationsError) throw new Error(fixture.notificationsError);
+      if (fixture.notificationsEnvelopeError) return mcpError(fixture.notificationsEnvelopeError);
+      const pages = fixture.notifications;
+      const page = Array.isArray(pages) && pages.every((entry) => Array.isArray(entry))
+        ? pages[request.page - 1] || []
+        : pages;
+      return mcpResult(page);
+    };
+  }
+  if (fixture.dismiss !== undefined) {
+    github.dismiss_notification = async (request) => {
+      const failures = fixture.dismissFailures || {};
+      if ((failures[request.threadID] || 0) > 0) {
+        failures[request.threadID] -= 1;
+        throw new Error("dismiss failed");
+      }
+      (fixture.dismissed = fixture.dismissed || []).push(request.threadID);
+      return mcpResult("Notification marked as read");
+    };
+  }
+  const toolset = { github };
+  if (fixture.invitations !== undefined) {
+    toolset["github-extra"] = {
+      github_user_repository_invitations: async (request) => {
+        if (fixture.invitationListError) throw new Error(fixture.invitationListError);
+        if (fixture.invitationListEnvelopeError) return mcpError(fixture.invitationListEnvelopeError);
+        if (fixture.invitationListOddShape) return { unexpected: true };
+        const pages = fixture.invitations;
+        const page = Array.isArray(pages) && pages.every((entry) => Array.isArray(entry))
+          ? pages[request.page - 1] || []
+          : pages;
+        return mcpResult(page);
+      },
+      github_user_repository_invitations_invitation_id: async (request) => {
+        const failure = (fixture.acceptFailures || {})[request.invitation_id];
+        if (failure === "404") throw new Error("GitHub API error: 404 Not Found");
+        if (failure === "envelope") return mcpError("Request failed with status code 500");
+        if (failure) throw new Error(failure);
+        (fixture.accepted = fixture.accepted || []).push(request.invitation_id);
+        // HTTP 204 No Content, as the adapter reports it.
+        return mcpResult("");
+      }
+    };
+  }
+  return toolset;
+}
+
+async function poll(fixture, state) {
+  return runPoller(toolsFor(fixture), null, state);
+}
+
+const HUMAN = { id: 101, created_at: "2026-12-11T10:05:00Z", user: { login: "human" } };
+const BOT_COMMENT = { id: 202, created_at: "2026-12-11T10:10:00Z", user: { login: BOT } };
+
+test("a pending human activity survives newer bot activity and stays self-contained", async () => {
+  // First pass: the human comment queues one activity.
+  const first = await poll({
+    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [HUMAN] }
+  }, null);
+  assert.equal(first.state.pending.length, 1);
+  const queued = first.state.pending[0];
+  assert.equal(queued.stamp, "2026-12-11T10:05:00Z");
+  assert.deepEqual(queued.event, { at: "2026-12-11T10:05:00Z", author: "human", source: "comment", id: 101 });
+  assert.equal(queued.dispatch, true);
+  assert.match(queued.text, /Dispatch rules:/);
+
+  // Second pass: the bot comments. The seen cache moves to the bot event, but
+  // the queued human activity must not be replaced, mutated or acknowledged:
+  // the runner would otherwise drop it.
+  const second = await poll({
+    assigned: [item(1, { updated: "2026-12-11T10:10:00Z", comments: 2 })],
+    comments: { 1: [HUMAN, BOT_COMMENT] }
+  }, first.state);
+  assert.equal(second.state.pending.length, 1);
+  assert.equal(second.state.pending[0].stamp, queued.stamp);
+  assert.equal(second.state.pending[0].text, queued.text);
+  assert.deepEqual(second.state.pending[0].event, queued.event);
+  // The seen cache did move on - which is exactly why the runner must not
+  // classify the entry with it.
+  assert.match(second.state.seen["o/r#1"].e, new RegExp("\\|" + BOT + "$"));
+});
+
+test("an invisible change after bot activity is queued with dispatch intent", async () => {
+  // First sighting of the bot comment only seeds the seen cache.
+  const seeded = await poll({
+    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [BOT_COMMENT] }
+  }, null);
+  assert.equal(seeded.state.pending.length, 0);
+
+  // updated_at moved without a new event (body edit, label): a legitimate
+  // wake-up even though the latest event is the bot's own.
+  const invisible = await poll({
+    assigned: [item(1, { updated: "2026-12-11T10:06:00Z", comments: 1 })],
+    comments: { 1: [BOT_COMMENT] }
+  }, seeded.state);
+  assert.equal(invisible.state.pending.length, 1);
+  assert.equal(invisible.state.pending[0].stamp, "2026-12-11T10:06:00Z");
+  assert.equal(invisible.state.pending[0].event.author, BOT);
+  assert.equal(invisible.state.pending[0].dispatch, true);
+});
+
+test("a new bot event alone queues nothing", async () => {
+  const seeded = await poll({
+    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [BOT_COMMENT] }
+  }, null);
+  const again = await poll({
+    assigned: [item(1, { updated: "2026-12-11T10:12:00Z", comments: 2 })],
+    comments: { 1: [BOT_COMMENT, { id: 303, created_at: "2026-12-11T10:12:00Z", user: { login: BOT } }] }
+  }, seeded.state);
+  assert.equal(again.state.pending.length, 0);
+});
+
+test("the eyes reaction follows the queued event, not the seen cache", async () => {
+  // A human comment queues work; the reaction goes on that comment.
+  const fixture = {
+    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [HUMAN] }
+  };
+  await poll(fixture, null);
+  assert.equal((fixture.reactions || []).length, 1);
+  assert.equal(fixture.reactions[0].comment_id, HUMAN.id);
+});
+
+test("a trusted invitation is accepted and an unknown one stays pending", async () => {
+  const fixture = {
+    invitations: [[
+      { id: 2, inviter: { login: "stranger" }, repository: { full_name: "stranger/repo", owner: { login: "stranger" } } },
+      { id: 1, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/proj", owner: { login: "disafronov" } } }
+    ]]
+  };
+  const first = await poll(fixture, null);
+  assert.deepEqual(fixture.accepted, [1]);
+  assert.equal(first.state.invitations["1"].state, "accepted");
+  assert.equal(first.state.invitations["2"].state, undefined);
+  // A second run must not accept the same invitation again.
+  await poll(fixture, first.state);
+  assert.deepEqual(fixture.accepted, [1]);
+});
+
+test("an unavailable invitation backend does not disrupt polling", async () => {
+  const fixture = {
+    invitations: [],
+    invitationListError: "backend unavailable",
+    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [HUMAN] }
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.invitationsError, "backend unavailable");
+  assert.equal(result.state.pending.length, 1);
+});
+
+test("a notification queues the item and is marked read only on the next run", async () => {
+  const fixture = {
+    assigned: [item(30, { updated: "2026-12-11T10:05:00Z" })],
+    notifications: [[
+      { id: "10", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 30", type: "Issue", url: "https://api.github.com/repos/o/r/issues/30" } }
+    ]],
+    items: {
+      30: { number: 30, title: "item 30", html_url: "https://github.com/o/r/issues/30", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } }
+    },
+    dismiss: [],
+    dismissed: []
+  };
+  const first = await poll(fixture, null);
+  assert.equal(first.state.pending.length, 1);
+  assert.ok(first.state.notifications.ack["10"]);
+  // Not read in the run that queued it: the queue has to be durable first.
+  assert.deepEqual(fixture.dismissed, []);
+  const second = await poll(fixture, first.state);
+  assert.deepEqual(fixture.dismissed, ["10"]);
+  assert.equal(second.state.notifications.ack["10"], undefined);
+});
+
+test("subscription noise is never dispatched", async () => {
+  const fixture = {
+    notifications: [[
+      { id: "40", unread: true, reason: "subscribed", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 34", type: "Issue", url: "https://api.github.com/repos/o/r/issues/34" } }
+    ]],
+    items: {
+      34: { number: 34, title: "item 34", html_url: "https://github.com/o/r/issues/34", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } }
+    },
+    dismiss: []
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 0);
+  assert.deepEqual(result.state.notifications.ack, {});
+});
+
+test("a trusted invitation is accepted even when the search fails", async () => {
+  const fixture = {
+    searchError: true,
+    invitations: [[{ id: 9, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/h", owner: { login: "disafronov" } } }]],
+    accepted: []
+  };
+  const result = await poll(fixture, null);
+  assert.deepEqual(fixture.accepted, [9]);
+  assert.equal(result.state.invitations["9"].state, "accepted");
+  assert.match(result.send.prompt, /poller-github automation failure/);
+});
+
+test("an invitation MCP error envelope is recorded, not read as an empty list", async () => {
+  const fixture = {
+    invitations: [],
+    invitationListEnvelopeError: "Request failed with status code 500",
+    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [HUMAN] }
+  };
+  const result = await poll(fixture, null);
+  assert.match(result.state.invitationsError, /500/);
+  assert.equal(result.state.pending.length, 1);
+});
+
+test("an unexpected invitation shape fails observably without losing state", async () => {
+  const fixture = { invitations: [], invitationListOddShape: true };
+  const result = await poll(fixture, {
+    lastPoll: "2026-12-11T09:00:00Z",
+    invitations: { "9": { attempts: 0 } },
+    invitationsError: null
+  });
+  assert.match(result.state.invitationsError, /unexpected invitation response/);
+  assert.equal(result.state.invitations["9"].attempts, 0);
+});
+
+test("an acceptance MCP error envelope is not a success", async () => {
+  const fixture = {
+    invitations: [[{ id: 8, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/g", owner: { login: "disafronov" } } }]],
+    acceptFailures: { 8: "envelope" }
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.invitations["8"].state, undefined);
+  assert.equal(result.state.invitations["8"].attempts, 1);
+  assert.match(result.state.invitations["8"].lastError, /500/);
+});
+
+test("a trusted invitation recovers after a long backoff", async () => {
+  const fixture = {
+    invitations: [[{ id: 7, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/f", owner: { login: "disafronov" } } }]],
+    accepted: []
+  };
+  const result = await poll(fixture, {
+    lastPoll: "2026-12-11T09:00:00Z",
+    invitations: { "7": { attempts: 12, lastError: "hiccup", nextAttemptAt: new Date(Date.now() - 1000).toISOString() } }
+  });
+  assert.deepEqual(fixture.accepted, [7]);
+  assert.equal(result.state.invitations["7"].state, "accepted");
+});
+
+test("a newer event in an acked thread is queued before it is marked read", async () => {
+  const fixture = {
+    notifications: [[{ id: "70", unread: true, reason: "assign", updated_at: "2026-12-11T10:20:00Z", subject: { title: "item 41", type: "Issue", url: "https://api.github.com/repos/o/r/issues/41" } }]],
+    items: { 41: { number: 41, title: "item 41", html_url: "https://github.com/o/r/issues/41", updated_at: "2026-12-11T10:20:00Z", comments: 2, user: { login: "human" } } },
+    comments: { 41: [HUMAN, { id: 705, created_at: "2026-12-11T10:20:00Z", user: { login: "human" } }] },
+    dismiss: [],
+    dismissed: []
+  };
+  const result = await poll(fixture, {
+    lastPoll: "2026-12-11T09:00:00Z",
+    notifications: {
+      seen: { "70": "2026-12-11T10:15:00Z" },
+      ack: { "70": { key: "o/r#41", stamp: "2026-12-11T10:15:00Z", attempts: 0 } }
+    }
+  });
+  assert.deepEqual(fixture.dismissed, []);
+  assert.equal(result.state.pending.length, 1);
+  assert.equal(result.state.notifications.ack["70"].stamp, "2026-12-11T10:20:00Z");
+});
+
+test("a failed notification listing does not dismiss a pending ack", async () => {
+  const fixture = { notifications: [], notificationsError: "listing failed", dismiss: [], dismissed: [] };
+  const result = await poll(fixture, {
+    lastPoll: "2026-12-11T09:00:00Z",
+    notifications: { seen: {}, ack: { "71": { key: "o/r#42", stamp: "2026-12-11T10:15:00Z", attempts: 0 } } }
+  });
+  assert.deepEqual(fixture.dismissed, []);
+  assert.ok(result.state.notifications.ack["71"]);
+});
+
+test("the notification window rotates past persistent unread noise", async () => {
+  const noisePage = [];
+  for (let index = 0; index < 50; index += 1) {
+    noisePage.push({
+      id: "9" + index,
+      unread: true,
+      reason: "subscribed",
+      updated_at: "2026-12-11T09:00:00Z",
+      subject: { title: "noise " + index, type: "Issue", url: "https://api.github.com/repos/o/r/issues/" + (500 + index) }
+    });
+  }
+  const fixture = {
+    notifications: [
+      noisePage,
+      noisePage,
+      noisePage,
+      noisePage,
+      [{ id: "80", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 50", type: "Issue", url: "https://api.github.com/repos/o/r/issues/50" } }]
+    ],
+    items: { 50: { number: 50, title: "item 50", html_url: "https://github.com/o/r/issues/50", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } } },
+    dismiss: []
+  };
+  const first = await poll(fixture, null);
+  assert.equal(first.state.pending.length, 0);
+  assert.equal(first.state.notifications.page, 5);
+  const second = await poll(fixture, first.state);
+  assert.equal(second.state.pending.length, 1);
+  assert.equal(second.state.pending[0].key, "o/r#50");
+});
+
+test("notification-only pending work survives until the runner delivers it", async () => {
+  // The search does not see the item yet (index lag, or it matches none of
+  // the polled queries): only the notification queued it.
+  const fixture = {
+    assigned: [],
+    notifications: [[
+      { id: "90", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 60", type: "Issue", url: "https://api.github.com/repos/o/r/issues/60" } }
+    ]],
+    items: {
+      60: { number: 60, title: "item 60", html_url: "https://github.com/o/r/issues/60", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } }
+    },
+    dismiss: []
+  };
+  const first = await poll(fixture, null);
+  assert.equal(first.state.pending.length, 1);
+  assert.ok(first.state.notifications.ack["90"]);
+  // The next poll acknowledges the thread; the search still does not see the
+  // item, but the queued work must not be pruned before delivery.
+  const second = await poll(fixture, first.state);
+  assert.equal(second.state.notifications.ack["90"], undefined);
+  assert.equal(second.state.pending.length, 1);
+  // Even when the thread is no longer listed at all.
+  const third = await poll({ ...fixture, notifications: [] }, second.state);
+  assert.equal(third.state.pending.length, 1);
+});
