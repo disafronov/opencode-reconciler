@@ -152,7 +152,7 @@ function pages(endpoint) {
       throw new Error("incomplete page " + endpoint);
     }
     const next = response.cursor.next;
-    if (next === null || next === undefined) return items;
+    if (next === null) return items;
     if (typeof next !== "string" || !next || seen.has(next)) throw new Error("invalid cursor " + endpoint);
     seen.add(next);
     url = endpoint.split("?")[0] + "?cursor=" + encodeURIComponent(next);
@@ -175,6 +175,7 @@ function completion(messages, task) {
   if (!idle || !assistant || idle.outcome !== "succeeded" ||
       messages.indexOf(idle) >= messages.indexOf(assistant) ||
       messages.indexOf(assistant) >= messages.indexOf(task) ||
+      messages.slice(0, messages.indexOf(assistant)).some(m => m.type === "user") ||
       !assistant.time?.completed || assistant.error || !Array.isArray(assistant.content)) return false;
   // A final reply must contain only the exact marker, not tool output or other text.
   const parts = assistant.content.filter(p => p.type === "text");
@@ -267,24 +268,32 @@ function main() {
       const retryAfter = latestIdle?.error?.retryAfterMs;
       if (Number.isFinite(retryAfter) && Date.now() < idle + retryAfter) continue;
       if (Object.prototype.hasOwnProperty.call(data(api("get", "/api/session/active"), "active sessions", false), session.id)) continue;
+      const fresh = data(api("get", endpoint), "session", false);
+      if (!owned(fresh) || fresh.revert || fresh.time?.busy !== current.time?.busy ||
+          fresh.time?.idle !== current.time?.idle || fresh.time?.updated !== current.time?.updated ||
+          fresh.outcome !== current.outcome) continue;
       if (DRY) { log("would investigate " + session.id); continue; }
+      // Reconcile an accepted prompt before any subsequent recovery decision.
+      if (record.pendingPrompt && (messages.some(m => m.id === record.pendingPrompt) ||
+          inbox.some(m => m.id === record.pendingPrompt))) {
+        record.recoveryPrompts++;
+        delete record.pendingPrompt;
+        save();
+      }
       // Native HTTP recovery: steering an existing pending item wakes execution without adding a prompt.
       // There is no standalone resume endpoint in OpenCode 2.5.0.
       if (inbox.length && record.nativeWake !== inbox[0].id) {
-        record.nativeWake = inbox[0].id;
-        save();
         actions++;
         api("patch", endpoint + "/inbox/" + encodeURIComponent(inbox[0].id), { delivery: "steer" });
+        record.nativeWake = inbox[0].id;
+        save();
         continue;
       }
-      // A recovery accepted before a crash can be recognized by its durable ID.
-      if (record.pendingPrompt) {
-        const found = messages.some(m => m.id === record.pendingPrompt) || inbox.some(m => m.id === record.pendingPrompt);
-        if (found) {
-          record.recoveryPrompts++;
-          delete record.pendingPrompt;
-          save();
-        }
+      if (inbox.length) {
+        // Do not enqueue a second prompt while the previous one is undelivered.
+        reportFailure("stuck inbox " + session.id + " " + inbox[0].id,
+          "Pending input did not drain after native wake", session.title);
+        continue;
       }
       if (record.recoveryPrompts >= max && !record.pendingPrompt) {
         record.status = "exhausted";
