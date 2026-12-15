@@ -1,0 +1,179 @@
+# Integration dispatch
+
+Desired-state bundle for the integration worker: one system session and three
+native OpenCode automations, managed externally through the OpenCode CLI/API.
+No dispatcher plugin is required.
+
+## Control loops
+
+| Component | Interval | Purpose |
+|---|---|---|
+| Reconciler | 10 seconds (`RECONCILE_INTERVAL`; same default in `reconciler.js`) | Converges the system session and automation definitions. |
+| GitHub poller | 5 minutes | Detects GitHub activity and queues work. |
+| Runner | 1 minute | Delivers queued work, provisions worktrees and performs cleanup. |
+| Nudger | 10 minutes | Nudges recently stopped ticket sessions without a detected result or conclusion. |
+
+The reconciler runs in a separate Compose service. The other three loops use
+native OpenCode automations.
+
+Each reconciliation pass:
+
+1. Ensures the system session (`ses_system` by default, title
+   `System Session (DO NOT TOUCH)`, agent `build`) exists and converges its
+   title, agent, model and directory to the configured values. A session moved
+   to another project is moved back to `SYSTEM_SESSION_DIRECTORY` (`/srv` by
+   default) with a `steer` delivery: the move lands on the next safe step
+   boundary, never mid-execution.
+2. For each automation payload:
+   - creates it when missing;
+   - deletes duplicates with the same name;
+   - replaces it when its action, trigger or anchor session differs, creating
+     the replacement before deleting the old automation and carrying live
+     state (or the existing bootstrap seed) forward;
+   - resumes it when not active.
+
+The bundle defines the desired automations; the reconciler does not prune
+automations whose payload files have been removed.
+
+## System session
+
+The session is the execution context for the automations, so the reconciler
+owns its identity and keeps it marked as untouchable. All four values have a
+self-contained default in `reconciler.js` and can be overridden through the
+reconciler environment file (`.reconciler.env`); none of them is required:
+
+| Variable | Default |
+|---|---|
+| `SYSTEM_SESSION_ID` | `ses_system` |
+| `SYSTEM_SESSION_TITLE` | `System Session (DO NOT TOUCH)` |
+| `SYSTEM_SESSION_AGENT` | `build` |
+| `SYSTEM_SESSION_DIRECTORY` | `/srv` |
+
+Compose defines none of them, so the defaults apply unless the env file sets
+an override. The title is converged through `PATCH /api/session/{id}`; the
+agent, model and directory use their dedicated endpoints.
+
+After upgrading from the old dispatcher identity, the old `ses_dispatcher`
+session may remain in the workspace: it is neither migrated nor deleted. The
+reconciler manages only the system session.
+
+## Failure reporting
+
+The system session is the self-diagnosis console. Each automation reports its
+own genuine failures directly: one actionable notification per distinct
+failure, with the automation name, the failing operation, sanitized diagnostic
+context and an instruction to investigate and fix or report. There is no
+central collector and no cross-automation reporting. Expected conditions (lock
+contention, backoff retries, normal skips) are only logged.
+
+Runner and Nudger post each notification through the OpenCode API and keep
+undelivered reports pending in their ledger (`runner-reports.json`,
+`nudger-reports.json` in `$DISPATCH_STATE_DIR`). A pending report is retried on
+later passes, even healthy ones, and moves to the delivered fingerprints only
+after the delivery succeeded; identical failures are deduplicated.
+
+The GitHub poller is a code automation: a run returns at most one `send`, so
+distinct failures are queued in the automation state and handed off one per
+run. Unsent entries are never evicted; only the delivered fingerprints are
+bounded. The runtime commits the state only after the handoff is durable: in
+`anomalyco/opencode` v2.5.0, `packages/core/src/automation.ts` passes the
+state-writing `complete` callback to `sessions.prompt`, so it runs only once
+the prompt is admitted. An undelivered notification therefore stays queued and
+is retried instead of being marked as reported.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `reconciler.js` | One reconciliation pass (supports `--dry-run`). |
+| `poller-github.automation.json` | GitHub work poller: turns activity into the queue; accepts trusted invitations and processes notifications when those backends are available. |
+| `runner.automation.json` | Queue delivery, session and worktree lifecycle. |
+| `nudger.automation.json` | Detects and nudges potentially unfinished sessions. |
+
+The payloads are generated from the sources at the repository root
+(`make payload`); the regression tests live in `test/`.
+
+## Queue and delivery
+
+The poller queues one self-contained entry per activity: its own stamp, the
+event that caused it (identity and author) and an explicit dispatch intent.
+The runner never re-classifies a queued entry with the newer mutable `seen`
+cache - a newer bot event must not acknowledge older human work.
+
+The poller also accepts repository invitations from trusted actors through the
+optional `github-extra` backend and resolves actionable notifications through
+the same queue when the GitHub MCP exposes the notification tools. Both phases
+are optional: without those tools it falls back to search polling, unknown
+invitations stay pending, and a notification is marked read only after the run
+that queued its work persisted its state and only when the listing shows no
+newer activity in that thread. Failed invitation acceptances back off across
+runs (capped, never abandoned), and the notification window rotates so
+persistent unread noise cannot starve later threads. Tool results are
+validated: the unwrapped payload and the raw MCP result are both understood,
+and an `isError` envelope is an error, never an empty list or a success. Work
+queued from a notification alone stays in the queue for a bounded time (7 days)
+even after the thread was marked read and while the search does not see the
+item yet, so the runner can still deliver it.
+
+The runner keeps a ledger (`$DISPATCH_STATE_DIR/runner.json`, by default
+`/home/node/.local/state/runner.json`) mapping `<poller>|<item>` to the last
+delivered stamp. Delivery is **at-least-once**: the stamp is committed only
+after the prompt was accepted, so a crash in between re-delivers that activity
+on the next pass (the API has no idempotency key). A missing ledger is a fresh
+start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
+being silently replaced.
+
+## Updating a poller
+
+The automation payloads are build artifacts: edit the source
+(`poller-code.js`, `runner-code.js`, `nudger-code.js` or `lib/`), run
+`make payload` and commit the regenerated JSON. The reconciler picks the
+change up on its next pass and reseeds the automation from its live state.
+
+## Session and worktree lifecycle
+
+The runner owns both provisioning and cleanup. It uses Linux abstract-namespace
+socket locks to serialize passes and coordinate worktree operations. The kernel
+releases the locks when the holder exits; there is no stale-lock takeover.
+
+At the start of a pass, the runner lists sessions, cleans orphan worktrees
+under its managed roots and removes inactive dispatcher-owned ticket sessions
+older than seven days. Cleanup reads the complete cursor-paginated session
+inventory and fails closed on a failed or malformed page, an invalid cursor or
+a malformed session entry; a complete listing without the system session is
+treated the same way. Ownership is compared on canonical (`realpath`)
+directories and revalidated right before a removal. A worktree that is dirty,
+has unpushed commits or has live processes inside it is kept - processes are
+never killed - and removal uses `git worktree remove` without `--force`, so git
+itself refuses a worktree that changed after the check.
+
+The nudger does not clean worktrees. It considers recently stopped ticket
+sessions (within two hours), checks recent messages for evidence of work or an
+explicit conclusion, and sends at most three nudges per pass. Its ledger
+records sessions already nudged. These checks are heuristic, not proof of
+completion.
+
+The reconciler talks to the server over plain HTTP with Basic auth (user
+`opencode`), so it needs the OpenCode server password when the server enables
+auth: it reads `OPENCODE_PASSWORD`. In Compose that single value lives in
+`.reconciler.env`; the reconciler receives no other credential and needs no
+OpenCode runtime.
+
+## Test
+
+```sh
+OPENCODE_SERVER=http://127.0.0.1:4096 node dispatch/reconciler.js --dry-run
+OPENCODE_SERVER=http://127.0.0.1:4096 node dispatch/reconciler.js --once
+make test
+```
+
+`make test` runs the poller scenario harness and the regression suite in
+`test/`: it extracts the automation code from the payloads, so it covers
+exactly what is deployed.
+
+The GitHub poller registers its core tools by default. Set
+`DISPATCH_GITHUB_INVITATIONS=1` when OpenCode exposes the `github-extra`
+invitation tools. Set `DISPATCH_GITHUB_NOTIFICATIONS=1` when the GitHub MCP
+server exposes both `list_notifications` and `dismiss_notification`. Set these
+flags in the Compose project environment and recreate the reconciler. OpenCode
+validates all referenced tools when it registers an automation.

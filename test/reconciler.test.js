@@ -1,0 +1,198 @@
+// Regression tests for the reconciler's system session convergence.
+//
+// The reconciler is a standalone script: `--once` runs exactly one pass and
+// talks plain HTTP to the OpenCode API. Each test starts it as a child process
+// against a local mock server and asserts on the requests it makes, so the
+// tests cover the real configuration defaults and the real API calls without
+// needing an OpenCode runtime.
+"use strict";
+
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const http = require("node:http");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+
+const RECONCILER = path.join(__dirname, "..", "dispatch", "reconciler.js");
+const DEFAULT_TITLE = "System Session (DO NOT TOUCH)";
+
+// A session that already matches the built-in desired state.
+function convergedSession(overrides) {
+  return Object.assign(
+    {
+      id: "ses_system",
+      title: DEFAULT_TITLE,
+      agent: "build",
+      model: { id: "model", providerID: "provider" },
+      location: { directory: "/srv" }
+    },
+    overrides
+  );
+}
+
+// Runs one reconciler pass against a mock OpenCode API.
+// `respond(request)` returns {status, body} for a recorded request of the
+// shape {method, path, body}; the resolved value lists the requests in order.
+function run(respond, env) {
+  return new Promise((resolve, reject) => {
+    const requests = [];
+    const server = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => (raw += chunk));
+      req.on("end", () => {
+        const request = { method: req.method, path: req.url, body: raw ? JSON.parse(raw) : null };
+        requests.push(request);
+        const reply = respond(request) || {};
+        res.writeHead(reply.status || 200, {
+          "content-type": "application/json",
+          // No keep-alive: the child process must exit as soon as the pass ends.
+          connection: "close"
+        });
+        res.end(reply.body === undefined ? "" : JSON.stringify(reply.body));
+      });
+    });
+    server.listen(0, "127.0.0.1", () => {
+      const dispatchDir = fs.mkdtempSync(path.join(os.tmpdir(), "reconciler-test-"));
+      // An explicit environment: inherited values must not leak into a test.
+      const childEnv = Object.assign(
+        {
+          PATH: process.env.PATH,
+          OPENCODE_SERVER: "http://127.0.0.1:" + server.address().port,
+          OPENCODE_PASSWORD: "test-password",
+          BOT_LOGIN: "test-bot",
+          BOT_EMAIL: "test-bot@example.com",
+          MAINTAINER_LOGIN: "test-maintainer",
+          DISPATCH_DIR: dispatchDir
+        },
+        env
+      );
+      const child = spawn(process.execPath, [RECONCILER, "--once"], {
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let output = "";
+      child.stdout.on("data", (chunk) => (output += chunk));
+      child.stderr.on("data", (chunk) => (output += chunk));
+      child.on("error", reject);
+      child.on("exit", (code) => {
+        server.close();
+        fs.rmSync(dispatchDir, { recursive: true, force: true });
+        resolve({ code, output, requests });
+      });
+    });
+  });
+}
+
+test("creates the system session with the built-in defaults", async () => {
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { status: 404, body: { error: "not found" } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: { id: "model", providerID: "provider" } } };
+    }
+    return { body: { data: {} } };
+  });
+
+  const create = requests.find((request) => request.method === "POST" && request.path === "/api/session");
+  assert.ok(create, "the session is created");
+  assert.equal(create.body.id, "ses_system");
+  assert.equal(create.body.title, DEFAULT_TITLE);
+  assert.equal(create.body.agent, "build");
+  assert.deepEqual(create.body.location, { directory: "/srv" });
+});
+
+test("the four system session overrides replace the defaults", async () => {
+  const { requests } = await run(
+    (request) => {
+      if (request.method === "GET" && request.path === "/api/session/ses_custom") {
+        return { status: 404, body: { error: "not found" } };
+      }
+      if (request.method === "GET" && request.path === "/api/model/default") {
+        return { body: { data: { id: "model", providerID: "provider" } } };
+      }
+      return { body: { data: {} } };
+    },
+    {
+      SYSTEM_SESSION_ID: "ses_custom",
+      SYSTEM_SESSION_TITLE: "Custom Session",
+      SYSTEM_SESSION_AGENT: "plan",
+      SYSTEM_SESSION_DIRECTORY: "/srv/custom"
+    }
+  );
+
+  const create = requests.find((request) => request.method === "POST" && request.path === "/api/session");
+  assert.ok(create, "the session is created");
+  assert.equal(create.body.id, "ses_custom");
+  assert.equal(create.body.title, "Custom Session");
+  assert.equal(create.body.agent, "plan");
+  assert.deepEqual(create.body.location, { directory: "/srv/custom" });
+});
+
+test("legacy dispatcher overrides are ignored", async () => {
+  const { requests } = await run(
+    (request) => {
+      if (request.method === "GET" && request.path === "/api/session/ses_system") {
+        return { status: 404, body: { error: "not found" } };
+      }
+      if (request.method === "GET" && request.path === "/api/model/default") {
+        return { body: { data: { id: "model", providerID: "provider" } } };
+      }
+      return { body: { data: {} } };
+    },
+    {
+      DISPATCHER_SESSION_ID: "ses_legacy",
+      DISPATCHER_SESSION_TITLE: "Legacy",
+      DISPATCHER_AGENT: "plan",
+      DISPATCHER_DIRECTORY: "/legacy"
+    }
+  );
+
+  const create = requests.find((request) => request.method === "POST" && request.path === "/api/session");
+  assert.ok(create, "the session is created");
+  assert.equal(create.body.id, "ses_system");
+  assert.equal(create.body.title, DEFAULT_TITLE);
+  assert.equal(create.body.agent, "build");
+  assert.deepEqual(create.body.location, { directory: "/srv" });
+});
+
+test("converges the title of an existing session", async () => {
+  const session = convergedSession({ title: "Old title" });
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { body: { data: session } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: session.model } };
+    }
+    if (request.method === "PATCH" && request.path === "/api/session/ses_system") {
+      return { status: 204 };
+    }
+    return { status: 500, body: { error: "unexpected request" } };
+  });
+
+  const writes = requests.filter((request) => request.method !== "GET");
+  assert.deepEqual(
+    writes.map((request) => [request.method, request.path]),
+    [["PATCH", "/api/session/ses_system"]]
+  );
+  assert.deepEqual(writes[0].body, { title: DEFAULT_TITLE });
+});
+
+test("makes no writes when the session is already converged", async () => {
+  const session = convergedSession();
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { body: { data: session } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: session.model } };
+    }
+    return { status: 500, body: { error: "unexpected request" } };
+  });
+
+  const writes = requests.filter((request) => request.method !== "GET");
+  assert.deepEqual(writes, []);
+});
