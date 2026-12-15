@@ -7,8 +7,7 @@ const TEST_PARAMETERS = {
   BOT_EMAIL: "367550453+disafronov-bot@users.noreply.github.com",
   MAINTAINER_LOGIN: "disafronov"
 };
-const source = fs
-  .readFileSync(__dirname + "/poller-code.js", "utf8")
+const source = JSON.parse(fs.readFileSync(__dirname + "/dispatch/poller-github.automation.json", "utf8")).action.code
   .replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) =>
     TEST_PARAMETERS[name] !== undefined ? TEST_PARAMETERS[name] : fallback !== undefined ? fallback : match
   );
@@ -537,7 +536,10 @@ async function scenario(name, fixture, state, check) {
     (pending) =>
       pending.length === 1 &&
       pending[0].directory === "/srv/github.com/o/r" &&
-      pending[0].text.indexOf("Dispatch rules:") !== -1
+      pending[0].contractVersion === 2 &&
+      pending[0].text.includes("GitHub task instructions:") &&
+      pending[0].text.includes("Closes #N") &&
+      !pending[0].text.includes("Execution contract:")
         ? null
         : "expected a composed queue entry"
   );

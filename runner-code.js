@@ -36,6 +36,7 @@ const STATE_DIR = "{{DISPATCH_STATE_DIR:/home/node/.local/state}}";
 const LEDGER = STATE_DIR + "/runner.json";
 // Sessions started per pass; the next pass continues the queue.
 const MAX_START = 3;
+const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
 // Two kernel-owned locks, both Linux abstract-namespace sockets: bind() is
@@ -162,12 +163,6 @@ function flushFailures() {
 
 
 
-// "<repo>#<number>" from a session title.
-function itemKey(title) {
-  const match = /^(?:[A-Za-z0-9_.-]+\/)?([A-Za-z0-9_.-]+)#(\d+):/.exec(title || "");
-  return match ? match[1] + "#" + match[2] : null;
-}
-
 // The technical session id is derived from the item - poller, repository,
 // issue or PR, number - so the server itself guarantees one session per
 // ticket: creating an existing id returns the existing session unchanged.
@@ -176,7 +171,7 @@ function itemKey(title) {
 function sessionIdFor(pollerName, entry) {
   const service = String(pollerName || "").replace(/^poller-/, "").replace(/[^A-Za-z0-9]+/g, "_");
   const repo = String(entry.repo || "unknown").replace(/[^A-Za-z0-9]+/g, "_");
-  const kind = /\/pull\/\d+/.test(entry.url || "") ? "pr" : "issue";
+  const kind = entry.ticketType;
   const digest = crypto
     .createHash("sha1")
     .update([pollerName, entry.repo, kind, entry.number].join("|"))
@@ -507,6 +502,128 @@ function cleanupStaleSessions(sessions, active) {
   return removed;
 }
 
+// Queue contract v2 supplies a source-neutral ticket type. Keep the existing
+// session ID format so a rollout does not abandon existing sessions.
+function validTicket(entry) {
+  return typeof entry.key === "string" && entry.key.length > 0 &&
+    typeof entry.repo === "string" && entry.repo.length > 0 &&
+    Number.isSafeInteger(entry.number) && entry.number > 0 &&
+    ["issue", "pr"].includes(entry.ticketType);
+}
+
+function strictlyInside(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative !== "" && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
+}
+
+function gitOutput(directory, args) {
+  return execFileSync("git", ["-C", directory, ...args], { encoding: "utf8" }).trim();
+}
+
+// Check the nearest existing parent before creating a missing path; reject
+// symlink escapes and noncanonical relative or traversal paths.
+function projectDirectory(entry, provision) {
+  const directory = entry.directory;
+  const workspace = fs.realpathSync(WORKSPACE_ROOT);
+  if (typeof directory !== "string" || path.resolve(directory) !== directory ||
+      !strictlyInside(path.resolve(WORKSPACE_ROOT), directory)) {
+    throw new Error("repository directory outside workspace");
+  }
+  let ancestor = directory;
+  while (!fs.existsSync(ancestor)) ancestor = path.dirname(ancestor);
+  const canonicalParent = fs.realpathSync(ancestor);
+  if (canonicalParent !== workspace && !strictlyInside(workspace, canonicalParent)) {
+    throw new Error("repository directory escapes workspace");
+  }
+  if (!fs.existsSync(directory + "/.git")) {
+    if (!provision) throw new Error("repository checkout missing");
+    if (fs.existsSync(directory) && fs.readdirSync(directory).length) {
+      throw new Error("nonempty project directory is not a repository");
+    }
+    const remote = "https://" + directory.slice(WORKSPACE_ROOT.length + 1) + ".git";
+    fs.mkdirSync(directory, { recursive: true });
+    execFileSync("git", ["clone", remote, directory], { encoding: "utf8" });
+  }
+  const canonical = fs.realpathSync(directory);
+  if (!strictlyInside(workspace, canonical) ||
+      fs.realpathSync(gitOutput(canonical, ["rev-parse", "--show-toplevel"])) !== canonical) {
+    throw new Error("repository checkout is not the expected workspace root");
+  }
+  return canonical;
+}
+
+// A dedicated checkout must really be a linked worktree of this repository,
+// not just a directory with a plausible name. Never reuse another root
+// session's directory. Child sessions may share their own parent's checkout.
+function validateWorktree(repo, directory, sessionID) {
+  if (typeof directory !== "string" || !fs.existsSync(directory)) throw new Error("worktree directory missing");
+  const canonical = fs.realpathSync(directory);
+  if (canonical === repo || !WORKTREE_ROOTS.some(root =>
+      fs.existsSync(root) && strictlyInside(fs.realpathSync(root), canonical))) {
+    throw new Error("not a dedicated managed worktree");
+  }
+  if (fs.realpathSync(gitOutput(canonical, ["rev-parse", "--show-toplevel"])) !== canonical) {
+    throw new Error("worktree path is not its checkout root");
+  }
+  const common = dir => fs.realpathSync(gitOutput(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  if (common(repo) !== common(canonical)) throw new Error("worktree belongs to a different repository");
+  const registered = gitOutput(repo, ["worktree", "list", "--porcelain"])
+    .split("\n").filter(line => line.startsWith("worktree "))
+    .map(line => normalizeDirectory(line.slice(9)));
+  if (!registered.includes(canonical)) throw new Error("worktree is not registered with the repository");
+  const inventory = readSessionInventory();
+  if (!inventory.ok) throw new Error("cannot verify worktree ownership: " + inventory.reason);
+  if (inventory.sessions.some(other => other.id !== sessionID &&
+      other.parentID !== sessionID && normalizeDirectory(other.location.directory) === canonical)) {
+    throw new Error("worktree is owned by another session");
+  }
+  return canonical;
+}
+
+function provisionWorktree(repo, entry, sessionID) {
+  // Use a source-scoped session identity rather than repo basename + number.
+  // Existing sessions keep their validated legacy worktree/branch unchanged.
+  const token = crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
+  const branch = "dispatch-" + entry.ticketType + "-" + entry.number + "-" + token;
+  const worktree = path.join(WORKTREE_ROOT, branch);
+  fs.mkdirSync(WORKTREE_ROOT, { recursive: true });
+  if (!fs.existsSync(worktree)) {
+    // Do not discard unfinished legacy work after a session was removed.
+    const legacy = path.join(WORKTREE_ROOT, entry.repo.replace("/", "-") + "-issue" + entry.number);
+    if (fs.existsSync(legacy)) throw new Error("legacy worktree needs ownership reconciliation: " + legacy);
+    try {
+      gitOutput(repo, ["worktree", "add", "-b", branch, worktree, baseRef(repo)]);
+    } catch (err) {
+      // A previous worktree may have been safely cleaned up while its branch
+      // remains. Reattach that exact source-scoped branch, or fail closed.
+      try {
+        gitOutput(repo, ["worktree", "add", worktree, branch]);
+      } catch (err2) {
+        const reason = (e) => (e && e.message ? e.message : e);
+        // The fallback error alone hides why the first attempt failed.
+        throw new Error("worktree add failed: " + reason(err2) + " (base attempt: " + reason(err) + ")");
+      }
+    }
+  }
+  return validateWorktree(repo, worktree, sessionID);
+}
+
+function activeSessions() {
+  const response = api("get", "/api/session/active");
+  const active = response && response.data;
+  if (!active || typeof active !== "object" || Array.isArray(active)) throw new Error("invalid active-session response");
+  return active;
+}
+
+function deliver(sessionID, entry) {
+  if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) return false;
+  api("post", "/api/session/" + sessionID + "/prompt", {
+    text: entry.text + "\n\n" + EXECUTION_INSTRUCTIONS,
+    resume: true
+  });
+  return true;
+}
+
 function pass() {
   // One session listing per pass for the stale-session cleanup and the item
   // checks; the worktree cleanup reads its own complete inventory. Entries
@@ -517,8 +634,7 @@ function pass() {
   const allSessions = Array.isArray(allSessionsRaw)
     ? allSessionsRaw.filter((session) => session && typeof session === "object" && typeof session.id === "string" && session.id)
     : [];
-  const activeRaw = (api("get", "/api/session/active") || {}).data;
-  const active = activeRaw && typeof activeRaw === "object" ? activeRaw : {};
+  const active = activeSessions();
   // Cleanup first: worktrees created by this pass must never look orphaned.
   cleanupOrphanWorktrees();
   cleanupStaleSessions(allSessions, active);
@@ -540,15 +656,6 @@ function pass() {
   }
   const processed = ledger.processed || {};
 
-  // Any running session owns its item. A session update time is not
-  // evidence that a particular activity was delivered, so activity newer
-  // than the last delivered stamp stays pending until a worker receives it.
-  const activeByKey = {};
-  for (const session of allSessions) {
-    const key = itemKey(session.title);
-    if (key && active[session.id]) activeByKey[key] = session.id;
-  }
-
   const fallback = api("get", "/api/model/default");
   const model = fallback && fallback.data
     ? { id: fallback.data.id || fallback.data.modelID, providerID: fallback.data.providerID }
@@ -560,7 +667,6 @@ function pass() {
   for (const poller of pollers) {
   if (started >= MAX_START) break;
   const state = poller.state || {};
-  const seen = state.seen || {};
   const pending = state.pending || [];
   for (const entry of pending) {
     if (started >= MAX_START) break;
@@ -571,123 +677,67 @@ function pass() {
     // The ledger is scoped per poller: two services may use the same key.
     const ledgerKey = poller.name + "|" + entry.key;
     if (!stamp || processed[ledgerKey] === stamp) continue;
-    if (!entry.text || !entry.title) continue;
-    // No dispatch intent means nothing to start.
+    // No-dispatch intent is source-owned and can be acknowledged unchanged.
     if (entry.dispatch === false) {
       processed[ledgerKey] = stamp;
       changed = true;
       continue;
     }
-    // A running session for the item owns it until it finishes.
-    const item = itemKey(entry.title);
-    const owner = item ? activeByKey[item] : null;
-    if (owner) {
-      // Keep it pending: the running session has not received this activity.
-      log("pending " + entry.title + ": session " + owner + " is active");
+    // An upgraded producer migrates its own pending records. Never deliver a
+    // stale mixed-policy prompt during the rolling upgrade.
+    if (entry.contractVersion !== 2) {
+      log("pending " + entry.key + ": waiting for producer queue contract v2");
       continue;
     }
-    // One session per item, enforced by the server: the id is derived from
-    // the item, and creating an existing id returns the existing session.
-    const sessionID = entry.number ? sessionIdFor(poller.name, entry) : null;
-    let existing = null;
-    if (sessionID) {
-      try {
-        existing = api("get", "/api/session/" + sessionID).data;
-      } catch (err) {
-        existing = null;
-        if (isNotFound(err)) {
-          // A missing session is the normal state of queued work: it was
-          // cleaned up or never created. The pass provisions it below.
-          log("session " + sessionID + " does not exist yet");
-        } else {
-          log("session lookup failed for " + sessionID + ": " + (err && err.message ? err.message : err));
-          reportFailure("look up pending session", err, sessionID);
-        }
-      }
+    if (!entry.text || !entry.title || !validTicket(entry)) {
+      reportFailure("validate queued item", "invalid v2 task contract", entry.key);
+      continue;
     }
-    if (existing) {
-      if (active[sessionID]) {
-        // Keep it pending: the running session has not received this activity.
-        log("pending " + entry.title + ": session " + sessionID + " is active");
+    const sessionID = sessionIdFor(poller.name, entry);
+    if (Object.prototype.hasOwnProperty.call(active, sessionID)) {
+      log("pending " + entry.title + ": session " + sessionID + " is active");
+      continue;
+    }
+    let existing;
+    try {
+      const response = api("get", "/api/session/" + sessionID);
+      existing = response && response.data;
+      if (!existing || existing.id !== sessionID) throw new Error("invalid session lookup response");
+    } catch (err) {
+      if (!isNotFound(err)) {
+        reportFailure("look up pending session", err, sessionID);
         continue;
       }
-      try {
-        api("post", "/api/session/" + sessionID + "/prompt", { text: entry.text, resume: true });
-        processed[ledgerKey] = stamp;
-        changed = true;
-        log("delivered to " + sessionID + " " + entry.title);
-      } catch (err) {
-        log("deliver failed " + entry.title + ": " + (err && err.message ? err.message : err));
-        reportFailure("deliver pending item", err, entry.title);
-      }
-      continue;
     }
     try {
-      // A session always starts inside its project - never in the workspace
-      // root. The project directory is created when it is missing, and the
-      // source is cloned into it (the path mirrors the remote repository).
-      let directory = entry.directory || "";
-      if (directory.indexOf(WORKSPACE_ROOT + "/") !== 0) {
-        // Outside the workspace (or the root itself): a session must work in a
-        // project subdirectory. Nothing to locate: retrying cannot help.
-        log("no repository directory for " + entry.title + "; skipped");
-        processed[ledgerKey] = stamp;
-        changed = true;
-        continue;
-      }
-      if (!fs.existsSync(directory + "/.git")) {
-        // The path under the workspace mirrors the remote repository, so the
-        // clone URL is derived from it.
-        const existing = fs.existsSync(directory) ? fs.readdirSync(directory) : [];
-        if (existing.length > 0) {
-          // Not empty: never overwritten, the session gets the directory as is.
-          log("not cloning into " + directory + " (not empty)");
-        } else {
-          const remote = "https://" + directory.slice(WORKSPACE_ROOT.length + 1) + ".git";
-          fs.mkdirSync(directory, { recursive: true });
-          execFileSync("git", ["clone", remote, directory], { encoding: "utf8" });
-          log("cloned " + remote + " into " + directory);
+      if (existing) {
+        if (existing.parentID || existing.fork || existing.time?.archived || existing.revert) {
+          throw new Error("existing session is not an open root worker session");
         }
-      }
-      // Start in a dedicated worktree when the repository exists. Worktrees
-      // live under the OpenCode worktree root in the home directory, never in
-      // the workspace next to the repositories. This runs under the worktree
-      // lock, held until the session exists.
-      if (entry.number && fs.existsSync(directory + "/.git")) {
-        fs.mkdirSync(WORKTREE_ROOT, { recursive: true });
-        const worktree = WORKTREE_ROOT + "/" + entry.repo.replace("/", "-") + "-issue" + entry.number;
-        if (!fs.existsSync(worktree)) {
-          const branch = "issue-" + entry.number;
-          try {
-            execFileSync("git", ["-C", directory, "worktree", "add", "-b", branch, worktree, baseRef(directory)], { encoding: "utf8" });
-          } catch (err) {
-            try {
-              execFileSync("git", ["-C", directory, "worktree", "add", worktree, branch], { encoding: "utf8" });
-            } catch (err2) {
-              const reason = (e) => (e && e.message ? e.message : e);
-              // The fallback error alone hides why the first attempt failed.
-              log("worktree failed for " + entry.title + ": " + reason(err2) + " (base attempt: " + reason(err) + ")");
-              reportFailure("provision worktree", err2, entry.title);
-            }
-          }
+        const repo = projectDirectory(entry, false);
+        validateWorktree(repo, existing.location?.directory, sessionID);
+        if (!deliver(sessionID, entry)) continue;
+        log("delivered to " + sessionID + " " + entry.title);
+      } else {
+        const repo = projectDirectory(entry, true);
+        const directory = provisionWorktree(repo, entry, sessionID);
+        const created = api("post", "/api/session", {
+          id: sessionID, title: entry.title, model, location: { directory }
+        });
+        const actual = created && created.data;
+        // POST is idempotent and could return a preexisting session; check its
+        // actual location, not only the requested one.
+        if (!actual || actual.id !== sessionID || !actual.location ||
+            normalizeDirectory(actual.location.directory) !== directory) {
+          throw new Error("session creation did not return the expected worktree");
         }
-        if (fs.existsSync(worktree)) directory = worktree;
+        if (!deliver(sessionID, entry)) continue;
+        log("started " + sessionID + " " + entry.title + " in " + directory);
       }
-      fs.mkdirSync(directory, { recursive: true });
-      const created = api("post", "/api/session", {
-        id: sessionID || undefined,
-        title: entry.title,
-        model,
-        location: { directory }
-      });
-      const id = created && created.data && created.data.id;
-      if (!id) throw new Error("the API returned no session id");
-      api("post", "/api/session/" + id + "/prompt", { text: entry.text, resume: true });
       // Acknowledge only after the prompt was accepted.
       processed[ledgerKey] = stamp;
       changed = true;
       started += 1;
-      log("started " + id + " " + entry.title + " in " + directory);
     } catch (err) {
       // Delivery failed: the stamp stays pending and is retried next pass.
       log("failed " + entry.title + ": " + (err && err.message ? err.message : err));

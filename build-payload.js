@@ -9,7 +9,17 @@ const path = require("node:path");
 const here = __dirname;
 // The generated payloads are the deployment bundle shipped in the image.
 const out = path.join(here, "dispatch");
-const code = fs.readFileSync(path.join(here, "poller-code.js"), "utf8");
+function embedInstructions(source, component) {
+  const marker = new RegExp("/\\* " + component.toUpperCase() + "_TEXT:instructions \\*/ null", "g");
+  const matches = source.match(marker) || [];
+  if (matches.length !== 1) {
+    throw new Error(component + ": expected exactly one instructions marker, found " + matches.length);
+  }
+  const instructions = fs.readFileSync(path.join(here, component, "instructions.txt"), "utf8").trimEnd();
+  if (!instructions.trim()) throw new Error(component + ": instructions must not be empty");
+  return source.replace(marker, () => JSON.stringify(instructions));
+}
+const code = embedInstructions(fs.readFileSync(path.join(here, "poller-code.js"), "utf8"), "poller");
 
 // The deployed automation is a build artifact: a header that says so, then the
 // shared library parts it uses, then the component program itself. There are
@@ -84,7 +94,7 @@ for (const [file, payload] of maintenance) {
 }
 
 // The runner drains the poller queue: a model-free shell automation.
-const runner = bundle(["log", "api", "ledger"], fs.readFileSync(path.join(here, "runner-code.js"), "utf8"));
+const runner = bundle(["log", "api", "ledger"], embedInstructions(fs.readFileSync(path.join(here, "runner-code.js"), "utf8"), "runner"));
 const runnerPayload = {
   name: "runner",
   trigger: {
