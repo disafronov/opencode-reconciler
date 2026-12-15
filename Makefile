@@ -2,10 +2,10 @@
 
 test: ## Run every test suite
 	node poller-harness.js
-	node --test test/
+	node --test test/*.test.js
 
 test-suite: ## Run the regression test suite only
-	node --test test/
+	node --test test/*.test.js
 
 harness: ## Run the poller scenario harness only
 	node poller-harness.js
