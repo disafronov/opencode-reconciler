@@ -11,9 +11,9 @@ FROM node:26.14-alpine3.25 AS payloads
 
 WORKDIR /build
 
-# Everything the generator reads: the three automation sources, the shared
-# helpers and the embedded text templates.
-COPY build-payload.js poller-code.js runner-code.js nudger-code.js ./
+# Everything the generator reads: the component sources with their embedded
+# text templates, and the shared helpers.
+COPY build-payload.js ./
 COPY lib ./lib
 COPY nudger ./nudger
 COPY poller ./poller

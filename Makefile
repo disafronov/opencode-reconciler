@@ -13,5 +13,5 @@ test-suite: payload ## Run the regression test suite only
 test-integration: payload ## Run the black-box integration suite against a real OpenCode (v2.5.0 pinned in CI)
 	node --test test/integration/*.test.js
 
-harness: ## Run the poller scenario harness only
+harness: payload ## Run the poller scenario harness only
 	node poller-harness.js
