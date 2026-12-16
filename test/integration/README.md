@@ -8,7 +8,8 @@ mocked, so no credential, paid request or network access is involved.
 ## Requirements
 
 - Node.js 24 or newer (the version in the runtime image).
-- OpenCode **2.5.0** on `PATH`, the pinned baseline:
+- OpenCode **2.5.0** on `PATH`, the pinned baseline (the suite also passes on
+  **2.5.1**, the version the current runtime ships):
 
   ```sh
   npm install -g @opencode/cli@2.5.0
@@ -61,22 +62,38 @@ under test instead of the Nudger's.
 
 ## Pinned-version findings
 
-These are limitations of OpenCode 2.5.0 as observed through the black box, not
-test shortcuts:
+These are limitations of the OpenCode server as observed through the black
+box, not test shortcuts. The suite runs against the pinned **2.5.0** baseline
+and also passes against **2.5.1** (the current runtime); the 2.5.1 release
+notes change no interruption, inbox or restart semantics, and no finding below
+differs between the two versions.
 
 - **No durable execution events are retained.** `Bus` persistence defaults to
   false and `opencode serve` never enables the server's `events.persist`
   option, so the session log endpoint replays only its `log.synced` watermark.
   The Nudger's guard against overriding a deliberate stop reads
   `session.execution.interrupted` with reason `user` from that log and cannot
-  fire; after a user interrupt the next pass sends a recovery prompt. The
-  `a deliberate user interrupt is recovered ...` test pins this behavior and
+  fire. What remains observable is settlement: the interrupt endpoint settles
+  the turn (idle newer than busy, outcome `interrupted`), while a crash or
+  shutdown leaves the execution claim unsettled (busy newer than idle, no idle
+  marker). The Nudger therefore preserves a settled interrupt as a deliberate
+  stop and still recovers an unsettled one. The
+  `a deliberate user interrupt is preserved ...` and
+  `a turn killed mid-execution is recovered ...` tests pin this behavior, and
   the `the durable session log speaks SSE ...` test pins the empty log.
 - **Inbox delivery updates reject a no-op.** Patching an inbox item to its
   current delivery returns `409 Conflict`. A pending `steer` item is therefore
-  not woken by the Nudger's patch, while a queued item is woken by changing it
-  to `steer` (the native-wake test covers that path).
-- **Upstream restart recovery did not resume the crashed turn** in this
-  setup; the Nudger's own recovery fallback is what ran after the restart. The
-  crash/restart test asserts the durable ledger and attempt count, not an
-  upstream path that never executed.
+  not woken by a patch at all, while a queued item is woken by changing it to
+  `steer` (the native-wake test covers that path). The Nudger skips the
+  rejected mutation for an already-steering item and leaves the item to its
+  own delivery.
+- **`opencode serve` does not run upstream restart recovery.** The server has
+  a boot sweep that resumes sessions whose execution claim was never released
+  (`SessionRestart.resumeSuspendedSessions`), but it is installed only when the
+  process runs with the managed-server lifecycle: plain `opencode serve` (and
+  the `--standalone` client) skip it, while `opencode serve --service` enables
+  it. In this harness, a turn killed by a crash stays interrupted until the
+  Nudger prompts it again; the crash/restart tests assert the durable ledger
+  and attempt count, not an upstream path that did not execute. A deployment
+  that wants native restart continuity must run the server in service mode.
+
