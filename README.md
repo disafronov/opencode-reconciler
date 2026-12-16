@@ -28,7 +28,7 @@ identity, failure reporting, queue and delivery guarantees.
 | Path | Purpose |
 |---|---|
 | `dispatch/reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
-| `dispatch/*.automation.json` | Generated automation payloads shipped in the image. |
+| `dispatch/*.automation.json` | Generated automation payloads (build artifacts, not committed; generated into the image and by the test targets). |
 | `poller-code.js` | Source of the GitHub work poller. |
 | `runner-code.js` | Source of the queue runner. |
 | `nudger-code.js` | Source of the session nudger. |
@@ -48,8 +48,8 @@ make payload       # regenerate dispatch/*.automation.json after editing a sourc
 ```
 
 The payloads are build artifacts: edit the source and regenerate, never the
-JSON by hand. CI runs the suites and fails when `make payload` changes a
-committed payload.
+JSON by hand. They are not committed: the Docker build generates them in a
+builder stage, and the test targets regenerate them before running.
 
 ## Docker image
 
@@ -62,8 +62,9 @@ docker run --rm \
   opencode-reconciler
 ```
 
-The image contains only the runtime bundle (`reconciler.js` and the automation
-payloads) on top of Node; it runs as the unprivileged `node` user. The
+The image is built in two stages: a builder generates the automation payloads
+from the sources, and the runtime stage carries only `reconciler.js` and those
+payloads on top of Node; it runs as the unprivileged `node` user. The
 [`Docker`](.github/workflows/docker.yml) workflow publishes it to GHCR on pull
 requests and release tags.
 
