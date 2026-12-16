@@ -12,9 +12,12 @@ const test = require("node:test");
 const {
   createAutomation,
   createSession,
+  listAutomations,
+  runAutomationNow,
   sandbox,
   startServer,
   waitAutomation,
+  waitFor,
 } = require("./opencode-harness");
 
 // The return wrapper is `{ state: { padding } }`: 24 bytes around the padding.
@@ -44,12 +47,13 @@ test("the automation output limit is measured on the complete UTF-8 value", asyn
     { ...paddingAutomation("output-multibyte-over", 32770, "\u00e9"), expected: "failed" },
   ];
   for (const entry of cases) {
-    await createAutomation(server, {
+    const created = await createAutomation(server, {
       name: entry.name,
       sessionID: "ses_probe",
       trigger: { type: "every", every: "15 seconds" },
       action: { type: "code", code: entry.code },
     });
+    await runAutomationNow(server, created.id);
   }
 
   for (const entry of cases) {
@@ -62,4 +66,29 @@ test("the automation output limit is measured on the complete UTF-8 value", asyn
       assert.equal(record.state && record.state.padding.length, entry.count, entry.name + " state persisted");
     }
   }
+});
+
+test("an automation that returns done without state keeps its previous state", async (t) => {
+  const box = sandbox(t);
+  const server = await startServer(t, box);
+  await createSession(server, { id: "ses_probe", location: { directory: box.workspace } });
+  const created = await createAutomation(server, {
+    name: "output-recovery",
+    sessionID: "ses_probe",
+    trigger: { type: "every", every: "15 seconds" },
+    action: {
+      type: "code",
+      code: "if (!state || !state.kept) return { state: { kept: true } };\nreturn { done: true };",
+    },
+  });
+
+  await runAutomationNow(server, created.id);
+  await runAutomationNow(server, created.id);
+  await waitFor(async () => {
+    const record = (await listAutomations(server)).find((entry) => entry.name === "output-recovery");
+    return record.status === "done";
+  }, "the automation to stop");
+  const record = (await listAutomations(server)).find((entry) => entry.name === "output-recovery");
+  assert.equal(record.status, "done", "the automation is stopped explicitly");
+  assert.equal(record.state && record.state.kept, true, "the previous state is preserved untouched");
 });

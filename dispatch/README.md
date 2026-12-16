@@ -191,14 +191,18 @@ semantics. During rollout prefer replacing Runner before Poller, or pausing
 Runner while both payloads are replaced; the old Runner does not enforce v2.
 
 Queue contract v3 (`contractVersion: 3`) addresses the automation output limit:
-the repeated GitHub policy leaves every entry and is stored once as `state.policy`.
-`entry.text` is the ticket-specific prompt; the Runner appends the policy and then
-its execution contract at delivery. The Poller migrates a v2 entry only when its
-text ends with exactly the current policy, preserving the key, stamp, event,
-reaction metadata and the prompt itself; an entry carrying a different policy
-stays v2 and is delivered unchanged. Replace the Runner (which accepts both v2 and
-v3) before deploying this Poller: an old Runner leaves v3 entries pending, so
-nothing is delivered twice or lost, and a new Runner still delivers v2.
+the repeated GitHub policy leaves every entry. `entry.text` is the ticket-specific
+prompt and `entry.policyId` names the policy version it was queued under;
+`state.policy` holds the current text and `state.policies` keeps an older version
+while a queued entry still references it, so a policy update never rewrites the
+prompt of already queued work. The Runner resolves the policy per entry and
+appends it, then its execution contract, at delivery. The Poller migrates a v2
+entry only when its text ends with exactly the current policy, preserving the key,
+stamp, event, reaction metadata and the prompt itself; an entry carrying a
+different policy stays v2 and is delivered unchanged. Replace the Runner (which
+accepts both v2 and v3) before deploying this Poller: an old Runner leaves v3
+entries pending, so nothing is delivered twice or lost, and a new Runner still
+delivers v2.
 
 ## Automation output budget
 
@@ -215,10 +219,12 @@ The GitHub Poller therefore fits its complete result into 32000 bytes:
   the item (no seen stamp, no queue entry, no notification acknowledgement) and
   retries it after the Runner drained work.
 
-Undelivered queue entries and failure reports are never discarded to fit. A
-legacy persisted state above the budget after every reduction fails the run
-loudly and persists nothing, so its work is retried rather than silently
-truncated.
+Undelivered queue entries and failure reports are never discarded to fit. When a
+legacy persisted state still exceeds the budget after every reduction, the Poller
+returns no state at all - the runtime keeps the previous one untouched, so nothing
+is dropped or acknowledged - and stops the automation (`done`) with a report to the
+system session. The operator can drain or inspect the queue and then recreate or
+reactivate the automation; the runtime never receives an oversized value.
 
 Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the

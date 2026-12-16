@@ -502,6 +502,13 @@ async function listAutomations(server) {
   return result.json.data;
 }
 
+// Run an active timer automation once now, awaiting the run.
+async function runAutomationNow(server, id) {
+  const result = await server.call("POST", "/api/experimental/automation/" + encodeURIComponent(id) + "/run");
+  if (result.status !== 200) throw new Error("automation run failed: " + result.text);
+  return result.json.data;
+}
+
 // Wait until a named automation has run once and reports an outcome.
 async function waitAutomation(server, name, timeout = 90000) {
   let found = null;
@@ -530,6 +537,7 @@ module.exports = {
   readLedger,
   recoveryMessages,
   renderParameters,
+  runAutomationNow,
   runNudger,
   runRunner,
   sandbox,

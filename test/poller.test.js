@@ -1070,12 +1070,168 @@ test("the output budget never trades undelivered work for a smaller state", asyn
     ));
     const run = new AsyncFunction("tools", "args", "state", code);
     const state = JSON.parse(JSON.stringify(base));
+    const before = JSON.stringify(state);
     const result = await run(toolsFor({ invitations: [], notifications: [], dismiss: [] }), null, state);
     const bytes = outputBytes(result);
-    // Either it fits, or nothing undelivered was dropped to try: the queue is
-    // intact and the report is either still queued or in the handoff.
-    const preserved = result.state.pending.length === base.pending.length &&
-      result.state.pendingReports.length + (result.send ? 1 : 0) === base.pendingReports.length;
-    assert.ok(bytes <= budget || preserved, "budget " + budget + ": " + bytes + " bytes, work preserved=" + preserved);
+    // The invariant is unconditional: the runtime never receives an oversized
+    // value. When the state cannot be represented, the automation stops and
+    // returns no state at all - the runtime keeps the previous one untouched.
+    assert.ok(bytes <= budget, "budget " + budget + ": " + bytes + " bytes");
+    if (result.state === undefined) {
+      assert.equal(result.done, true, "the automation stops explicitly");
+      assert.match(result.send.prompt, /automation stopped/);
+      assert.equal(JSON.stringify(state), before, "nothing is dropped or acknowledged");
+    } else {
+      assert.equal(result.state.pending.length, base.pending.length, "the queue is intact");
+      assert.equal(
+        result.state.pendingReports.length + (result.send ? 1 : 0),
+        base.pendingReports.length,
+        "the report is still queued or in the handoff"
+      );
+    }
   }
+});
+
+test("a replacement that would grow the queue past its budget is deferred", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const oldEntry = queuedEntry(1, { title: "old" });
+  const queueBytes = Buffer.byteLength(JSON.stringify([oldEntry]), "utf8");
+  const code = renderDefaults(raw.action.code.replace(
+    "const PENDING_BUDGET_BYTES = 20000;",
+    "const PENDING_BUDGET_BYTES = " + (queueBytes + 50) + ";"
+  ));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  // A much longer title for the same ticket: the replacement would not fit.
+  const longer = item(1, { updated: "2026-12-12T10:00:00Z" });
+  longer.title = "x".repeat(300);
+  const result = await run(toolsFor({ assigned: [longer], comments: { 1: [HUMAN] } }), null, { pending: [oldEntry], seen: {} });
+  assert.equal(result.state.pending[0].title, "old", "the old pending entry is preserved");
+  assert.equal(result.state.pending[0].stamp, oldEntry.stamp);
+  assert.equal(result.state.seen["o/r#1"], undefined, "the deferred event does not advance the seen stamp");
+});
+
+test("a queued v3 entry keeps the policy it was queued under across a policy update", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const original = renderDefaults(raw.action.code);
+  const first = await new AsyncFunction("tools", "args", "state", original)(
+    toolsFor({ assigned: [item(1)], comments: { 1: [HUMAN] } }),
+    null,
+    null
+  );
+  const entry = first.state.pending[0];
+  assert.ok(entry.policyId, "the entry references its policy");
+
+  // A new deployment with an updated policy text.
+  const updatedPolicy = first.state.policy.replace("GitHub task instructions:", "Updated GitHub task instructions:");
+  const updated = original.replace(JSON.stringify(first.state.policy), JSON.stringify(updatedPolicy));
+  const second = await new AsyncFunction("tools", "args", "state", updated)(
+    toolsFor({ assigned: [item(1)], comments: { 1: [HUMAN] } }),
+    null,
+    first.state
+  );
+  assert.equal(second.state.policy, updatedPolicy, "the new policy is current");
+  assert.equal(second.state.policies[entry.policyId], first.state.policy, "the old policy stays for the queued entry");
+  assert.equal(second.state.pending[0].policyId, entry.policyId, "the queued entry is not rewritten");
+});
+
+test("review-request epochs survive output-budget pressure", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 3000;"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const seen = {};
+  for (let index = 0; index < 200; index += 1) {
+    seen["o/r#" + index] = { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" };
+  }
+  // The review search observes the outstanding request this pass.
+  const result = await run(toolsFor({ invitations: [], notifications: [], notificationsError: "listing failed", dismiss: [], reviews: [item(7, { pr: true })] }), null, {
+    seen,
+    pending: [],
+    reviewEpoch: { "o/r#7": true }
+  });
+  // Forgetting an outstanding request would make it look new on the next pass.
+  assert.equal(result.state.reviewEpoch["o/r#7"], true);
+});
+
+test("an active invitation retry keeps its attempts and backoff under pressure", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 3000;"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const seen = {};
+  for (let index = 0; index < 200; index += 1) {
+    seen["o/r#" + index] = { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" };
+  }
+  const result = await run(toolsFor({
+    invitations: [[{ id: 7, inviter: { login: "stranger" }, repository: { full_name: "stranger/r", owner: { login: "stranger" } } }]]
+  }), null, {
+    seen,
+    pending: [],
+    invitations: {
+      "7": { attempts: 12, lastError: "hiccup", nextAttemptAt: new Date(Date.now() + 3600000).toISOString() }
+    }
+  });
+  // The retry record must not be forgotten: its backoff would restart.
+  assert.deepEqual(result.state.invitations["7"], {
+    attempts: 12,
+    lastError: "hiccup",
+    nextAttemptAt: new Date(Date.parse(result.state.invitations["7"].nextAttemptAt)).toISOString()
+  });
+  assert.equal(result.state.invitations["7"].attempts, 12);
+});
+
+test("a notification acknowledgement lost to pressure is re-derived, never falsely marked read", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 2500;"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const thread = {
+    id: "10",
+    unread: true,
+    reason: "assign",
+    updated_at: "2026-12-11T10:05:00Z",
+    subject: { title: "item 1", type: "Issue", url: "https://api.github.com/repos/o/r/issues/1" }
+  };
+  const fixture = {
+    notifications: [[thread]],
+    items: { 1: { number: 1, title: "item 1", html_url: "https://github.com/o/r/issues/1", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } } },
+    comments: { 1: [{ id: 5, created_at: "2026-12-11T10:05:00Z", user: { login: "human" } }] },
+    dismiss: [],
+    dismissed: []
+  };
+  const previous = {
+    seen: {},
+    pending: [],
+    notifications: { seen: { "10": "2026-12-11T10:00:00Z" } }
+  };
+  const result = await run(toolsFor(fixture), null, previous);
+  // The ack is created by this pass, so the thread must not be dismissed
+  // before that state is durable - whether or not the ack survives the fit.
+  assert.deepEqual(fixture.dismissed, []);
+  assert.ok(result.state.pending.some((entry) => entry.key === "o/r#1"), "the queued work is kept");
+  if (result.state.notifications.ack["10"]) {
+    assert.equal(result.state.notifications.ack["10"].stamp, "2026-12-11T10:05:00Z");
+  }
+});
+
+test("a discovery candidate trimmed by the budget is rediscovered instead of lost", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("const DISCOVERED_BUDGET_BYTES = 3000;", "const DISCOVERED_BUDGET_BYTES = 0;"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const fixture = () => ({
+    invitations: [],
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: [],
+    assigned: [item(42)],
+    comments: {}
+  });
+  // Six seconds per call: the search fits, the tracking does not, so the
+  // candidate is carried - and then trimmed by the zero discovery budget.
+  const firstFixture = fixture();
+  const first = await withClock((advance) =>
+    run(chargeTools(toolsFor(firstFixture), () => advance(6000)), null, null)
+  );
+  assert.deepEqual(first.state.discovered, [], "nothing is carried when it cannot fit");
+  assert.equal(Number.isInteger(first.state.searchCursor), true, "the discovery cursor is kept");
+  // The search channel runs again and finds the same open item.
+  const second = await poll(fixture(), first.state);
+  assert.ok(second.state.pending.some((entry) => entry.key === "o/r#42"), "the item is queued on rediscovery");
 });
