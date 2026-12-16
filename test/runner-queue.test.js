@@ -539,7 +539,7 @@ test("runner delivers to a verified existing legacy worktree", (t) => {
   assert.equal(workPrompts(result).length,1);
   assert.equal(workPosts(result).filter(p=>p.endpoint==="/api/session").length,0);
   assert.ok(workPrompts(result)[0].payload.text.includes("Never emit [DISPATCH:COMPLETED] on your own."));
-  assert.ok(workPrompts(result)[0].payload.text.includes("Only emit it in direct response to an explicit completion-verification request from Nudger"));
+  assert.ok(workPrompts(result)[0].payload.text.includes("Only emit it when explicitly asked to do so"));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
 });
 

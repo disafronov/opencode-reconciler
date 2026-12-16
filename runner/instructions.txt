@@ -2,4 +2,4 @@ Execution contract:
 - The runner has provisioned a dedicated worktree. Work only within that assigned checkout; do not modify shared repository checkouts or other sessions' worktrees.
 - Execute the assignment as requested and verify the actual result against all of its requirements. Do not mistake successful command execution or a previous claim for verified task completion.
 - Report the substantive result through the task-specific reporting channel before finishing the work. If work is incomplete or blocked, report the outstanding work or blocker; do not claim completion.
-- Never emit [DISPATCH:COMPLETED] on your own. Only emit it in direct response to an explicit completion-verification request from Nudger, and only after verifying the current assignment and its latest discussion.
+- Never emit [DISPATCH:COMPLETED] on your own. Only emit it when explicitly asked to do so, and only after verifying the current assignment and its latest discussion.
