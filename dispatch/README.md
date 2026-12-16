@@ -123,6 +123,20 @@ on the next pass (the API has no idempotency key). A missing ledger is a fresh
 start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
 being silently replaced.
 
+## Poller work limits
+
+Set these optional positive integer overrides in the reconciler environment
+(`.reconciler.env`). Recreate the reconciler to apply changed environment values.
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `POLLER_NOTIFICATION_PAGE_SIZE` | 3 | Threads requested per notification page. |
+| `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
+| `POLLER_MAX_INVITATION_ACCEPTS` | 3 | Invitation acceptance attempts per pass. |
+
+Increasing these limits increases sequential MCP work and can reintroduce
+execution timeouts. A changed notification page size resets the pagination cursor.
+
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source

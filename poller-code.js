@@ -12,8 +12,8 @@ const MAX_SCAN = 20;
 // Notification channel (declared early: the listing runs before the search).
 const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_mention"];
 // Keep a pass small: an actionable PR can require six sequential MCP calls.
-const NOTIFICATION_PAGE_SIZE = 3;
-const MAX_NOTIFICATION_PAGES = 1;
+const NOTIFICATION_PAGE_SIZE = {{POLLER_NOTIFICATION_PAGE_SIZE:3}};
+const MAX_NOTIFICATION_PAGES = {{POLLER_MAX_NOTIFICATION_PAGES:1}};
 const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
 // Failure reporting to the system session: a code automation returns at most
 // one `send`, so distinct failures are queued in the state and handed off one
@@ -313,7 +313,7 @@ const INVITATION_POLICY = {
 // pagination can never spin forever.
 const INVITATION_PAGE_SIZE = 100;
 const MAX_INVITATION_PAGES = 5;
-const MAX_INVITATION_ACCEPTS = 3;
+const MAX_INVITATION_ACCEPTS = {{POLLER_MAX_INVITATION_ACCEPTS:3}};
 // A failing acceptance backs off across runs, with a cap so it always retries
 // eventually: transient failures are never abandoned permanently.
 const INVITATION_BACKOFF_BASE_MS = 5 * 60 * 1000;

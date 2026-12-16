@@ -423,3 +423,18 @@ test("notification-only pending work survives until the runner delivers it", asy
   const third = await poll({ ...fixture, notifications: [] }, second.state);
   assert.equal(third.state.pending.length, 1);
 });
+
+
+test("poller work limits can be overridden in the deployed payload", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const overrides = { POLLER_NOTIFICATION_PAGE_SIZE: "2", POLLER_MAX_NOTIFICATION_PAGES: "2", POLLER_MAX_INVITATION_ACCEPTS: "1" };
+  const code = renderDefaults(raw.action.code.replace(/\{\{(POLLER_[A-Z_]+):[^}]+\}\}/g, (match, name) => overrides[name] || match));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const noise = (id) => ({ id: String(id), unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" });
+  const fixture = { notifications: [[noise(1), noise(2)], [noise(3), noise(4)]], dismiss: [], invitations: [1, 2].map(id => ({ id, inviter: { login: "disafronov" } })) };
+  const result = await run(toolsFor(fixture), null, { notifications: { page: 9, pageSize: 3 } });
+  assert.equal(result.state.notifications.pageSize, 2);
+  assert.equal(result.state.notifications.page, 3);
+  assert.deepEqual(fixture.calls.filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]), [[1, 2], [2, 2]]);
+  assert.equal(fixture.calls.filter(c => c.tool === "accept_invitation").length, 1);
+});

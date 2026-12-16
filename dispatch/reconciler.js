@@ -70,7 +70,14 @@ function render(value) {
   if (typeof value === "string") {
     return value.replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) => {
       const fromEnv = process.env[name];
-      if (fromEnv !== undefined && fromEnv !== "") return fromEnv;
+      if (fromEnv !== undefined && fromEnv !== "") {
+        if (["POLLER_NOTIFICATION_PAGE_SIZE", "POLLER_MAX_NOTIFICATION_PAGES", "POLLER_MAX_INVITATION_ACCEPTS"].includes(name)) {
+          if (!/^[1-9][0-9]*$/.test(fromEnv) || !Number.isSafeInteger(Number(fromEnv))) {
+            throw new Error(name + " must be a positive safe integer");
+          }
+        }
+        return fromEnv;
+      }
       if (fallback !== undefined) return fallback;
       throw new Error("unknown parameter " + name);
     });
