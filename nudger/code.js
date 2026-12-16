@@ -264,6 +264,11 @@ function main() {
         // Do not override deliberate user stops or a superseding execution.
         if (event?.type === "session.execution.interrupted" &&
             ["user", "superseded"].includes(event.data?.reason)) continue;
+        // Without durable execution events (the stock server) the reason is
+        // never available. A settled interrupted turn is still a deliberate
+        // stop: the interrupt endpoint settles it, while a crash or shutdown
+        // leaves the execution unsettled (busy watermark newer than idle).
+        if (!event && settled && current.outcome === "interrupted") continue;
       }
       const retryAfter = latestIdle?.error?.retryAfterMs;
       if (Number.isFinite(retryAfter) && Date.now() < idle + retryAfter) continue;
@@ -283,9 +288,25 @@ function main() {
       // Native HTTP recovery: steering an existing pending item wakes execution without adding a prompt.
       // There is no standalone resume endpoint in OpenCode 2.5.0.
       if (inbox.length && record.nativeWake !== inbox[0].id) {
+        const head = inbox[0];
+        if (head.delivery === "steer") {
+          // A same-delivery PATCH is rejected with 409 and wakes nothing: the
+          // item already steers and is delivered with the next execution.
+          // Remember it so a later pass reports it as stuck instead of
+          // retrying a rejected mutation.
+          record.nativeWake = head.id;
+          save();
+          continue;
+        }
         actions++;
-        api("patch", endpoint + "/inbox/" + encodeURIComponent(inbox[0].id), { delivery: "steer" });
-        record.nativeWake = inbox[0].id;
+        try {
+          api("patch", endpoint + "/inbox/" + encodeURIComponent(head.id), { delivery: "steer" });
+        } catch (err) {
+          // 409: the item cannot change to steer. The wake did not happen; the
+          // stuck-inbox report of a later pass covers it.
+          if (!/409|Conflict/.test(String(err && err.message ? err.message : err))) throw err;
+        }
+        record.nativeWake = head.id;
         save();
         continue;
       }

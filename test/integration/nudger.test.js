@@ -204,6 +204,34 @@ test("a pending inbox item is woken natively without a new prompt", { timeout: 1
   assert.equal(mock.chatRequests().length, 1, "the pending task ran once, with no extra prompt");
 });
 
+test("a pending steer item is left to its own delivery instead of a rejected patch", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  mock.script(() => ({ text: "done with the steered task" }));
+
+  const session = await createSession(server, { id: ownedSessionID("pr", 8), title: "steered ticket" });
+  // A steer item admitted without resuming waits in the inbox. Patching it to
+  // the delivery it already has is rejected with 409 and wakes nothing, so the
+  // Nudger must not attempt it.
+  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: "A task steered in advance.",
+    delivery: "steer",
+    resume: false,
+  });
+  assert.equal(admitted.status, 200);
+  const pendingID = admitted.json.data.id;
+  assert.equal((await inbox(server, session.id))[0].delivery, "steer");
+
+  runNudger(box, server);
+
+  assert.equal(readLedger(box, "nudger-reports.json"), null, "the rejected patch is not reported as a failure");
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "no prompt is added while input is pending");
+  assert.equal(readLedger(box).sessions[session.id].nativeWake, pendingID);
+  assert.equal((await inbox(server, session.id)).length, 1, "the steer item keeps waiting for its own delivery");
+});
+
 test("the recovery attempt count persists across invocations", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
@@ -225,7 +253,7 @@ test("the recovery attempt count persists across invocations", { timeout: 120000
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 2);
 });
 
-test("a deliberate user interrupt is recovered because no interrupt reason is retained", { timeout: 120000 }, async (t) => {
+test("a deliberate user interrupt is preserved when no interrupt reason is retained", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -243,17 +271,25 @@ test("a deliberate user interrupt is recovered because no interrupt reason is re
   }, "the second execution to become active");
   const interrupted = await server.call("POST", "/api/session/" + session.id + "/interrupt");
   assert.deepEqual(interrupted.json, { interrupted: true });
-  await drain(server, session.id);
-  assert.equal((await sessionInfo(server, session.id)).outcome, "interrupted");
-
   // Known limitation: the Nudger's guard reads session.execution.interrupted
   // with reason "user" from the durable session log, but the stock CLI server
   // keeps no durable event rows (the Bus persistence option defaults to false
-  // and `opencode serve` never enables it). The guard cannot fire, so the
-  // Nudger treats the session as unfinished and sends a recovery prompt.
+  // and `opencode serve` never enables it), so the reason is never available.
+  // The settled record is the remaining signal: a deliberate stop settles the
+  // turn (idle newer than busy), while a crash or shutdown leaves it unsettled.
+  await waitFor(async () => {
+    const info = await sessionInfo(server, session.id);
+    const active = (await server.call("GET", "/api/session/active")).json.data;
+    const idle = (info.time && info.time.idle) || 0;
+    const busy = (info.time && info.time.busy) || 0;
+    return !active[session.id] && idle >= busy && info.outcome === "interrupted";
+  }, "the interrupted execution to settle");
+
+  const before = mock.chatRequests().length;
   runNudger(box, server);
-  await drain(server, session.id);
-  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "a deliberate stop is not overridden");
+  assert.equal(readLedger(box), null, "a deliberate stop creates no recovery record");
+  assert.equal(mock.chatRequests().length, before, "no recovery prompt runs");
 });
 
 test("the ledger and the attempt count survive a server crash and restart", { timeout: 180000 }, async (t) => {
@@ -278,6 +314,32 @@ test("the ledger and the attempt count survive a server crash and restart", { ti
   await drain(server, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 2);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 2);
+});
+
+test("a turn killed mid-execution is recovered after the restart", { timeout: 180000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  mock.script(() => ({ text: "slow reply", delayMs: 8000 }));
+
+  const session = await createSession(server, { id: ownedSessionID("issue", 5), title: "crashed ticket" });
+  await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "A long task." });
+  await waitFor(async () => Boolean((await server.call("GET", "/api/session/active")).json.data[session.id]), "the execution to become active");
+  await server.crash();
+  await server.restart();
+  // The crashed turn never settled: no idle marker was written for it, so the
+  // session still carries the busy watermark. `opencode serve` does not run the
+  // managed server's restart sweep, so nothing resumes it on its own.
+  const info = await sessionInfo(server, session.id);
+  assert.ok((info.time.busy || 0) > (info.time.idle || 0), "the crashed execution is unsettled");
+
+  mock.script(() => ({ text: "recovered" }));
+  const since = Date.now();
+  runNudger(box, server);
+  await drain(server, session.id, { since });
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
+  assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 });
 
 test("a provider stream that fails after the marker text is not a completion", { timeout: 240000 }, async (t) => {
