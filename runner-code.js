@@ -192,6 +192,27 @@ function sessionIdFor(pollerName, entry) {
 // Every worktree the runner creates lives under WORKTREE_ROOT.
 const WORKTREE_ROOTS = [WORKTREE_ROOT, "/tmp/opencode/worktrees/"];
 
+// The base of a fresh ticket branch is the repository's own default branch,
+// not a hardcoded "main". origin/HEAD records the remote default after a
+// clone; without it, the checked-out branch's upstream and then HEAD are the
+// best available anchors.
+function baseRef(directory) {
+  const anchors = [
+    ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+    ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+    ["rev-parse", "--abbrev-ref", "HEAD"]
+  ];
+  for (const args of anchors) {
+    try {
+      const ref = execFileSync("git", ["-C", directory].concat(args), { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+      if (ref) return ref;
+    } catch (err) {
+      // Anchor unavailable: try the next one.
+    }
+  }
+  return "HEAD";
+}
+
 // Repositories in the workspace: /srv/<hostname>/<repository-path>. The walk
 // has no depth limit and stops at every repository root; Dirent.isDirectory()
 // is false for symlinks, so it cannot loop.
@@ -636,13 +657,16 @@ function pass() {
         fs.mkdirSync(WORKTREE_ROOT, { recursive: true });
         const worktree = WORKTREE_ROOT + "/" + entry.repo.replace("/", "-") + "-issue" + entry.number;
         if (!fs.existsSync(worktree)) {
+          const branch = "issue-" + entry.number;
           try {
-            execFileSync("git", ["-C", directory, "worktree", "add", "-b", "issue-" + entry.number, worktree, "origin/main"], { encoding: "utf8" });
+            execFileSync("git", ["-C", directory, "worktree", "add", "-b", branch, worktree, baseRef(directory)], { encoding: "utf8" });
           } catch (err) {
             try {
-              execFileSync("git", ["-C", directory, "worktree", "add", worktree, "issue-" + entry.number], { encoding: "utf8" });
+              execFileSync("git", ["-C", directory, "worktree", "add", worktree, branch], { encoding: "utf8" });
             } catch (err2) {
-              log("worktree failed for " + entry.title + ": " + (err2 && err2.message ? err2.message : err2));
+              const reason = (e) => (e && e.message ? e.message : e);
+              // The fallback error alone hides why the first attempt failed.
+              log("worktree failed for " + entry.title + ": " + reason(err2) + " (base attempt: " + reason(err) + ")");
               reportFailure("provision worktree", err2, entry.title);
             }
           }
