@@ -373,7 +373,7 @@ test("a failed notification listing does not dismiss a pending ack", async () =>
 
 test("the notification window rotates past persistent unread noise", async () => {
   const noisePage = [];
-  for (let index = 0; index < 50; index += 1) {
+  for (let index = 0; index < 3; index += 1) {
     noisePage.push({
       id: "9" + index,
       unread: true,
@@ -385,9 +385,6 @@ test("the notification window rotates past persistent unread noise", async () =>
   const fixture = {
     notifications: [
       noisePage,
-      noisePage,
-      noisePage,
-      noisePage,
       [{ id: "80", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 50", type: "Issue", url: "https://api.github.com/repos/o/r/issues/50" } }]
     ],
     items: { 50: { number: 50, title: "item 50", html_url: "https://github.com/o/r/issues/50", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } } },
@@ -395,7 +392,7 @@ test("the notification window rotates past persistent unread noise", async () =>
   };
   const first = await poll(fixture, null);
   assert.equal(first.state.pending.length, 0);
-  assert.equal(first.state.notifications.page, 5);
+  assert.equal(first.state.notifications.page, 2);
   const second = await poll(fixture, first.state);
   assert.equal(second.state.pending.length, 1);
   assert.equal(second.state.pending[0].key, "o/r#50");

@@ -11,8 +11,9 @@ const MENTION_OVERLAP_MS = 10 * 60 * 1000;
 const MAX_SCAN = 20;
 // Notification channel (declared early: the listing runs before the search).
 const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_mention"];
-const NOTIFICATION_PAGE_SIZE = 50;
-const MAX_NOTIFICATION_PAGES = 4;
+// Keep a pass small: an actionable PR can require six sequential MCP calls.
+const NOTIFICATION_PAGE_SIZE = 3;
+const MAX_NOTIFICATION_PAGES = 1;
 const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
 // Failure reporting to the system session: a code automation returns at most
 // one `send`, so distinct failures are queued in the state and handed off one
@@ -312,6 +313,7 @@ const INVITATION_POLICY = {
 // pagination can never spin forever.
 const INVITATION_PAGE_SIZE = 100;
 const MAX_INVITATION_PAGES = 5;
+const MAX_INVITATION_ACCEPTS = 3;
 // A failing acceptance backs off across runs, with a cap so it always retries
 // eventually: transient failures are never abandoned permanently.
 const INVITATION_BACKOFF_BASE_MS = 5 * 60 * 1000;
@@ -373,6 +375,7 @@ async function acceptInvitations(previous) {
   }
   const next = {};
   const ids = Object.keys(byId).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
+  let acceptedThisPass = 0;
   for (const id of ids) {
     const before = tracked[id];
     // Accepted or gone: wait until it leaves the listing, then forget it.
@@ -399,6 +402,11 @@ async function acceptInvitations(previous) {
       next[id] = before;
       continue;
     }
+    if (acceptedThisPass >= MAX_INVITATION_ACCEPTS) {
+      next[id] = before || { attempts: 0 };
+      continue;
+    }
+    acceptedThisPass += 1;
     try {
       // HTTP 204: the invitation is accepted and the repository is already
       // usable by Git and the official MCP. An MCP error envelope is not a
@@ -474,7 +482,8 @@ const notificationAck = { ...(notificationSource.ack || {}) };
 // Rotating pagination cursor: a fixed first window would let persistent unread
 // noise starve every thread behind it forever. Each run reads a bounded window
 // and advances; a short page wraps back to the newest threads.
-let nextNotificationPage = Number(notificationSource.page) > 0 ? Number(notificationSource.page) : 1;
+// A page cursor from a previous page size is not meaningful.
+let nextNotificationPage = notificationSource.pageSize === NOTIFICATION_PAGE_SIZE && Number(notificationSource.page) > 0 ? Number(notificationSource.page) : 1;
 let lastNotificationsError = previous.lastNotificationsError || null;
 // The listing happens before the search so a failure falls back to search in
 // the same run instead of the next one. Both tools are needed: list to find
@@ -804,7 +813,7 @@ function notificationKind(reason, pull) {
     for (const thread of threads) {
       if (!thread || thread.unread === false) continue;
       const threadId = String(thread.id || "");
-      if (!threadId) continue;
+      if (!threadId || ackedThisRun[threadId]) continue;
       const threadStamp = String(thread.updated_at || "");
       // Already inspected at this thread state: nothing new to queue, but an
       // inspected thread must not stay unread forever - sweep it.
@@ -1018,7 +1027,7 @@ return {
     lastPoll: nextPoll,
     invitations: invitationOutcome.invitations,
     invitationsError: invitationOutcome.invitationsError,
-    notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage },
+    notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
     lastNotificationsError,
     reported: report.reported,
     pendingReports: report.pendingReports
