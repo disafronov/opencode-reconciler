@@ -1,7 +1,7 @@
 # The reconciler is a plain Node program: it talks HTTP to the OpenCode API
 # and needs no OpenCode runtime, so the image carries only Node and the
 # runtime bundle.
-FROM node:24.24-alpine3.25
+FROM node:26.14-alpine3.25
 
 LABEL org.opencontainers.image.title="opencode-reconciler" \
       org.opencontainers.image.description="Reconciles the OpenCode system session and automation payloads" \
