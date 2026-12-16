@@ -744,3 +744,53 @@ test("the run budget can be overridden in the deployed payload", async () => {
   assert.equal(fixture.calls, undefined, "nothing is even listed");
   assert.equal(result.state.reviewEpoch["o/r#1"], true);
 });
+
+test("discovery results survive across passes until they are processed", async () => {
+  // Identical slow timings in both passes: six seconds per call. The first
+  // pass can search but not process; the second one processes the carried
+  // candidate before searching again.
+  const fixture = () => ({
+    invitations: [],
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: [],
+    assigned: [item(1)],
+    comments: {}
+  });
+  const firstFixture = fixture();
+  const first = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(firstFixture), () => advance(6000)), null, null)
+  );
+  assert.deepEqual(first.state.pending, [], "the first pass cannot process the result");
+  assert.equal(first.state.discovered.length, 1, "the discovered candidate is carried");
+
+  const secondFixture = fixture();
+  const second = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(secondFixture), () => advance(6000)), null, first.state)
+  );
+  assert.deepEqual(second.state.pending.map((entry) => entry.key), ["o/r#1"], "the carried candidate is queued");
+  assert.deepEqual(second.state.discovered, [], "and it leaves the carry queue");
+});
+
+test("an unchanged item is not deferred by the budget", async () => {
+  const previous = {
+    seen: { "o/r#1": { u: "2026-12-11T10:00:00Z", c: 0 } },
+    reviewEpoch: {},
+    pending: [],
+    lastPoll: "2026-12-11T09:00:00Z"
+  };
+  const fixture = {
+    invitations: [],
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: [],
+    assigned: [item(1, { pr: true })]
+  };
+  // 1.8 seconds per call: the listing, the four searches and the scan consume
+  // the budget. The unchanged item needs no MCP call, so it must not be
+  // deferred - and must not block the mention window.
+  const result = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(1800)), null, previous)
+  );
+  assert.notEqual(result.state.lastPoll, previous.lastPoll, "an unchanged item does not mark the run incomplete");
+});

@@ -16,6 +16,8 @@ const NOTIFICATION_PAGE_SIZE = {{POLLER_NOTIFICATION_PAGE_SIZE:3}};
 const MAX_NOTIFICATION_PAGES = {{POLLER_MAX_NOTIFICATION_PAGES:1}};
 const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
 const SEARCH_ON_EMPTY_NOTIFICATIONS = {{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}} === 1;
+// Upper bound of discovered candidates carried across runs.
+const MAX_DISCOVERED = 50;
 // Failure reporting to the system session: a code automation returns at most
 // one `send`, so distinct failures are queued in the state and handed off one
 // per run (see takeReport).
@@ -575,6 +577,108 @@ const emptyNotificationFallback = SEARCH_ON_EMPTY_NOTIFICATIONS && notificationS
 const searchFallback = notificationThreads === null || emptyNotificationFallback;
 if (emptyNotificationFallback) console.log("notification inbox empty; falling back to search");
 
+const seen = {};
+const pendingByKey = {};
+for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
+
+// Tracked items (assigned, authored, or mentioning the bot): queue them for
+// new human activity. When updated_at changes but the latest visible event did
+// not, the change is invisible (body edit, label, review request): queue it
+// once instead of silently shadowing it. A new bot event is still ignored.
+//
+// The outcome is returned for callers that must acknowledge their source
+// (notifications): "skipped" (already tracked this run), "unchanged" (nothing
+// new), "ignored" (only bot activity), "deferred" (out of run budget) or
+// "queued".
+const trackedKeys = {};
+async function trackItem(item, kind) {
+  if (!item.number) return "skipped";
+  const key = keyOf(item);
+  // The same item can match several searches; the first (highest-priority)
+  // kind wins and the item is tracked once per run.
+  if (trackedKeys[key]) return "skipped";
+  const stamp = { u: item.updated_at || "", c: item.comments || 0 };
+  const old = (previous.seen || {})[key];
+  // The cheap unchanged check comes first: a known unchanged item needs no
+  // MCP call at all, so it must never be deferred (nor mark the run
+  // incomplete).
+  if (old && old.u === stamp.u && old.c === stamp.c) {
+    trackedKeys[key] = true;
+    seen[key] = old;
+    return "unchanged";
+  }
+  // A deferred item records nothing at all - no seen stamp, no queue entry -
+  // so the next run inspects it again from scratch. A pull request read is
+  // four sequential calls, an issue read one.
+  if (!canStartRead(item.pull_request ? 4 : 1)) {
+    runIncomplete = true;
+    return "deferred";
+  }
+  trackedKeys[key] = true;
+  const latest = await latestActivity(item);
+  if (latest === WORK_DEFERRED) {
+    // Nothing is cached or queued from a partial activity view.
+    runIncomplete = true;
+    return "deferred";
+  }
+  const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
+  seen[key] = { ...stamp, e: eventKey };
+  if (latest && latest.author === BOT_LOGIN) {
+    const invisibleChange = old && eventKey === old.e;
+    if (!invisibleChange) return "ignored";
+  }
+  const repo = repoOf(item);
+  const entry = {
+    key,
+    number: item.number,
+    // The activity stamp this entry was queued for; a new stamp re-queues it.
+    stamp: stamp.u,
+    url: item.html_url || "",
+    title: item.title || "",
+    repo,
+    kind,
+    author: item.user && item.user.login ? item.user.login : "",
+    // The event that caused the queueing; the reaction goes on it when it is
+    // a comment, and the runner dispatches the entry as it is.
+    event: latest ? { at: latest.at, author: latest.author, id: latest.id || null, source: latest.source || null } : null,
+    dispatch: true,
+    commentId: latest && latest.id ? latest.id : null,
+    commentSource: latest ? latest.source || null : null,
+    // The session starts in its repository directory (the deployment layout).
+    directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0
+      ? "/srv"
+      : "/srv/github.com/" + repo
+  };
+  entry.text = itemText(entry);
+  pendingByKey[key] = entry;
+  console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
+  return "queued";
+}
+
+// Candidates discovered by an earlier pass but never processed are carried in
+// the state and retried before new discovery: the search cursor moves on, the
+// work must not be lost, and sustained latency must not starve dispatch.
+const discoveredSource = Array.isArray(previous.discovered)
+  ? previous.discovered.filter((entry) => entry && entry.item && typeof entry.kind === "string")
+  : [];
+const discovered = [];
+const discoveredKeys = new Set();
+function rememberDiscovered(item, kind) {
+  const key = keyOf(item);
+  // Oldest first: the entries that waited longest win the cap.
+  if (discoveredKeys.has(key) || discovered.length >= MAX_DISCOVERED) return;
+  discoveredKeys.add(key);
+  discovered.push({ kind, item });
+}
+for (const entry of discoveredSource) {
+  if (!hasBudget()) {
+    runIncomplete = true;
+    rememberDiscovered(entry.item, entry.kind);
+    continue;
+  }
+  if ((await trackItem(entry.item, entry.kind)) === "deferred") rememberDiscovered(entry.item, entry.kind);
+}
+
 let assigned = [];
 let reviews = [];
 let authored = [];
@@ -671,90 +775,18 @@ if (searchFallback) {
     reportFailure("scan recently updated items", err);
   }
 }
-const seen = {};
-const pendingByKey = {};
-for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
-
-// Tracked items (assigned, authored, or mentioning the bot): queue them for
-// new human activity. When updated_at changes but the latest visible event did
-// not, the change is invisible (body edit, label, review request): queue it
-// once instead of silently shadowing it. A new bot event is still ignored.
-//
-// The outcome is returned for callers that must acknowledge their source
-// (notifications): "skipped" (already tracked this run), "unchanged" (nothing
-// new), "ignored" (only bot activity), "deferred" (out of run budget) or
-// "queued".
-const trackedKeys = {};
-async function trackItem(item, kind) {
-  if (!item.number) return "skipped";
-  const key = keyOf(item);
-  // The same item can match several searches; the first (highest-priority)
-  // kind wins and the item is tracked once per run.
-  if (trackedKeys[key]) return "skipped";
-  // A deferred item records nothing at all - no seen stamp, no queue entry -
-  // so the next run inspects it again from scratch. A pull request read is
-  // four sequential calls, an issue read one.
-  if (!canStartRead(item.pull_request ? 4 : 1)) {
-    runIncomplete = true;
-    return "deferred";
-  }
-  trackedKeys[key] = true;
-  const stamp = { u: item.updated_at || "", c: item.comments || 0 };
-  const old = (previous.seen || {})[key];
-  if (old && old.u === stamp.u && old.c === stamp.c) {
-    seen[key] = old;
-    return "unchanged";
-  }
-  const latest = await latestActivity(item);
-  if (latest === WORK_DEFERRED) {
-    // Nothing is cached or queued from a partial activity view.
-    runIncomplete = true;
-    return "deferred";
-  }
-  const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
-  seen[key] = { ...stamp, e: eventKey };
-  if (latest && latest.author === BOT_LOGIN) {
-    const invisibleChange = old && eventKey === old.e;
-    if (!invisibleChange) return "ignored";
-  }
-  const repo = repoOf(item);
-  const entry = {
-    key,
-    number: item.number,
-    // The activity stamp this entry was queued for; a new stamp re-queues it.
-    stamp: stamp.u,
-    url: item.html_url || "",
-    title: item.title || "",
-    repo,
-    kind,
-    author: item.user && item.user.login ? item.user.login : "",
-    // The event that caused the queueing; the reaction goes on it when it is
-    // a comment, and the runner dispatches the entry as it is.
-    event: latest ? { at: latest.at, author: latest.author, id: latest.id || null, source: latest.source || null } : null,
-    dispatch: true,
-    commentId: latest && latest.id ? latest.id : null,
-    commentSource: latest ? latest.source || null : null,
-    // The session starts in its repository directory (the deployment layout).
-    directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0
-      ? "/srv"
-      : "/srv/github.com/" + repo
-  };
-  entry.text = itemText(entry);
-  pendingByKey[key] = entry;
-  console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
-  return "queued";
-}
-
 for (const item of assigned) {
-  await trackItem(item, item.pull_request ? "PR assigned" : "issue assigned");
+  const kind = item.pull_request ? "PR assigned" : "issue assigned";
+  if ((await trackItem(item, kind)) === "deferred") rememberDiscovered(item, kind);
 }
 // Own PRs need review feedback too: a human review or comment wakes the worker.
 for (const item of authored) {
-  await trackItem(item, "PR authored");
+  if ((await trackItem(item, "PR authored")) === "deferred") rememberDiscovered(item, "PR authored");
 }
 // Mentions are an explicit ask; track them after the higher-priority kinds.
 for (const item of mentioned) {
-  await trackItem(item, item.pull_request ? "PR mentioned" : "issue mentioned");
+  const kind = item.pull_request ? "PR mentioned" : "issue mentioned";
+  if ((await trackItem(item, kind)) === "deferred") rememberDiscovered(item, kind);
 }
 // Mentions written in comments cannot be found by search; use the scan.
 for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
@@ -1180,8 +1212,10 @@ return {
     pending,
     lastError: null,
     lastPoll: nextPoll,
-    // Where the round-robin discovery resumes on the next run.
+    // Where the round-robin discovery resumes on the next run, and the
+    // candidates it found but could not process yet.
     searchCursor: nextSearchCursor,
+    discovered,
     invitations: invitationOutcome.invitations,
     invitationsError: invitationOutcome.invitationsError,
     notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
