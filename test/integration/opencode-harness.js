@@ -488,14 +488,40 @@ function newestUserText(list) {
   return message ? message.text || "" : "";
 }
 
+// Create a native automation through the real API.
+async function createAutomation(server, input) {
+  const result = await server.call("POST", "/api/experimental/automation", input);
+  if (result.status !== 200) throw new Error("automation create failed: " + result.text);
+  return result.json.data;
+}
+
+// The current automation records.
+async function listAutomations(server) {
+  const result = await server.call("GET", "/api/experimental/automation");
+  if (result.status !== 200) throw new Error("automation list failed: " + result.text);
+  return result.json.data;
+}
+
+// Wait until a named automation has run once and reports an outcome.
+async function waitAutomation(server, name, timeout = 90000) {
+  let found = null;
+  await waitFor(async () => {
+    found = (await listAutomations(server)).find((entry) => entry.name === name) || null;
+    return Boolean(found && found.lastOutcome);
+  }, "automation " + name + " to run", timeout);
+  return found;
+}
+
 module.exports = {
   PASSWORD,
   MockProvider,
   cli,
+  createAutomation,
   createSession,
   drain,
   inbox,
   lastUserText,
+  listAutomations,
   messages,
   mockProvider,
   newestUserText,
@@ -510,6 +536,7 @@ module.exports = {
   sessionInfo,
   sleep,
   startServer,
+  waitAutomation,
   waitFor,
   waitIdle,
   writeConfig,

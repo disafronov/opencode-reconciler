@@ -37,6 +37,42 @@ const RUN_STARTED_AT = Date.now();
 let runIncomplete = false;
 const failures = [];
 
+// ---- output budget ---------------------------------------------------------
+// The automation runtime serializes the returned value and rejects it above
+// 32768 UTF-8 bytes (OpenCode 2.5.x: packages/core/src/automation/code.ts).
+// The state wrapper, every queued ticket, the dedup caches and the optional
+// failure handoff all share that one budget.
+// Headroom below the hard limit for the runtime wrapper and a handoff that
+// grows while the state is fitted.
+const OUTPUT_BUDGET_BYTES = 32000;
+// Per-section caps applied while the state is built and again by fitOutput.
+// Work-bearing sections are never discarded to fit: pending entries are
+// admission-controlled, and queued failure reports are handed off instead.
+const PENDING_BUDGET_BYTES = 20000;
+const SEEN_BUDGET_BYTES = 6000;
+const DISCOVERED_BUDGET_BYTES = 3000;
+const REPORTED_BUDGET_BYTES = 2500;
+const NOTIFICATION_BUDGET_BYTES = 4000;
+const INVITATION_BUDGET_BYTES = 1500;
+const REVIEW_EPOCH_BUDGET_BYTES = 1500;
+
+// UTF-8 byte length of a string, the unit the runtime measures. The sandbox
+// provides no Buffer or TextEncoder guarantee, so count code points directly.
+function utf8Length(text) {
+  let bytes = 0;
+  for (const char of String(text)) {
+    const code = char.codePointAt(0);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+// Serialized size of any state section.
+function jsonBytes(value) {
+  const text = JSON.stringify(value);
+  return text === undefined ? 0 : utf8Length(text);
+}
+
 // How much of the run budget is left, and whether anything may still start.
 function remainingBudgetMs() {
   return RUN_BUDGET_MS - (Date.now() - RUN_STARTED_AT);
@@ -57,20 +93,42 @@ const WORK_DEFERRED = { deferred: true };
 // Only GitHub policy belongs here. Runner supplies the execution contract.
 const GITHUB_INSTRUCTIONS = /* POLLER_TEXT:instructions */ null;
 
+// The ticket-specific part of the task prompt. The GitHub policy is stored
+// once per state (`policy`) and appended by the runner at delivery time, so it
+// is not repeated inside every queued entry.
 function itemText(entry) {
   return "- [" + entry.kind + "] " + entry.title + " (" + entry.repo + "): " + entry.url +
-    (entry.author ? " [opened by " + entry.author + "]" : "") + "\n\n" + GITHUB_INSTRUCTIONS;
+    (entry.author ? " [opened by " + entry.author + "]" : "");
 }
 
-// The v1 queue contained only generated GitHub item prompts. Rebuild those
-// prompts on the producer side, without changing the identity, stamp or event.
+// The queue contract this poller produces. Version 3 moved the repeated GitHub
+// policy out of each entry into state.policy; the runner appends it.
+const CONTRACT_VERSION = 3;
+const POLICY_SUFFIX = "\n\n" + GITHUB_INSTRUCTIONS;
+
+// Upgrade a retained entry without changing its identity, stamp or event.
+// A v2 entry whose text carries exactly the current policy becomes v3; one
+// carrying different text keeps its complete prompt and stays v2 (the runner
+// still delivers v2), so a rolling policy change never rewrites a prompt.
+// The v1 queue contained only generated prompts: rebuild those.
 function versionEntry(entry) {
-  if (!entry || entry.contractVersion === 2) return entry;
-  const migrated = {
-    ...entry,
-    contractVersion: 2,
-    ticketType: /\/pull\/\d+/.test(entry.url || "") || /^PR\b/.test(entry.kind || "") ? "pr" : "issue"
-  };
+  if (!entry) return entry;
+  const migrated = { ...entry };
+  if (!migrated.ticketType) {
+    migrated.ticketType = /\/pull\/\d+/.test(migrated.url || "") || /^PR\b/.test(migrated.kind || "") ? "pr" : "issue";
+  }
+  if (migrated.contractVersion === CONTRACT_VERSION) {
+    // A v3 entry always carries its ticket text; the policy is appended later.
+    if (typeof migrated.text !== "string" || !migrated.text) migrated.text = itemText(migrated);
+    return migrated;
+  }
+  if (migrated.contractVersion === 2 && typeof migrated.text === "string" && migrated.text.endsWith(POLICY_SUFFIX)) {
+    migrated.text = migrated.text.slice(0, -POLICY_SUFFIX.length);
+    migrated.contractVersion = CONTRACT_VERSION;
+    return migrated;
+  }
+  if (migrated.contractVersion === 2) return migrated;
+  migrated.contractVersion = CONTRACT_VERSION;
   migrated.text = itemText(migrated);
   return migrated;
 }
@@ -152,10 +210,11 @@ function sanitize(value) {
     .slice(0, 400);
 }
 
-// Genuine failures are queued and handed off one per run, because a code
-// action returns at most one `send`: each distinct failure gets its own
-// notification. The runtime commits the state only after the handoff is
-// durable, so an undelivered report stays queued for the next run.
+// Genuine failures are queued and handed off one per run by fitOutput: a code
+// action returns at most one `send`, and the state wrapper shares the same
+// output budget, so a large backlog is handed off in one combined prompt
+// instead of being dropped. The runtime commits the state only after the
+// handoff is durable, so an undelivered report stays queued for the next run.
 function reportFailure(operation, err, context) {
   const message = sanitize(err && err.message ? err.message : err);
   const key = operation + "|" + message;
@@ -164,36 +223,215 @@ function reportFailure(operation, err, context) {
   console.error(operation + " failed: " + message + (context ? " (" + sanitize(context) + ")" : ""));
 }
 
-// Merge this run's failures into the queue kept in the state and take the next
-// one to hand off. Only that failure is marked as reported; the rest stays
-// queued, and the state write happens only when the handoff succeeds.
+// A bounded, stable fingerprint of a failure key: the state stores only these,
+// so a long diagnostic cannot grow the delivered-report cache without bound.
+function reportKey(text) {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return first.toString(16).padStart(8, "0") + second.toString(16).padStart(8, "0");
+}
+
+// Kept short enough that a long backlog of reports still fits: the operation
+// and the first line of the diagnostic are what an investigator needs.
+const REPORT_MESSAGE_LIMIT = 240;
+const REPORT_CONTEXT_LIMIT = 160;
+function clip(text, limit) {
+  const value = String(text === undefined || text === null ? "" : text);
+  return value.length > limit ? value.slice(0, Math.max(0, limit - 3)) + "..." : value;
+}
+
+// Merge this run's failures into the queue kept in the state. Nothing is
+// handed off here: fitOutput decides how many reports the output can carry
+// (one normally, more when the state would otherwise exceed the limit).
 function takeReport(previousState) {
   const source = previousState.reported && typeof previousState.reported === "object" && !Array.isArray(previousState.reported)
     ? previousState.reported
     : {};
-  const reported = { ...source };
-  const queued = Array.isArray(previousState.pendingReports)
-    ? previousState.pendingReports.filter((entry) => entry && typeof entry.key === "string")
-    : [];
-  const pendingReports = queued.filter((entry) => !reported[entry.key]);
-  const pendingKeys = new Set(pendingReports.map((entry) => entry.key));
-  for (const failure of failures) {
-    if (reported[failure.key] || pendingKeys.has(failure.key)) continue;
-    pendingReports.push({ key: failure.key, operation: failure.operation, message: failure.message, context: failure.context });
-    pendingKeys.add(failure.key);
+  const reported = {};
+  for (const [key, at] of Object.entries(source)) {
+    // v2 stored the raw failure key, v3 its fingerprint.
+    reported[/^[0-9a-f]{16}$/.test(key) ? key : reportKey(key)] = at;
   }
-  if (pendingReports.length === 0) return { reported, pendingReports, prompt: null };
-  const next = pendingReports.shift();
-  reported[next.key] = new Date().toISOString();
-  const all = Object.keys(reported);
-  for (const key of all.slice(0, Math.max(0, all.length - REPORT_LIMIT))) delete reported[key];
-  return {
-    reported,
-    pendingReports,
-    prompt: AUTOMATION + " automation failure: " + next.operation + ": " + next.message +
-      (next.context ? "\nContext: " + next.context : "") +
-      "\nInvestigate the poller-github automation and fix it or report it."
+  const queued = Array.isArray(previousState.pendingReports) ? previousState.pendingReports : [];
+  const pendingReports = [];
+  const pendingKeys = new Set();
+  const keep = (entry) => {
+    if (!entry || pendingKeys.has(entry.h) || reported[entry.h]) return;
+    pendingKeys.add(entry.h);
+    pendingReports.push(entry);
   };
+  for (const entry of queued) {
+    if (!entry || typeof entry !== "object") continue;
+    const operation = typeof entry.operation === "string" ? entry.operation : String(entry.key || "").split("|")[0];
+    const message = typeof entry.message === "string" ? entry.message : String(entry.key || "").split("|").slice(1).join("|");
+    const h = typeof entry.h === "string" && /^[0-9a-f]{16}$/.test(entry.h) ? entry.h : reportKey(entry.key || operation + "|" + message);
+    keep({ h, operation, message: clip(message, REPORT_MESSAGE_LIMIT), context: clip(entry.context, REPORT_CONTEXT_LIMIT) });
+  }
+  for (const failure of failures) {
+    keep({
+      h: reportKey(failure.key),
+      operation: failure.operation,
+      message: clip(failure.message, REPORT_MESSAGE_LIMIT),
+      context: clip(failure.context, REPORT_CONTEXT_LIMIT)
+    });
+  }
+  // Bound the delivered fingerprints by count; the fitter bounds them by bytes.
+  const reportedKeys = Object.keys(reported);
+  for (const key of reportedKeys.slice(0, Math.max(0, reportedKeys.length - REPORT_LIMIT))) delete reported[key];
+  return { reported, pendingReports };
+}
+
+// The prompt for one or more handed-off reports. A single report keeps the
+// original one-failure wording.
+function reportPrompt(reports) {
+  const body = reports.map((report, index) => {
+    const prefix = reports.length === 1 ? "" : index + 1 + ". ";
+    const context = report.context
+      ? "\n" + (reports.length === 1 ? "Context: " : "   Context: ") + report.context
+      : "";
+    return prefix + report.operation + ": " + report.message + context;
+  }).join("\n");
+  const intro = reports.length === 1
+    ? AUTOMATION + " automation failure: "
+    : AUTOMATION + " automation failures (" + reports.length + "):\n";
+  return intro + body + "\nInvestigate the " + AUTOMATION + " automation and fix it or report it.";
+}
+
+// Move the next queued report into the handoff and remember it as delivered:
+// the state is committed only when that handoff is admitted, so a failed send
+// leaves the report queued.
+function handoffReport(state, handed) {
+  const next = state.pendingReports.shift();
+  if (!next) return false;
+  state.reported[next.h] = new Date().toISOString();
+  handed.push(next);
+  const keys = Object.keys(state.reported);
+  for (const key of keys.slice(0, Math.max(0, keys.length - REPORT_LIMIT))) delete state.reported[key];
+  return true;
+}
+
+// Drop the oldest entry of a plain object: the caller supplies each value's
+// age. Returns whether something was removed.
+function dropOldest(object, ageOf) {
+  if (!object || typeof object !== "object") return false;
+  const keys = Object.keys(object);
+  if (keys.length === 0) return false;
+  let oldest = keys[0];
+  for (const key of keys) {
+    const age = String(ageOf(object[key], key) || "");
+    if (age < String(ageOf(object[oldest], oldest) || "")) oldest = key;
+  }
+  delete object[oldest];
+  return true;
+}
+
+function trimMapTo(object, cap, ageOf) {
+  if (!object || jsonBytes(object) <= cap) return;
+  while (Object.keys(object).length > 0 && jsonBytes(object) > cap) dropOldest(object, ageOf);
+}
+
+// Settled invitations are forgotten first: a still-listed one is only
+// re-listed and re-marked as gone, while an unknown one stays visible.
+function dropInvitation(invitations) {
+  if (!invitations || typeof invitations !== "object") return false;
+  const keys = Object.keys(invitations);
+  if (keys.length === 0) return false;
+  const settled = keys.find((key) => invitations[key] &&
+    (invitations[key].state === "accepted" || invitations[key].state === "gone"));
+  delete invitations[settled || keys[0]];
+  return true;
+}
+
+// Keep every section inside its own cap even when the whole value fits; the
+// caps are the first line of defence, fitOutput is the guarantee.
+function trimCappedSections(state) {
+  // Entries used by this pass are evicted last: dropping them would cost a
+  // re-inspection (and a re-queue of the same stamp) on the very next run.
+  trimMapTo(state.seen, SEEN_BUDGET_BYTES, (entry, key) => (trackedKeys[key] ? "~" : "") + ((entry && entry.u) || ""));
+  trimMapTo(state.notifications.seen, NOTIFICATION_BUDGET_BYTES / 2, (stamp) => stamp);
+  trimMapTo(state.notifications.ack, NOTIFICATION_BUDGET_BYTES / 2, (record) => record && record.stamp);
+  trimMapTo(state.reported, REPORTED_BUDGET_BYTES, (at) => at);
+  trimMapTo(state.invitations, INVITATION_BUDGET_BYTES, (entry) => entry && (entry.at || entry.nextAttemptAt));
+  trimMapTo(state.reviewEpoch, REVIEW_EPOCH_BUDGET_BYTES, () => "");
+  const before = state.discovered.length;
+  while (state.discovered.length > 0 && jsonBytes(state.discovered) > DISCOVERED_BUDGET_BYTES) state.discovered.pop();
+  if (state.discovered.length < before) {
+    console.log("discovery budget trimmed " + (before - state.discovered.length) + " candidate(s); a later search pass retries them");
+  }
+}
+
+// Take back the latest handoff: the report returns to the queue and is no
+// longer marked as delivered. Used only when the prompt itself is what pushes
+// the result over the budget.
+function undoHandoff(state, handed) {
+  const last = handed.pop();
+  if (!last) return false;
+  delete state.reported[last.h];
+  state.pendingReports.unshift(last);
+  return true;
+}
+
+// Fit the complete automation result into the runtime's output budget. The
+// order is least destructive first: caches that only cost a repeated
+// inspection, then more failure handoffs, and never the undelivered queue.
+function fitOutput(state) {
+  // The error return spreads the previous state, which may predate a section.
+  const object = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  const array = (value) => Array.isArray(value) ? value : [];
+  state.seen = object(state.seen);
+  state.reviewEpoch = object(state.reviewEpoch);
+  state.invitations = object(state.invitations);
+  state.reported = object(state.reported);
+  state.pendingReports = array(state.pendingReports);
+  state.discovered = array(state.discovered);
+  state.notifications = object(state.notifications);
+  state.notifications.seen = object(state.notifications.seen);
+  state.notifications.ack = object(state.notifications.ack);
+  const handed = [];
+  if (state.pendingReports.length > 0) handoffReport(state, handed);
+  const size = () => jsonBytes({ state, ...(handed.length ? { send: { prompt: reportPrompt(handed) } } : {}) });
+  trimCappedSections(state);
+  const reduce = (allowHandoff) => {
+    if (state.discovered.length > 0) {
+      state.discovered.pop();
+      return true;
+    }
+    if (dropOldest(state.notifications.seen, (stamp) => stamp)) return true;
+    if (dropOldest(state.reported, (at) => at)) return true;
+    if (dropOldest(state.reviewEpoch, () => "")) return true;
+    if (dropInvitation(state.invitations)) return true;
+    // Only v3 entries read the shared policy; a v2 entry carries its own.
+    if (state.policy && !array(state.pending).some((entry) => entry && entry.contractVersion === 3)) {
+      delete state.policy;
+      return true;
+    }
+    if (allowHandoff && state.pendingReports.length > 0) return handoffReport(state, handed);
+    if (dropOldest(state.notifications.ack, (record) => record && record.stamp)) return true;
+    if (dropOldest(state.seen, (entry, key) => (trackedKeys[key] ? "~" : "") + ((entry && entry.u) || ""))) return true;
+    return false;
+  };
+  let allowHandoff = true;
+  while (size() > OUTPUT_BUDGET_BYTES) {
+    if (reduce(allowHandoff)) continue;
+    // A handoff that does not fit is taken back rather than failing the run:
+    // the report stays queued and is delivered when there is room.
+    if (handed.length > 0) {
+      undoHandoff(state, handed);
+      allowHandoff = false;
+      continue;
+    }
+    // Nothing left that can be removed without discarding undelivered work.
+    // Returning the oversized value fails this run loudly and persists
+    // nothing, so the work is retried rather than silently lost.
+    console.error("poller output is " + size() + " bytes after every reduction; undelivered work is kept");
+    break;
+  }
+  return handed.length ? { state, send: { prompt: reportPrompt(handed) } } : { state };
 }
 
 // The bot's own comments, reviews and commits bump updated_at. Wake only when
@@ -477,7 +715,7 @@ async function acceptInvitations(previous) {
       }
       if (/404|not found|already accepted|expired/i.test(message)) {
         // Expired, revoked or accepted elsewhere: never retried.
-        next[id] = { attempts: attempts + 1, state: "gone", lastError: message };
+        next[id] = { attempts: attempts + 1, state: "gone", lastError: clip(message, 300) };
       } else {
         const delay = Math.min(
           INVITATION_BACKOFF_MAX_MS,
@@ -485,7 +723,7 @@ async function acceptInvitations(previous) {
         );
         next[id] = {
           attempts: attempts + 1,
-          lastError: message,
+          lastError: clip(message, 300),
           nextAttemptAt: new Date(Date.now() + delay).toISOString()
         };
       }
@@ -583,7 +821,24 @@ if (emptyNotificationFallback) console.log("notification inbox empty; falling ba
 
 const seen = {};
 const pendingByKey = {};
-for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
+let pendingBytes = 0;
+for (const entry of previous.pending || []) {
+  pendingByKey[entry.key] = entry;
+  pendingBytes += jsonBytes(entry);
+}
+
+// Backpressure for the queue: a new entry is admitted only while the serialized
+// queue stays inside its share of the output budget. The caller defers the item
+// entirely when it is not admitted - no seen stamp, no queue entry, no
+// notification acknowledgement - so the work is retried after the runner has
+// drained something instead of being lost to an oversized state.
+function admitPending(key, entry) {
+  const bytes = jsonBytes(entry);
+  const replaced = pendingByKey[key] ? jsonBytes(pendingByKey[key]) : 0;
+  if (!pendingByKey[key] && pendingBytes + bytes > PENDING_BUDGET_BYTES) return false;
+  pendingBytes += bytes - replaced;
+  return true;
+}
 
 // Tracked items (assigned, authored, or mentioning the bot): queue them for
 // new human activity. When updated_at changes but the latest visible event did
@@ -626,10 +881,12 @@ async function trackItem(item, kind) {
     return "deferred";
   }
   const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
-  seen[key] = { ...stamp, e: eventKey };
   if (latest && latest.author === BOT_LOGIN) {
     const invisibleChange = old && eventKey === old.e;
-    if (!invisibleChange) return "ignored";
+    if (!invisibleChange) {
+      seen[key] = { ...stamp, e: eventKey };
+      return "ignored";
+    }
   }
   const repo = repoOf(item);
   const entry = {
@@ -654,9 +911,18 @@ async function trackItem(item, kind) {
       : "/srv/github.com/" + repo,
     // When this work was queued: a pass that did not inspect it keeps it for a
     // bounded time so a slow runner can still deliver it.
-    queuedAt: (pendingByKey[key] && pendingByKey[key].queuedAt) || new Date().toISOString()
+    queuedAt: (pendingByKey[key] && pendingByKey[key].queuedAt) || new Date().toISOString(),
+    contractVersion: CONTRACT_VERSION,
+    ticketType: item.pull_request ? "pr" : "issue"
   };
-  pendingByKey[key] = versionEntry(entry);
+  entry.text = itemText(entry);
+  if (!admitPending(key, entry)) {
+    console.log("queue full; deferring " + key);
+    runIncomplete = true;
+    return "deferred";
+  }
+  seen[key] = { ...stamp, e: eventKey };
+  pendingByKey[key] = entry;
   console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
   return "queued";
 }
@@ -669,12 +935,39 @@ const discoveredSource = Array.isArray(previous.discovered)
   : [];
 const discovered = [];
 const discoveredKeys = new Set();
+let discoveredBytes = 0;
+let discoveryDropped = false;
+// Only the fields trackItem reads back: the full GitHub item object is not
+// needed and would dominate the state.
+function discoveredItem(item) {
+  return {
+    number: item.number,
+    title: item.title || "",
+    html_url: item.html_url || "",
+    repository_url: item.repository_url || "",
+    updated_at: item.updated_at || "",
+    comments: item.comments || 0,
+    pull_request: item.pull_request ? true : undefined,
+    user: item.user && item.user.login ? { login: item.user.login } : undefined
+  };
+}
 function rememberDiscovered(item, kind) {
   const key = keyOf(item);
   // Oldest first: the entries that waited longest win the cap.
   if (discoveredKeys.has(key) || discovered.length >= MAX_DISCOVERED) return;
+  const entry = { kind, item: discoveredItem(item) };
+  const bytes = jsonBytes(entry);
+  // Discovery backpressure: dropping a candidate only delays it - the search
+  // channel that found it runs again - while an oversized state delays
+  // everything.
+  if (discoveredBytes + bytes > DISCOVERED_BUDGET_BYTES) {
+    if (!discoveryDropped) console.log("discovery budget full; later candidates are retried by a later search pass");
+    discoveryDropped = true;
+    return;
+  }
   discoveredKeys.add(key);
-  discovered.push({ kind, item });
+  discovered.push(entry);
+  discoveredBytes += bytes;
 }
 for (const entry of discoveredSource) {
   if (!hasBudget()) {
@@ -739,16 +1032,18 @@ if (error) {
   const report = takeReport(previous);
   const failed = {
     ...previous,
+    // Entries migrated to v3 take their policy from the state; the runner
+    // appends it at delivery.
+    policy: GITHUB_INSTRUCTIONS,
     invitations: invitationOutcome.invitations,
-    invitationsError: invitationOutcome.invitationsError,
-    lastError: error,
+    invitationsError: invitationOutcome.invitationsError ? clip(invitationOutcome.invitationsError, 400) : null,
+    lastError: clip(error, 400),
     reported: report.reported,
     pendingReports: report.pendingReports
   };
-  // One queued failure is handed to the system session per run; the rest
-  // stays queued. The state is committed with the handoff.
-  if (report.prompt) return { state: failed, send: { prompt: report.prompt } };
-  return { state: failed };
+  // The fitter hands off at least one queued failure and keeps the whole
+  // returned value inside the runtime's output budget.
+  return fitOutput(failed);
 }
 
 // Incremental comment scan: read items updated since the last pass and look
@@ -834,7 +1129,7 @@ for (const item of reviews) {
   reviewEpoch[key] = true;
   if ((previous.reviewEpoch || {})[key]) continue;
   const repo = repoOf(item);
-  pendingByKey[key] = versionEntry({
+  const entry = {
     key,
     number: item.number,
     stamp: item.updated_at || "",
@@ -844,8 +1139,20 @@ for (const item of reviews) {
     kind: "PR review requested",
     author: item.user && item.user.login ? item.user.login : "",
     dispatch: true,
-    directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0 ? "/srv" : "/srv/github.com/" + repo
-  });
+    directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0 ? "/srv" : "/srv/github.com/" + repo,
+    queuedAt: (pendingByKey[key] && pendingByKey[key].queuedAt) || new Date().toISOString(),
+    contractVersion: CONTRACT_VERSION,
+    ticketType: item.pull_request ? "pr" : "issue"
+  };
+  entry.text = itemText(entry);
+  if (!admitPending(key, entry)) {
+    // Not queued: the epoch must not record this request as handled, or the
+    // next pass would skip it forever.
+    delete reviewEpoch[key];
+    runIncomplete = true;
+    continue;
+  }
+  pendingByKey[key] = entry;
 }
 
 // ---- notifications --------------------------------------------------------
@@ -935,7 +1242,7 @@ function notificationKind(reason, pull) {
           continue;
         }
         record.attempts = (record.attempts || 0) + 1;
-        record.lastError = message;
+        record.lastError = clip(message, 300);
         console.error("dismiss failed for thread " + threadId + ": " + message);
         if (record.attempts >= MAX_NOTIFICATION_ACK_ATTEMPTS) {
           // Give up on the read marker only: the queued work is not lost.
@@ -1217,28 +1524,29 @@ for (const entry of pending) {
 }
 
 if (runIncomplete) {
-  console.log("run budget exhausted after " + (Date.now() - RUN_STARTED_AT) + "ms; the remaining work is retried on the next run");
+  console.log("run incomplete after " + (Date.now() - RUN_STARTED_AT) + "ms; the remaining work is retried on the next run");
 }
 
-// Hand off at most one queued failure per run; the rest stays in the state.
+// Hand off at least one queued failure per run and fit the whole result into
+// the runtime's output budget; undelivered work is never dropped to fit.
 const report = takeReport(previous);
-return {
-  state: {
-    seen,
-    reviewEpoch,
-    pending,
-    lastError: null,
-    lastPoll: nextPoll,
-    // Where the round-robin discovery resumes on the next run, and the
-    // candidates it found but could not process yet.
-    searchCursor: nextSearchCursor,
-    discovered,
-    invitations: invitationOutcome.invitations,
-    invitationsError: invitationOutcome.invitationsError,
-    notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
-    lastNotificationsError,
-    reported: report.reported,
-    pendingReports: report.pendingReports
-  },
-  ...(report.prompt ? { send: { prompt: report.prompt } } : {})
-};
+return fitOutput({
+  // The GitHub policy is stored once; v3 queue entries reference it and the
+  // runner appends it at delivery.
+  policy: GITHUB_INSTRUCTIONS,
+  seen,
+  reviewEpoch,
+  pending,
+  lastError: null,
+  lastPoll: nextPoll,
+  // Where the round-robin discovery resumes on the next run, and the
+  // candidates it found but could not process yet.
+  searchCursor: nextSearchCursor,
+  discovered,
+  invitations: invitationOutcome.invitations,
+  invitationsError: invitationOutcome.invitationsError ? clip(invitationOutcome.invitationsError, 400) : null,
+  notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
+  lastNotificationsError: lastNotificationsError ? clip(lastNotificationsError, 400) : null,
+  reported: report.reported,
+  pendingReports: report.pendingReports
+});

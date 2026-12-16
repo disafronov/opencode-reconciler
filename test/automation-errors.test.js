@@ -212,8 +212,9 @@ test("runner stays quiet on a healthy pass", () => {
 // ---------------------------------------------------------------------------
 
 // Runs one runner pass with one queued pending item; sessionLookup decides how
-// the ticket session lookup answers.
-function runPendingRunner(sessionLookup) {
+// the ticket session lookup answers. `options.entry` overrides queue fields
+// (for example a v3 contract) and `options.policy` sets the poller state policy.
+function runPendingRunner(sessionLookup, options = {}) {
   const repo = "/srv/github.com/owner/repo";
   const files = new Map([["/srv", ""], ["/worktrees", ""], [repo, ""], [repo + "/.git", ""]]);
   let worktree;
@@ -223,6 +224,7 @@ function runPendingRunner(sessionLookup) {
         {
           name: "poller-github",
           state: {
+            ...(options.policy === undefined ? {} : { policy: options.policy }),
             pending: [
               {
                 stamp: "stamp-1",
@@ -234,7 +236,8 @@ function runPendingRunner(sessionLookup) {
                 number: 17,
                 repo: "owner/repo",
                 url: "https://github.com/owner/repo/issues/17",
-                directory: "/srv/github.com/owner/repo"
+                directory: "/srv/github.com/owner/repo",
+                ...(options.entry || {})
               }
             ]
           }
@@ -381,6 +384,35 @@ test("runner retries a one-off report on a healthy pass", () => {
 
   const third = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, runnerApi());
   assert.equal(reportPrompts(third.calls).length, 0, "the delivered report is not repeated");
+});
+
+test("runner delivers a v3 entry with the poller policy between text and execution contract", () => {
+  const { calls } = runPendingRunner((endpoint) => {
+    throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
+  }, {
+    policy: "GitHub task instructions:\n- policy line",
+    entry: { contractVersion: 3, text: "- [issue assigned] ticket" }
+  });
+
+  const prompt = calls.find(call => call.method === "post" && String(call.endpoint).endsWith("/prompt"));
+  assert.ok(prompt, "the work is delivered");
+  assert.ok(
+    prompt.payload.text.startsWith("- [issue assigned] ticket\n\nGitHub task instructions:\n- policy line\n\n"),
+    "the policy sits between the ticket text and the execution contract"
+  );
+});
+
+test("runner refuses a v3 entry when the poller state carries no policy", () => {
+  const { calls } = runPendingRunner((endpoint) => {
+    throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
+  }, { entry: { contractVersion: 3 } });
+
+  assert.equal(
+    calls.some(call => call.method === "post" && String(call.endpoint).endsWith("/prompt") && !call.endpoint.includes("ses_system")),
+    false,
+    "nothing is delivered without the policy"
+  );
+  assert.ok(reportPrompts(calls).some(prompt => /v3 entry without the poller policy/.test(prompt.payload.text)));
 });
 
 // ---------------------------------------------------------------------------

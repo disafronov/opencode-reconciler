@@ -190,6 +190,36 @@ in Runner. Explicit no-dispatch entries keep their previous acknowledgement
 semantics. During rollout prefer replacing Runner before Poller, or pausing
 Runner while both payloads are replaced; the old Runner does not enforce v2.
 
+Queue contract v3 (`contractVersion: 3`) addresses the automation output limit:
+the repeated GitHub policy leaves every entry and is stored once as `state.policy`.
+`entry.text` is the ticket-specific prompt; the Runner appends the policy and then
+its execution contract at delivery. The Poller migrates a v2 entry only when its
+text ends with exactly the current policy, preserving the key, stamp, event,
+reaction metadata and the prompt itself; an entry carrying a different policy
+stays v2 and is delivered unchanged. Replace the Runner (which accepts both v2 and
+v3) before deploying this Poller: an old Runner leaves v3 entries pending, so
+nothing is delivered twice or lost, and a new Runner still delivers v2.
+
+## Automation output budget
+
+OpenCode rejects a code automation whose returned value exceeds 32768 UTF-8 bytes
+of JSON (the state wrapper, the queue and the optional failure handoff all count).
+The GitHub Poller therefore fits its complete result into 32000 bytes:
+
+- the policy is stored once, not once per entry (v3);
+- carried discovery candidates keep only the fields `trackItem` reads back;
+- delivered-report fingerprints and the dedup/notification caches are bounded
+  (oldest activity first) and a failure backlog is handed off in combined prompts
+  instead of being dropped;
+- the queue applies backpressure: a pass that cannot persist a new entry defers
+  the item (no seen stamp, no queue entry, no notification acknowledgement) and
+  retries it after the Runner drained work.
+
+Undelivered queue entries and failure reports are never discarded to fit. A
+legacy persisted state above the budget after every reduction fails the run
+loudly and persists nothing, so its work is retried rather than silently
+truncated.
+
 Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the
 repository, managed roots and complete session inventory before delivery.

@@ -503,13 +503,20 @@ function cleanupStaleSessions(sessions, active) {
   return removed;
 }
 
-// Queue contract v2 supplies a source-neutral ticket type. Keep the existing
-// session ID format so a rollout does not abandon existing sessions.
+// Queue contract v2 supplies a source-neutral ticket type. v3 additionally
+// moves the poller's source policy out of each entry into the poller state, so
+// the same policy is not repeated per queued ticket; the runner appends it
+// when it delivers. Keep the existing session ID format so a rollout does not
+// abandon existing sessions.
 function validTicket(entry) {
   return typeof entry.key === "string" && entry.key.length > 0 &&
     typeof entry.repo === "string" && entry.repo.length > 0 &&
     Number.isSafeInteger(entry.number) && entry.number > 0 &&
     ["issue", "pr"].includes(entry.ticketType);
+}
+
+function supportedContract(entry) {
+  return entry.contractVersion === 2 || entry.contractVersion === 3;
 }
 
 function strictlyInside(root, candidate) {
@@ -680,10 +687,18 @@ function activeSessions() {
   return active;
 }
 
-function deliver(sessionID, entry) {
+// Compose the task prompt: the poller's ticket text, then the source policy
+// for a v3 entry (stored once in the poller state), then the execution
+// contract. A v2 entry already carries its policy inside `text`.
+function taskPrompt(entry, policy) {
+  const sourcePolicy = entry.contractVersion === 3 && policy ? "\n\n" + policy : "";
+  return entry.text + sourcePolicy + "\n\n" + EXECUTION_INSTRUCTIONS;
+}
+
+function deliver(sessionID, entry, policy) {
   if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) return false;
   api("post", "/api/session/" + sessionID + "/prompt", {
-    text: entry.text + "\n\n" + EXECUTION_INSTRUCTIONS,
+    text: taskPrompt(entry, policy),
     resume: true
   });
   return true;
@@ -750,12 +765,18 @@ function pass() {
     }
     // An upgraded producer migrates its own pending records. Never deliver a
     // stale mixed-policy prompt during the rolling upgrade.
-    if (entry.contractVersion !== 2) {
-      log("pending " + entry.key + ": waiting for producer queue contract v2");
+    if (!supportedContract(entry)) {
+      log("pending " + entry.key + ": waiting for producer queue contract v2/v3");
       continue;
     }
     if (!entry.text || !entry.title || !validTicket(entry)) {
-      reportFailure("validate queued item", "invalid v2 task contract", entry.key);
+      reportFailure("validate queued item", "invalid queued task contract", entry.key);
+      continue;
+    }
+    // A v3 entry relies on the policy stored once in the poller state; without
+    // it the delivered prompt would silently lose the GitHub policy.
+    if (entry.contractVersion === 3 && (typeof state.policy !== "string" || !state.policy)) {
+      reportFailure("validate queued item", "v3 entry without the poller policy", entry.key);
       continue;
     }
     const sessionID = sessionIdFor(poller.name, entry);
@@ -794,7 +815,7 @@ function pass() {
           log("session " + sessionID + " worktree invalid (" + err.message + "); recovering");
           if (moveToWorktree(sessionID, repo, entry, existing.location?.directory) === null) continue;
         }
-        if (!deliver(sessionID, entry)) continue;
+        if (!deliver(sessionID, entry, state.policy)) continue;
         log("delivered to " + sessionID + " " + entry.title);
       } else {
         const repo = projectDirectory(entry, true);
@@ -809,7 +830,7 @@ function pass() {
             normalizeDirectory(actual.location.directory) !== directory) {
           throw new Error("session creation did not return the expected worktree");
         }
-        if (!deliver(sessionID, entry)) continue;
+        if (!deliver(sessionID, entry, state.policy)) continue;
         log("started " + sessionID + " " + entry.title + " in " + directory);
       }
       // Acknowledge only after the prompt was accepted.

@@ -158,8 +158,9 @@ test("a pending human activity survives newer bot activity and stays self-contai
   assert.equal(queued.stamp, "2026-12-11T10:05:00Z");
   assert.deepEqual(queued.event, { at: "2026-12-11T10:05:00Z", author: "human", source: "comment", id: 101 });
   assert.equal(queued.dispatch, true);
-  assert.match(queued.text, /GitHub task instructions:/);
-  assert.equal(queued.contractVersion, 2);
+  assert.doesNotMatch(queued.text, /GitHub task instructions:/);
+  assert.match(first.state.policy, /GitHub task instructions:/);
+  assert.equal(queued.contractVersion, 3);
   assert.equal(queued.ticketType, "issue");
 
   // Second pass: the bot comments. The seen cache moves to the bot event, but
@@ -829,21 +830,21 @@ test("an unchanged item is not deferred by the budget", async () => {
 test("GitHub task policy contains closing keywords but no generic execution or worktree instructions", async () => {
   const result=await poll({assigned:[item(81)]},null);
   const entry=result.state.pending[0];
-  assert.equal(entry.contractVersion,2);
-  assert.match(entry.text,/Closes #N/);
-  assert.match(entry.text,/Closes owner\/repo#N/);
-  assert.match(entry.text,/Refs #N/);
-  assert.doesNotMatch(entry.text,/worktree|DISPATCH:COMPLETED|Execution contract:/);
+  assert.equal(entry.contractVersion,3);
+  assert.match(result.state.policy,/Closes #N/);
+  assert.match(result.state.policy,/Closes owner\/repo#N/);
+  assert.match(result.state.policy,/Refs #N/);
+  assert.doesNotMatch(result.state.policy,/worktree|DISPATCH:COMPLETED|Execution contract:/);
 });
-test("review request carries a deliverable v2 prompt",async()=>{
+test("review request carries a deliverable v3 prompt",async()=>{
   const result=await poll({reviews:[item(82,{pr:true})]},null);
   const entry=result.state.pending[0];
   assert.equal(entry.kind,"PR review requested");
   assert.equal(entry.ticketType,"pr");
-  assert.equal(entry.contractVersion,2);
+  assert.equal(entry.contractVersion,3);
   assert.equal(entry.dispatch,true);
   assert.match(entry.text,/PR review requested/);
-  assert.match(entry.text,/GitHub task instructions:/);
+  assert.match(result.state.policy,/GitHub task instructions:/);
 });
 test("legacy queue migration preserves task identity, stamp and event even on search failure",async()=>{
   const first=await poll({assigned:[item(83)],comments:{83:[HUMAN]}},null);
@@ -856,8 +857,225 @@ test("legacy queue migration preserves task identity, stamp and event even on se
   assert.equal(entry.key,legacy.key);
   assert.equal(entry.stamp,legacy.stamp);
   assert.deepEqual(entry.event,legacy.event);
-  assert.equal(entry.contractVersion,2);
+  assert.equal(entry.contractVersion,3);
   assert.equal(entry.ticketType,"issue");
   assert.doesNotMatch(entry.text,/old mixed policy|worktree/);
-  assert.match(entry.text,/Closes #N/);
+  assert.match(result.state.policy,/Closes #N/);
+});
+
+// ---- output budget ---------------------------------------------------------
+
+// UTF-8 bytes of the complete automation result, the unit the runtime limits.
+function outputBytes(result) {
+  return Buffer.byteLength(JSON.stringify(result), "utf8");
+}
+
+// A v3 queue entry, self-contained like the poller writes it.
+function queuedEntry(number, overrides) {
+  const repo = "o/r";
+  const stamp = "2026-12-11T10:00:00Z";
+  return {
+    key: repo + "#" + number,
+    number,
+    stamp,
+    url: "https://github.com/" + repo + "/issues/" + number,
+    title: "item " + number,
+    repo,
+    kind: "issue assigned",
+    author: "human",
+    event: { at: stamp, author: "human", id: number, source: "comment" },
+    dispatch: true,
+    commentId: number,
+    commentSource: "comment",
+    directory: "/srv/github.com/" + repo,
+    queuedAt: stamp,
+    contractVersion: 3,
+    ticketType: "issue",
+    text: "- [issue assigned] item " + number + " (" + repo + "): https://github.com/" + repo + "/issues/" + number + " [opened by human]",
+    ...overrides
+  };
+}
+
+test("the complete result stays inside the automation output budget", async () => {
+  const seen = {};
+  for (let index = 0; index < 500; index += 1) {
+    seen["owner/repository-with-a-long-name#" + index] = {
+      u: "2026-12-11T10:00:00Z",
+      c: index,
+      e: "2026-12-11T10:00:00Z|some-human-login"
+    };
+  }
+  const reported = {};
+  for (let index = 0; index < 100; index += 1) reported["operation " + index + "|" + "x".repeat(300)] = "2026-12-11T10:00:00Z";
+  const state = {
+    seen,
+    reported,
+    discovered: Array.from({ length: 50 }, (_, index) => ({ kind: "issue assigned", item: item(index + 1) })),
+    invitations: Object.fromEntries(Array.from({ length: 60 }, (_, index) => [String(index), {
+      attempts: index,
+      lastError: "e".repeat(300),
+      nextAttemptAt: "2026-12-11T10:00:00Z"
+    }])),
+    notifications: {
+      seen: Object.fromEntries(Array.from({ length: 300 }, (_, index) => [String(index), "2026-12-11T10:00:00Z"])),
+      ack: Object.fromEntries(Array.from({ length: 100 }, (_, index) => [String(index), {
+        key: "o/r#" + index,
+        stamp: "2026-12-11T10:00:00Z",
+        attempts: 2,
+        lastError: "d".repeat(300)
+      }]))
+    },
+    pending: []
+  };
+  const result = await poll({}, state);
+  assert.ok(outputBytes(result) <= 32000, "the result is " + outputBytes(result) + " bytes");
+  // The error return spreads the previous state: it must be fitted too.
+  const failed = await poll({ searchError: true }, JSON.parse(JSON.stringify(state)));
+  assert.ok(outputBytes(failed) <= 32000, "the error result is " + outputBytes(failed) + " bytes");
+});
+
+test("the output budget counts UTF-8 bytes, not UTF-16 code units", async () => {
+  const multibyte = "тикет ".repeat(100);
+  const state = {
+    seen: { ["o/r#" + multibyte]: { u: "2026-12-11T10:00:00Z", c: 0, e: multibyte } },
+    reported: { ["operation|" + multibyte]: "2026-12-11T10:00:00Z" },
+    pendingReports: [{ key: "operation|" + multibyte, operation: "operation", message: multibyte, context: multibyte }],
+    pending: [queuedEntry(1, { title: multibyte, text: multibyte })]
+  };
+  const result = await poll({ invitations: [], notifications: [], dismiss: [] }, state);
+  assert.ok(outputBytes(result) <= 32000, "the result is " + outputBytes(result) + " bytes");
+  assert.ok(JSON.stringify(result).length < outputBytes(result), "multibyte text makes bytes exceed code units");
+});
+
+test("the queue applies backpressure instead of growing past its budget", async () => {
+  const pending = Array.from({ length: 45 }, (_, index) => queuedEntry(index + 1));
+  const result = await poll({ assigned: [item(500)], comments: { 500: [HUMAN] } }, { pending, seen: {} });
+  assert.equal(result.state.pending.length, pending.length, "existing work is kept");
+  assert.equal(result.state.pending.some((entry) => entry.key === "o/r#500"), false, "new work is deferred");
+  assert.equal(result.state.seen["o/r#500"], undefined, "a deferred item is not cached as seen");
+  assert.ok(outputBytes(result) <= 32000, "the result is " + outputBytes(result) + " bytes");
+
+  // The runner drained work: the deferred item is admitted on the next pass.
+  const drained = { ...result.state, pending: result.state.pending.slice(0, 5) };
+  const next = await poll({ assigned: [item(500)], comments: { 500: [HUMAN] } }, drained);
+  assert.ok(next.state.pending.some((entry) => entry.key === "o/r#500"), "deferred work is retried, not lost");
+  assert.ok(next.state.seen["o/r#500"], "the admitted item is cached");
+});
+
+test("a full queue leaves its notification unread and unacknowledged", async () => {
+  const pending = Array.from({ length: 45 }, (_, index) => queuedEntry(index + 1));
+  const fixture = {
+    notifications: [[{
+      id: "1234",
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:00:00Z",
+      subject: { title: "late", type: "Issue", url: "https://api.github.com/repos/o/r/issues/777" }
+    }]],
+    items: { 777: { number: 777, title: "late", html_url: "https://github.com/o/r/issues/777", updated_at: "2026-12-11T10:00:00Z", comments: 0, user: { login: "human" } } },
+    dismiss: [],
+    dismissed: []
+  };
+  const result = await poll(fixture, { pending, seen: {}, notifications: { seen: {}, ack: {} } });
+  assert.deepEqual(fixture.dismissed, [], "nothing is marked read before its work is durable");
+  assert.equal(result.state.notifications.ack["1234"], undefined, "the deferred thread is not acknowledged");
+});
+
+test("a v2 entry migrates to v3 without changing identity, stamp or event", async () => {
+  const fixture = { assigned: [item(90, { updated: "2026-12-11T10:00:00Z" })], comments: { 90: [HUMAN] } };
+  const first = await poll(fixture, null);
+  const current = first.state.pending[0];
+  // The deployed v2 shape: the policy is repeated inside the entry text.
+  const v2 = { ...current, contractVersion: 2, text: current.text + "\n\n" + first.state.policy };
+  const result = await poll(fixture, { ...first.state, pending: [v2], policy: undefined });
+  const entry = result.state.pending[0];
+  assert.equal(entry.contractVersion, 3);
+  assert.equal(entry.key, v2.key);
+  assert.equal(entry.stamp, v2.stamp);
+  assert.deepEqual(entry.event, v2.event);
+  assert.equal(entry.text, current.text, "only the repeated policy is removed");
+  assert.equal(result.state.policy, first.state.policy, "the policy is stored once");
+});
+
+test("a v2 entry with a different policy keeps its complete prompt", async () => {
+  const fixture = { assigned: [item(91, { updated: "2026-12-11T10:00:00Z" })], comments: { 91: [HUMAN] } };
+  const first = await poll(fixture, null);
+  const legacy = { ...first.state.pending[0], contractVersion: 2, text: "an older mixed policy and worktree fallback" };
+  const result = await poll(fixture, { ...first.state, pending: [legacy], policy: undefined });
+  assert.equal(result.state.pending[0].contractVersion, 2);
+  assert.equal(result.state.pending[0].text, legacy.text);
+});
+
+test("a legacy v2 queue is compacted on migration without losing an entry", async () => {
+  const seed = await poll({}, null);
+  const policy = seed.state.policy;
+  // The deployed v2 shape: every queued entry repeats the whole policy, so a
+  // modest queue alone is far above the runtime limit.
+  const pending = Array.from({ length: 20 }, (_, index) => queuedEntry(index + 1, {
+    contractVersion: 2,
+    text: "legacy prompt " + (index + 1) + "\n\n" + policy
+  }));
+  const legacyBytes = Buffer.byteLength(JSON.stringify({ pending, seen: {} }), "utf8");
+  assert.ok(legacyBytes > 32768, "the legacy state is oversized (" + legacyBytes + " bytes)");
+
+  // A notification-only pass touches no search and keeps the queue.
+  const result = await poll({ invitations: [], notifications: [], dismiss: [] }, { pending, seen: {}, policy: undefined });
+  assert.equal(result.state.pending.length, pending.length, "no queued entry is discarded");
+  assert.equal(result.state.pending.every((entry) => entry.contractVersion === 3), true, "each entry is compacted");
+  assert.equal(result.state.pending[0].text, "legacy prompt 1", "the repeated policy is removed from the prompt");
+  assert.equal(result.state.policy, policy, "the policy is stored once");
+  assert.ok(outputBytes(result) <= 32000, "the migrated result is " + outputBytes(result) + " bytes");
+});
+
+test("a long failure backlog is handed off without being dropped", async () => {
+  let state = {
+    pendingReports: Array.from({ length: 20 }, (_, index) => ({
+      key: "operation " + index + "|" + "boom ".repeat(80),
+      operation: "operation " + index,
+      message: "boom ".repeat(80),
+      context: "context ".repeat(60)
+    }))
+  };
+  const delivered = [];
+  for (let run = 0; run < 24; run += 1) {
+    const result = await poll({ invitations: [], notifications: [], dismiss: [] }, state);
+    assert.ok(outputBytes(result) <= 32000, "run " + run + " is " + outputBytes(result) + " bytes");
+    if (result.send) delivered.push(result.send.prompt);
+    state = result.state;
+  }
+  assert.equal(state.pendingReports.length, 0, "every queued report is delivered");
+  assert.equal(new Set(delivered).size, delivered.length, "no report is repeated");
+});
+
+test("the output budget never trades undelivered work for a smaller state", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const base = {
+    policy: "GitHub task instructions:\n" + "p".repeat(1200),
+    pending: [queuedEntry(1), queuedEntry(2)],
+    seen: Object.fromEntries(Array.from({ length: 50 }, (_, index) => [
+      "o/r#" + index,
+      { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" }
+    ])),
+    pendingReports: [{
+      key: "operation|boom",
+      operation: "operation",
+      message: "boom ".repeat(40),
+      context: "context ".repeat(20)
+    }]
+  };
+  for (const budget of [1800, 2200, 2600, 3000, 3400]) {
+    const code = renderDefaults(raw.action.code.replace(
+      "const OUTPUT_BUDGET_BYTES = 32000;",
+      "const OUTPUT_BUDGET_BYTES = " + budget + ";"
+    ));
+    const run = new AsyncFunction("tools", "args", "state", code);
+    const state = JSON.parse(JSON.stringify(base));
+    const result = await run(toolsFor({ invitations: [], notifications: [], dismiss: [] }), null, state);
+    const bytes = outputBytes(result);
+    // Either it fits, or nothing undelivered was dropped to try: the queue is
+    // intact and the report is either still queued or in the handoff.
+    const preserved = result.state.pending.length === base.pending.length &&
+      result.state.pendingReports.length + (result.send ? 1 : 0) === base.pendingReports.length;
+    assert.ok(bytes <= budget || preserved, "budget " + budget + ": " + bytes + " bytes, work preserved=" + preserved);
+  }
 });
