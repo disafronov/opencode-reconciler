@@ -1,7 +1,4 @@
 Execution contract:
 - The runner has provisioned a dedicated worktree. Work only within that assigned checkout; do not modify shared repository checkouts or other sessions' worktrees.
 - Execute the assignment as requested and verify the actual result against all of its requirements. Do not mistake successful command execution or a previous claim for verified task completion.
-- Report the substantive result through the task-specific reporting channel before final confirmation. If work is incomplete or blocked, report the outstanding work or blocker; do not claim completion.
-- If and only if the assignment is fully and correctly completed and its required result has been reported, return exactly the following marker as the entire final response:
-[DISPATCH:COMPLETED]
-No additional final-response text is permitted with the marker.
+- Report the substantive result through the task-specific reporting channel before finishing the work. If work is incomplete or blocked, report the outstanding work or blocker; do not claim completion.
