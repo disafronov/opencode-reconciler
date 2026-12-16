@@ -148,6 +148,11 @@ function workerId(entry, poller = "poller-github") {
   const digest = crypto.createHash("sha1").update([poller,entry.repo,entry.ticketType,entry.number].join("|")).digest("hex").slice(0,8);
   return ("ses_" + service + "_" + repo + "_" + entry.ticketType + "_" + entry.number + "_" + digest).toLowerCase();
 }
+// The source-scoped worktree path the runner derives for an item.
+function sourceWorktree(box, entry) {
+  const token = crypto.createHash("sha256").update(workerId(entry)).digest("hex").slice(0, 24);
+  return path.join(box.worktrees, "dispatch-" + entry.ticketType + "-" + entry.number + "-" + token);
+}
 function fixture(box, overrides) {
   const entry = item(box);
   return Object.assign({
@@ -476,6 +481,40 @@ test("runner defers a legacy worktree whose safety cannot be read", (t) => {
   assert.equal(workPrompts(result).length, 0);
   assert.equal(result.ledgerText, null);
   assert.match(result.stdout, /not safe to adopt \(history unreadable\)/);
+});
+
+test("runner defers an existing source-scoped orphan worktree with a live process", async (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry = item(box);
+  const worktree = sourceWorktree(box, entry);
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", path.basename(worktree), worktree, "origin/main"]);
+  fs.writeFileSync(path.join(worktree, "unfinished.txt"), "wip\n");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: worktree, stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  for (let i = 0; i < 100 && !(child.pid && fs.existsSync("/proc/" + child.pid)); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const result = run(box, fixture(box));
+  assert.equal(posts(result).filter((call) => call.endpoint === "/api/session").length, 0, "no session starts there");
+  assert.equal(workPrompts(result).length, 0);
+  assert.equal(result.ledgerText, null);
+  assert.match(result.stdout, /live processes/);
+  assert.ok(fs.existsSync(path.join(worktree, "unfinished.txt")), "the work is left intact");
+});
+
+test("runner reuses a safe existing source-scoped worktree", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry = item(box);
+  const worktree = sourceWorktree(box, entry);
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", path.basename(worktree), worktree, "origin/main"]);
+  const result = run(box, fixture(box));
+  const creates = posts(result).filter((call) => call.endpoint === "/api/session");
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].payload.location.directory, worktree, "the safe orphan is reused, not duplicated");
+  assert.equal(workPrompts(result).length, 1);
+  assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], STAMP);
 });
 
 test("runner never adopts a legacy worktree owned by another session", (t) => {

@@ -630,6 +630,15 @@ function provisionWorktree(repo, entry, sessionID) {
         throw new Error("worktree add failed: " + reason(err2) + " (base attempt: " + reason(err) + ")");
       }
     }
+  } else {
+    // An existing source-scoped worktree can be an orphan whose session is
+    // gone while its processes still run. Ownership validation does not see
+    // processes, so check them independently before reusing it.
+    const pids = worktreeProcesses(worktree);
+    if (pids === null) throw new Error("existing worktree process list unreadable; deferring: " + worktree);
+    if (pids.length > 0) {
+      throw new Error("existing worktree has live processes (" + pids.join(",") + "); deferring: " + worktree);
+    }
   }
   return validateWorktree(repo, worktree, sessionID);
 }
