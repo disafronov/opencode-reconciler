@@ -32,6 +32,7 @@ unchanged.
 | `opencode-harness.js` | Reusable sandbox: isolated `HOME` and XDG roots, a real server handle (start/stop/crash/restart), an OpenAI-compatible mock provider, API and CLI helpers. |
 | `nudger.test.js` | Nudger scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, interruption, crash/restart, failed execution, ambiguous admission, pagination and the SSE log contract. |
 | `runner.test.js` | Runner scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
+| `automation-output.test.js` | The real automation output boundary: the complete returned value is measured in UTF-8 bytes (32769 rejected, 32000 accepted, multibyte text rejected on bytes rather than code units). |
 
 Design decisions:
 
@@ -96,4 +97,10 @@ differs between the two versions.
   Nudger prompts it again; the crash/restart tests assert the durable ledger
   and attempt count, not an upstream path that did not execute. A deployment
   that wants native restart continuity must run the server in service mode.
+- **A code automation's output is capped at 32768 UTF-8 bytes.** The complete
+  JSON return value is measured, state wrapper and `send` included: exactly
+  32768 is accepted, 32769 is rejected, and multibyte text is rejected on bytes,
+  not UTF-16 code units. `automation-output.test.js` pins the boundary and the
+  32000-byte poller budget. The scheduler's minimum `every` interval is 15
+  seconds, so an automation scenario needs at least one such period.
 

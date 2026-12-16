@@ -533,12 +533,13 @@ async function scenario(name, fixture, state, check) {
     "queued entry carries its prompt and directory",
     { assigned: [item(11)], comments: { 11: [humanComment] } },
     null,
-    (pending) =>
+    (pending, sent, state) =>
       pending.length === 1 &&
       pending[0].directory === "/srv/github.com/o/r" &&
-      pending[0].contractVersion === 2 &&
-      pending[0].text.includes("GitHub task instructions:") &&
-      pending[0].text.includes("Closes #N") &&
+      pending[0].contractVersion === 3 &&
+      !pending[0].text.includes("GitHub task instructions:") &&
+      String(state.policy).includes("GitHub task instructions:") &&
+      String(state.policy).includes("Closes #N") &&
       !pending[0].text.includes("Execution contract:")
         ? null
         : "expected a composed queue entry"
