@@ -13,7 +13,7 @@ automation payloads, managed externally through the OpenCode CLI/API.
 
 | Component | Interval | Purpose |
 |---|---|---|
-| Reconciler | 10 seconds (`RECONCILE_INTERVAL`) | Converges the system session and automation definitions. |
+| Reconciler | 60 seconds (`RECONCILE_INTERVAL`) | Converges the system session and automation definitions. |
 | GitHub poller | 5 minutes | Detects GitHub activity and queues work. |
 | Runner | 1 minute | Delivers queued work, provisions worktrees and performs cleanup. |
 | Nudger | 10 minutes | Nudges recently stopped ticket sessions without a detected result or conclusion. |
