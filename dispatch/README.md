@@ -124,6 +124,10 @@ on the next pass (the API has no idempotency key). A missing ledger is a fresh
 start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
 being silently replaced.
 
+The same bounded retention that keeps notification-origin work also keeps any
+queued work the current pass did not inspect - for example search-origin work
+during a notification-only pass.
+
 ## Poller work limits
 
 Set these optional positive integer overrides in the reconciler environment
@@ -227,11 +231,17 @@ never killed - and removal uses `git worktree remove` without `--force`, so git
 itself refuses a worktree that changed after the check.
 
 The nudger does not clean worktrees. It inspects all pages of dispatcher-owned
-sessions, ignores active/archived/explicitly stopped sessions, and accepts only a
-successful execution whose final assistant text is exactly `[DISPATCH:COMPLETED]`.
-It wakes an existing inbox item before adding a verification prompt, using the
-OpenCode 2.5.0 HTTP API (no standalone resume endpoint is exposed). Recovery
-prompts carry durable IDs and metadata. `NUDGER_MAX_RECOVERY_PROMPTS` defaults
+sessions, ignores active and archived sessions, and accepts only a successful
+execution whose final assistant text is exactly `[DISPATCH:COMPLETED]`. A turn
+the user interrupted deliberately is preserved: the interrupt settles the turn
+(outcome `interrupted`, idle newer than busy), which stays distinguishable from
+a crash or shutdown that leaves the execution unsettled - even though the stock
+server retains no durable execution events with the interrupt reason. It wakes
+an existing queued inbox item by changing its delivery to `steer` before adding
+a verification prompt, using the OpenCode HTTP API (no standalone resume
+endpoint is exposed); an item that already steers is left to its own delivery
+because the same-delivery update is rejected. Recovery prompts carry durable
+IDs and metadata. `NUDGER_MAX_RECOVERY_PROMPTS` defaults
 to 3; set it in the reconciler environment (`.reconciler.env`), with 0 disabling
 extra prompts. Exhaustion is persisted per assignment in `nudger.json` and
 reported once to the system session; new assignments get a fresh budget.
