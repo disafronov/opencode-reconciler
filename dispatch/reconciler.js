@@ -283,7 +283,7 @@ async function runOnce() {
 // are explicit one-shot modes (diagnostics, rebuild, a single pass).
 const ONE_SHOT =
   DRY_RUN || REBUILD_SESSION || process.argv.includes("--once");
-const INTERVAL_MS = Number(process.env.RECONCILE_INTERVAL || 10) * 1000;
+const INTERVAL_MS = Number(process.env.RECONCILE_INTERVAL || 60) * 1000;
 
 const missing = MANDATORY.filter((name) => !process.env[name]);
 if (missing.length > 0) {
