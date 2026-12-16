@@ -2,9 +2,6 @@
 # payload builder stage generates the automation payloads from.
 *
 !build-payload.js
-!poller-code.js
-!runner-code.js
-!nudger-code.js
 !lib/
 !nudger/
 !poller/

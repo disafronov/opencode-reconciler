@@ -171,7 +171,7 @@ but it never corrupts state, and short reads keep progressing.
 
 Pollers own external-system event interpretation, assignment policy, task
 context, and source-specific reporting. GitHub policy (including PR closing
-keywords) lives in `poller/instructions.txt`. Runner owns generic execution
+keywords) lives in `poller/github/instructions.txt`. Runner owns generic execution
 and isolation; its final-response contract lives in `runner/instructions.txt`.
 The two texts are embedded at build time. Successful, verified completion
 returns only `[DISPATCH:COMPLETED]`, which Nudger already recognizes.
@@ -204,7 +204,7 @@ reported to the system session; pending work remains retryable.
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source
-(`poller-code.js`, `runner-code.js`, `nudger-code.js` or `lib/`) and run
+(`poller/`, `runner/`, `nudger/` or `lib/`) and run
 `make payload` to regenerate them locally. The JSON is never committed; the
 Docker build generates it in a builder stage. The reconciler picks the
 change up on its next pass and reseeds the automation from its live state.
