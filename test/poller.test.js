@@ -23,8 +23,8 @@ const runPoller = new AsyncFunction("tools", "args", "state", PAYLOAD.action.cod
 const BOT = "disafronov-bot";
 
 // The actual MCP tool result shape: a text block carrying JSON (verified
-// against openapi-to-mcp for the invitation backend and the official GitHub
-// MCP for notifications), or an isError envelope instead of a thrown error.
+// against the official GitHub MCP for notifications), or an isError
+// envelope instead of a thrown error.
 function mcpResult(payload) {
   return { content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }] };
 }
@@ -87,7 +87,7 @@ function toolsFor(fixture) {
       return { id: "reaction" };
     }
   };
-  // The notification and invitation tools are optional backends: a fixture
+  // The notification tools are an optional backend: a fixture
   // that does not provide them runs the poller exactly as a deployment
   // without them.
   if (fixture.notifications !== undefined) {
@@ -114,29 +114,6 @@ function toolsFor(fixture) {
     };
   }
   const toolset = { github };
-  if (fixture.invitations !== undefined) {
-    toolset["github-extra"] = {
-      github_user_repository_invitations: async (request) => {
-        if (fixture.invitationListError) throw new Error(fixture.invitationListError);
-        if (fixture.invitationListEnvelopeError) return mcpError(fixture.invitationListEnvelopeError);
-        if (fixture.invitationListOddShape) return { unexpected: true };
-        const pages = fixture.invitations;
-        const page = Array.isArray(pages) && pages.every((entry) => Array.isArray(entry))
-          ? pages[request.page - 1] || []
-          : pages;
-        return mcpResult(page);
-      },
-      github_user_repository_invitations_invitation_id: async (request) => {
-        const failure = (fixture.acceptFailures || {})[request.invitation_id];
-        if (failure === "404") throw new Error("GitHub API error: 404 Not Found");
-        if (failure === "envelope") return mcpError("Request failed with status code 500");
-        if (failure) throw new Error(failure);
-        (fixture.accepted = fixture.accepted || []).push(request.invitation_id);
-        // HTTP 204 No Content, as the adapter reports it.
-        return mcpResult("");
-      }
-    };
-  }
   return toolset;
 }
 
@@ -222,34 +199,6 @@ test("the eyes reaction follows the queued event, not the seen cache", async () 
   assert.equal(fixture.reactions[0].comment_id, HUMAN.id);
 });
 
-test("a trusted invitation is accepted and an unknown one stays pending", async () => {
-  const fixture = {
-    invitations: [[
-      { id: 2, inviter: { login: "stranger" }, repository: { full_name: "stranger/repo", owner: { login: "stranger" } } },
-      { id: 1, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/proj", owner: { login: "disafronov" } } }
-    ]]
-  };
-  const first = await poll(fixture, null);
-  assert.deepEqual(fixture.accepted, [1]);
-  assert.equal(first.state.invitations["1"].state, "accepted");
-  assert.equal(first.state.invitations["2"].state, undefined);
-  // A second run must not accept the same invitation again.
-  await poll(fixture, first.state);
-  assert.deepEqual(fixture.accepted, [1]);
-});
-
-test("an unavailable invitation backend does not disrupt polling", async () => {
-  const fixture = {
-    invitations: [],
-    invitationListError: "backend unavailable",
-    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
-    comments: { 1: [HUMAN] }
-  };
-  const result = await poll(fixture, null);
-  assert.equal(result.state.invitationsError, "backend unavailable");
-  assert.equal(result.state.pending.length, 1);
-});
-
 test("a notification queues the item and is marked read only on the next run", async () => {
   const fixture = {
     assigned: [item(30, { updated: "2026-12-11T10:05:00Z" })],
@@ -285,65 +234,6 @@ test("subscription noise is never dispatched", async () => {
   const result = await poll(fixture, null);
   assert.equal(result.state.pending.length, 0);
   assert.deepEqual(result.state.notifications.ack, {});
-});
-
-test("a trusted invitation is accepted even when the search fails", async () => {
-  const fixture = {
-    searchError: true,
-    invitations: [[{ id: 9, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/h", owner: { login: "disafronov" } } }]],
-    accepted: []
-  };
-  const result = await poll(fixture, null);
-  assert.deepEqual(fixture.accepted, [9]);
-  assert.equal(result.state.invitations["9"].state, "accepted");
-  assert.match(result.send.prompt, /poller-github automation failure/);
-});
-
-test("an invitation MCP error envelope is recorded, not read as an empty list", async () => {
-  const fixture = {
-    invitations: [],
-    invitationListEnvelopeError: "Request failed with status code 500",
-    assigned: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
-    comments: { 1: [HUMAN] }
-  };
-  const result = await poll(fixture, null);
-  assert.match(result.state.invitationsError, /500/);
-  assert.equal(result.state.pending.length, 1);
-});
-
-test("an unexpected invitation shape fails observably without losing state", async () => {
-  const fixture = { invitations: [], invitationListOddShape: true };
-  const result = await poll(fixture, {
-    lastPoll: "2026-12-11T09:00:00Z",
-    invitations: { "9": { attempts: 0 } },
-    invitationsError: null
-  });
-  assert.match(result.state.invitationsError, /unexpected invitation response/);
-  assert.equal(result.state.invitations["9"].attempts, 0);
-});
-
-test("an acceptance MCP error envelope is not a success", async () => {
-  const fixture = {
-    invitations: [[{ id: 8, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/g", owner: { login: "disafronov" } } }]],
-    acceptFailures: { 8: "envelope" }
-  };
-  const result = await poll(fixture, null);
-  assert.equal(result.state.invitations["8"].state, undefined);
-  assert.equal(result.state.invitations["8"].attempts, 1);
-  assert.match(result.state.invitations["8"].lastError, /500/);
-});
-
-test("a trusted invitation recovers after a long backoff", async () => {
-  const fixture = {
-    invitations: [[{ id: 7, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/f", owner: { login: "disafronov" } } }]],
-    accepted: []
-  };
-  const result = await poll(fixture, {
-    lastPoll: "2026-12-11T09:00:00Z",
-    invitations: { "7": { attempts: 12, lastError: "hiccup", nextAttemptAt: new Date(Date.now() - 1000).toISOString() } }
-  });
-  assert.deepEqual(fixture.accepted, [7]);
-  assert.equal(result.state.invitations["7"].state, "accepted");
 });
 
 test("a newer event in an acked thread is queued before it is marked read", async () => {
@@ -450,16 +340,10 @@ test("search-queued work survives a notification-only pass", async () => {
 
 test("poller work limits can be overridden in the deployed payload", async () => {
   const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
-  const overrides = { POLLER_NOTIFICATION_PAGE_SIZE: "2", POLLER_MAX_NOTIFICATION_PAGES: "2", POLLER_MAX_INVITATION_ACCEPTS: "1" };
+  const overrides = { POLLER_NOTIFICATION_PAGE_SIZE: "2", POLLER_MAX_NOTIFICATION_PAGES: "2" };
   const code = renderDefaults(raw.action.code.replace(/\{\{(POLLER_[A-Z_]+):[^}]+\}\}/g, (match, name) => overrides[name] || match));
   const run = new AsyncFunction("tools", "args", "state", code);
   const noise = (id) => ({ id: String(id), unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" });
-  const fixture = { notifications: [[noise(1), noise(2)], [noise(3), noise(4)]], dismiss: [], invitations: [1, 2].map(id => ({ id, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/r" + id, owner: { login: "disafronov" } } })) };
-  const result = await run(toolsFor(fixture), null, { notifications: { page: 9, pageSize: 3 } });
-  assert.equal(result.state.notifications.pageSize, 2);
-  assert.equal(result.state.notifications.page, 3);
-  assert.deepEqual(fixture.calls.filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]), [[1, 2], [2, 2]]);
-  assert.equal((fixture.accepted || []).length, 1);
 });
 
 
@@ -539,13 +423,12 @@ test("an exhausted run budget stops the sweep and keeps the rest for the next ru
     ])),
     comments: {},
     dismiss: [],
-    dismissed: [],
-    invitations: []
+    dismissed: []
   };
-  // Three seconds per call: the invitation probe, the listing and the first
+  // Four seconds per call: the listing and the first
   // item (read + comments) fit; the second item is read but cannot be tracked.
   const first = await withClock((advance) =>
-    runPoller(chargeTools(toolsFor(fixture), () => advance(3000)), null, null)
+    runPoller(chargeTools(toolsFor(fixture), () => advance(4000)), null, null)
   );
   assert.deepEqual(first.state.pending.map((entry) => entry.key), ["o/r#101"]);
   assert.ok(first.state.notifications.ack["101"]);
@@ -580,16 +463,16 @@ test("a budget-cut run keeps the previous queue instead of pruning it", async ()
   // One call costs more than the whole budget, so the run is cut short before
   // it can re-inspect the queued item.
   const cut = await withClock((advance) =>
-    runPoller(chargeTools(toolsFor({ notifications: [[]], dismiss: [], invitations: [] }), () => advance(20000)), null, previous)
+    runPoller(chargeTools(toolsFor({ notifications: [[]], dismiss: [] }), () => advance(20000)), null, previous)
   );
   assert.deepEqual(cut.state.pending.map((entry) => entry.key), ["o/r#99"], "uninspected work is not pruned");
 
   // Control: a complete run that did not consult the search keeps it for the
   // bounded retention time instead of pruning work it never inspected.
-  const complete = await poll({ notifications: [[]], dismiss: [], invitations: [] }, previous);
+  const complete = await poll({ notifications: [[]], dismiss: [] }, previous);
   assert.deepEqual(complete.state.pending.map((entry) => entry.key), ["o/r#99"]);
   // Past the retention window it is pruned like any stale entry.
-  const expired = await poll({ notifications: [[]], dismiss: [], invitations: [] }, {
+  const expired = await poll({ notifications: [[]], dismiss: [] }, {
     ...previous,
     pending: previous.pending.map((entry) => ({ ...entry, queuedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString() }))
   });
@@ -604,12 +487,11 @@ test("a search cut by the budget keeps the review epoch and the mention window",
     lastPoll: "2026-12-11T09:00:00Z"
   };
   const fixture = {
-    invitations: [],
     notifications: [],
     notificationsError: "listing failed",
     dismiss: []
   };
-  // Six seconds per call: the invitation listing, the failed notification
+  // Six seconds per call: the failed notification
   // listing and the assigned search fit; review discovery does not.
   const result = await withClock((advance) =>
     runPoller(chargeTools(toolsFor(fixture), () => advance(6000)), null, previous)
@@ -623,7 +505,6 @@ test("a search cut by the budget keeps the review epoch and the mention window",
 test("a mention pass cut by the budget keeps the window and retries the reaction", async () => {
   const mentionComment = { id: 11, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@" + BOT + " look" };
   const fixture = () => ({
-    invitations: [],
     notifications: [],
     notificationsError: "listing failed",
     dismiss: [],
@@ -650,7 +531,6 @@ test("a mention pass cut by the budget keeps the window and retries the reaction
 
 test("a mention whose activity read is cut is deferred without being cached", async () => {
   const fixture = {
-    invitations: [],
     notifications: [],
     notificationsError: "listing failed",
     dismiss: [],
@@ -668,15 +548,15 @@ test("a mention whose activity read is cut is deferred without being cached", as
 });
 
 test("discovery rotates across passes with identical slow timings", async () => {
-  // Six seconds per call: the invitation listing, the failed notification
+  // 7.5 seconds per call: the failed notification
   // listing and exactly one search fit in every pass. Restarting from the
   // first search every time would starve the other channels forever.
   let state = null;
   const searched = [];
   for (let pass = 0; pass < 4; pass += 1) {
-    const fixture = { invitations: [], notifications: [], notificationsError: "listing failed", dismiss: [] };
+    const fixture = { notifications: [], notificationsError: "listing failed", dismiss: [] };
     state = (await withClock((advance) =>
-      runPoller(chargeTools(toolsFor(fixture), () => advance(6000)), null, state)
+      runPoller(chargeTools(toolsFor(fixture), () => advance(7500)), null, state)
     )).state;
     searched.push(fixture.calls.filter((call) => call.tool === "search_issues").map((call) => call.request.query.split(" ")[0]));
   }
@@ -687,7 +567,6 @@ test("discovery rotates across passes with identical slow timings", async () => 
 test("every reaction skipped by the budget is remembered, not just the first", async () => {
   const numbers = [111, 112, 113];
   const fixture = () => ({
-    invitations: [],
     notifications: [numbers.map((number) => ({
       id: String(number),
       unread: true,
@@ -711,10 +590,10 @@ test("every reaction skipped by the budget is remembered, not just the first", a
     dismissed: []
   });
   const firstFixture = fixture();
-  // 2.2 seconds per call: two threads are queued, the third is deferred, and
+  // 2.5 seconds per call: two threads are queued, the third is deferred, and
   // no budget is left for any reaction.
   const first = await withClock((advance) =>
-    runPoller(chargeTools(toolsFor(firstFixture), () => advance(2200)), null, null)
+    runPoller(chargeTools(toolsFor(firstFixture), () => advance(2500)), null, null)
   );
   assert.deepEqual(
     first.state.pending.filter((entry) => entry.reactionPending).map((entry) => entry.key),
@@ -734,7 +613,6 @@ test("every reaction skipped by the budget is remembered, not just the first", a
 test("a deferred last thread still retries the notification window", async () => {
   const numbers = [121, 122, 123];
   const fixture = {
-    invitations: [],
     notifications: [numbers.map((number) => ({
       id: String(number),
       unread: true,
@@ -757,10 +635,10 @@ test("a deferred last thread still retries the notification window", async () =>
     dismiss: [],
     dismissed: []
   };
-  // Two seconds per call: the last thread of the window is read but deferred,
+  // 2.7 seconds per call: the last thread of the window is read but deferred,
   // and the loop then ends naturally instead of hitting its guard.
   const result = await withClock((advance) =>
-    runPoller(chargeTools(toolsFor(fixture), () => advance(2000)), null, null)
+    runPoller(chargeTools(toolsFor(fixture), () => advance(2700)), null, null)
   );
   assert.equal(result.state.notifications.page, 1, "the window is retried even when the deferred thread is last");
 });
@@ -771,7 +649,7 @@ test("the run budget can be overridden in the deployed payload", async () => {
   // substitution observable: every budget check fails deterministically.
   const code = renderDefaults(raw.action.code.replace("{{POLLER_RUN_BUDGET_MS:15000}}", "0"));
   const run = new AsyncFunction("tools", "args", "state", code);
-  const fixture = { invitations: [], notifications: [[]], dismiss: [] };
+  const fixture = { notifications: [[]], dismiss: [] };
   const result = await run(toolsFor(fixture), null, { reviewEpoch: { "o/r#1": true }, pending: [], seen: {} });
   assert.equal(fixture.calls, undefined, "nothing is even listed");
   assert.equal(result.state.reviewEpoch["o/r#1"], true);
@@ -782,7 +660,6 @@ test("discovery results survive across passes until they are processed", async (
   // pass can search but not process; the second one processes the carried
   // candidate before searching again.
   const fixture = () => ({
-    invitations: [],
     notifications: [],
     notificationsError: "listing failed",
     dismiss: [],
@@ -812,7 +689,6 @@ test("an unchanged item is not deferred by the budget", async () => {
     lastPoll: "2026-12-11T09:00:00Z"
   };
   const fixture = {
-    invitations: [],
     notifications: [],
     notificationsError: "listing failed",
     dismiss: [],
@@ -896,6 +772,27 @@ function queuedEntry(number, overrides) {
   };
 }
 
+test("an old invitation state is migrated away without losing queue or policy state", async () => {
+  const result = await poll({ assigned: [item(40)], notifications: [[{ id: "5", unread: false, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }]], dismiss: [] }, {
+    seen: { "o/r#40": { u: "2026-12-11T10:00:00Z", c: 0, e: "" } },
+    reviewEpoch: {},
+    pending: [queuedEntry(40, { policyId: "old" })],
+    policy: "GitHub task instructions: previous",
+    policies: { old: "older policy text" },
+    invitations: { "1": { attempts: 12, nextAttemptAt: "2026-12-11T10:10:00Z" } },
+    invitationsError: "backend unavailable",
+    notifications: { seen: { "5": "2026-12-11T09:00:00Z" }, ack: {}, page: 1, pageSize: 3 },
+    discovered: [],
+    lastPoll: "2026-12-11T09:00:00Z"
+  });
+  assert.equal(result.state.invitations, undefined, "the obsolete tracking is dropped");
+  assert.equal(result.state.invitationsError, undefined, "the obsolete error is dropped");
+  assert.deepEqual(result.state.pending.map((entry) => entry.key), ["o/r#40"], "queued work survives");
+  assert.equal(result.state.policies.old, "older policy text", "a referenced policy fingerprint survives");
+  assert.equal(result.state.notifications.seen["5"], "2026-12-11T09:00:00Z", "notification state survives");
+  assert.deepEqual(result.state.seen["o/r#40"], { u: "2026-12-11T10:00:00Z", c: 0, e: "" }, "the seen cache survives");
+});
+
 test("the complete result stays inside the automation output budget", async () => {
   const seen = {};
   for (let index = 0; index < 500; index += 1) {
@@ -911,11 +808,6 @@ test("the complete result stays inside the automation output budget", async () =
     seen,
     reported,
     discovered: Array.from({ length: 50 }, (_, index) => ({ kind: "issue assigned", item: item(index + 1) })),
-    invitations: Object.fromEntries(Array.from({ length: 60 }, (_, index) => [String(index), {
-      attempts: index,
-      lastError: "e".repeat(300),
-      nextAttemptAt: "2026-12-11T10:00:00Z"
-    }])),
     notifications: {
       seen: Object.fromEntries(Array.from({ length: 300 }, (_, index) => [String(index), "2026-12-11T10:00:00Z"])),
       ack: Object.fromEntries(Array.from({ length: 100 }, (_, index) => [String(index), {
@@ -942,7 +834,7 @@ test("the output budget counts UTF-8 bytes, not UTF-16 code units", async () => 
     pendingReports: [{ key: "operation|" + multibyte, operation: "operation", message: multibyte, context: multibyte }],
     pending: [queuedEntry(1, { title: multibyte, text: multibyte })]
   };
-  const result = await poll({ invitations: [], notifications: [], dismiss: [] }, state);
+  const result = await poll({ notifications: [], dismiss: [] }, state);
   assert.ok(outputBytes(result) <= 32000, "the result is " + outputBytes(result) + " bytes");
   assert.ok(JSON.stringify(result).length < outputBytes(result), "multibyte text makes bytes exceed code units");
 });
@@ -1019,7 +911,7 @@ test("a legacy v2 queue is compacted on migration without losing an entry", asyn
   assert.ok(legacyBytes > 32768, "the legacy state is oversized (" + legacyBytes + " bytes)");
 
   // A notification-only pass touches no search and keeps the queue.
-  const result = await poll({ invitations: [], notifications: [], dismiss: [] }, { pending, seen: {}, policy: undefined });
+  const result = await poll({ notifications: [], dismiss: [] }, { pending, seen: {}, policy: undefined });
   assert.equal(result.state.pending.length, pending.length, "no queued entry is discarded");
   assert.equal(result.state.pending.every((entry) => entry.contractVersion === 3), true, "each entry is compacted");
   assert.equal(result.state.pending[0].text, "legacy prompt 1", "the repeated policy is removed from the prompt");
@@ -1038,7 +930,7 @@ test("a long failure backlog is handed off without being dropped", async () => {
   };
   const delivered = [];
   for (let run = 0; run < 24; run += 1) {
-    const result = await poll({ invitations: [], notifications: [], dismiss: [] }, state);
+    const result = await poll({ notifications: [], dismiss: [] }, state);
     assert.ok(outputBytes(result) <= 32000, "run " + run + " is " + outputBytes(result) + " bytes");
     if (result.send) delivered.push(result.send.prompt);
     state = result.state;
@@ -1071,7 +963,7 @@ test("the output budget never trades undelivered work for a smaller state", asyn
     const run = new AsyncFunction("tools", "args", "state", code);
     const state = JSON.parse(JSON.stringify(base));
     const before = JSON.stringify(state);
-    const result = await run(toolsFor({ invitations: [], notifications: [], dismiss: [] }), null, state);
+    const result = await run(toolsFor({ notifications: [], dismiss: [] }), null, state);
     const bytes = outputBytes(result);
     // The invariant is unconditional: the runtime never receives an oversized
     // value. When the state cannot be represented, the automation stops and
@@ -1143,39 +1035,13 @@ test("review-request epochs survive output-budget pressure", async () => {
     seen["o/r#" + index] = { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" };
   }
   // The review search observes the outstanding request this pass.
-  const result = await run(toolsFor({ invitations: [], notifications: [], notificationsError: "listing failed", dismiss: [], reviews: [item(7, { pr: true })] }), null, {
+  const result = await run(toolsFor({ notifications: [], notificationsError: "listing failed", dismiss: [], reviews: [item(7, { pr: true })] }), null, {
     seen,
     pending: [],
     reviewEpoch: { "o/r#7": true }
   });
   // Forgetting an outstanding request would make it look new on the next pass.
   assert.equal(result.state.reviewEpoch["o/r#7"], true);
-});
-
-test("an active invitation retry keeps its attempts and backoff under pressure", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
-  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 3000;"));
-  const run = new AsyncFunction("tools", "args", "state", code);
-  const seen = {};
-  for (let index = 0; index < 200; index += 1) {
-    seen["o/r#" + index] = { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" };
-  }
-  const result = await run(toolsFor({
-    invitations: [[{ id: 7, inviter: { login: "stranger" }, repository: { full_name: "stranger/r", owner: { login: "stranger" } } }]]
-  }), null, {
-    seen,
-    pending: [],
-    invitations: {
-      "7": { attempts: 12, lastError: "hiccup", nextAttemptAt: new Date(Date.now() + 3600000).toISOString() }
-    }
-  });
-  // The retry record must not be forgotten: its backoff would restart.
-  assert.deepEqual(result.state.invitations["7"], {
-    attempts: 12,
-    lastError: "hiccup",
-    nextAttemptAt: new Date(Date.parse(result.state.invitations["7"].nextAttemptAt)).toISOString()
-  });
-  assert.equal(result.state.invitations["7"].attempts, 12);
 });
 
 test("a notification acknowledgement lost to pressure is re-derived, never falsely marked read", async () => {
@@ -1216,7 +1082,6 @@ test("a discovery candidate trimmed by the budget is rediscovered instead of los
   const code = renderDefaults(raw.action.code.replace("const DISCOVERED_BUDGET_BYTES = 3000;", "const DISCOVERED_BUDGET_BYTES = 0;"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const fixture = () => ({
-    invitations: [],
     notifications: [],
     notificationsError: "listing failed",
     dismiss: [],

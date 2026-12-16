@@ -74,7 +74,7 @@ function render(value) {
         if (name === "POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS" && !/^[01]$/.test(fromEnv)) {
           throw new Error(name + " must be 0 or 1");
         }
-        if (["POLLER_NOTIFICATION_PAGE_SIZE", "POLLER_MAX_NOTIFICATION_PAGES", "POLLER_MAX_INVITATION_ACCEPTS"].includes(name)) {
+        if (["POLLER_NOTIFICATION_PAGE_SIZE", "POLLER_MAX_NOTIFICATION_PAGES"].includes(name)) {
           if (!/^[1-9][0-9]*$/.test(fromEnv) || !Number.isSafeInteger(Number(fromEnv))) {
             throw new Error(name + " must be a positive safe integer");
           }
@@ -202,12 +202,9 @@ function payloadFiles() {
 async function ensureAutomation(file) {
   const desired = render(JSON.parse(fs.readFileSync(DISPATCH_DIR + "/" + file, "utf8")));
   desired.sessionID = SYSTEM_SESSION_ID;
-  if (desired.name === "poller-github" && desired.action.type === "code") {
-    for (const feature of ["GITHUB_INVITATIONS", "GITHUB_NOTIFICATIONS"]) {
-      if (process.env["DISPATCH_" + feature] === "1") continue;
-      const optionalBlock = new RegExp("// BEGIN OPTIONAL: " + feature + "[\\s\\S]*?// END OPTIONAL: " + feature);
-      desired.action.code = desired.action.code.replace(optionalBlock, "");
-    }
+  if (desired.name === "poller-github" && desired.action.type === "code" && process.env.DISPATCH_GITHUB_NOTIFICATIONS !== "1") {
+    const optionalBlock = new RegExp("// BEGIN OPTIONAL: GITHUB_NOTIFICATIONS[\\s\\S]*?// END OPTIONAL: GITHUB_NOTIFICATIONS");
+    desired.action.code = desired.action.code.replace(optionalBlock, "");
   }
 
   const list = (await api("get", "/api/experimental/automation")) || {};

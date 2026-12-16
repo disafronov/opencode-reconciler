@@ -18,8 +18,8 @@ const run = new Function("tools", "state", "args", "return (async () => {\n" + s
 const BOT = "disafronov-bot";
 
 // The actual MCP tool result shape: a text block carrying JSON (verified
-// against openapi-to-mcp for the invitation backend and the official GitHub
-// MCP for notifications), or an isError envelope instead of a thrown error.
+// against the official GitHub MCP for notifications), or an isError envelope
+// instead of a thrown error.
 function mcpResult(payload) {
   return { content: [{ type: "text", text: typeof payload === "string" ? payload : JSON.stringify(payload) }] };
 }
@@ -125,31 +125,6 @@ function tools(fixture) {
     };
   }
   const toolset = { github };
-  // The invitation backend is optional too: it is the github-extra MCP server.
-  if (fixture.invitations !== undefined) {
-    toolset["github-extra"] = {
-      github_user_repository_invitations: async (request) => {
-        calls.push({ tool: "list_invitations", request });
-        if (fixture.invitationListError) throw new Error(fixture.invitationListError);
-        if (fixture.invitationListEnvelopeError) return mcpError(fixture.invitationListEnvelopeError);
-        if (fixture.invitationListOddShape) return { unexpected: true };
-        const pages = fixture.invitations;
-        const page = Array.isArray(pages) && pages.every((entry) => Array.isArray(entry))
-          ? pages[request.page - 1] || []
-          : pages;
-        return mcpResult(page);
-      },
-      github_user_repository_invitations_invitation_id: async (request) => {
-        calls.push({ tool: "accept_invitation", request });
-        const failure = (fixture.acceptFailures || {})[request.invitation_id];
-        if (failure === "404") throw new Error("GitHub API error: 404 Not Found");
-        if (failure === "envelope") return mcpError("Request failed with status code 500");
-        if (failure) throw new Error(failure);
-        // HTTP 204 No Content, as the adapter reports it.
-        return mcpResult("");
-      }
-    };
-  }
   return toolset;
 }
 
@@ -717,264 +692,54 @@ async function scenario(name, fixture, state, check) {
         : "expected the assigned kind only"
   );
 
-  // ---- repository invitations ---------------------------------------------
-  // The invitation backend is the optional github-extra MCP server. The
-  // policy trusts disafronov as inviter or repository owner by default.
-
-  const mixedInvitations = {
-    invitations: [
-      [
-        { id: 2, inviter: { login: "stranger" }, repository: { full_name: "stranger/repo", owner: { login: "stranger" } } },
-        { id: 1, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/proj", owner: { login: "disafronov" } } }
-      ]
-    ]
-  };
-  const afterInvitations = await scenario(
-    "a trusted invitation is accepted and an unknown one stays pending",
-    mixedInvitations,
-    null,
-    (pending, sent, state) => {
-      const accepted = (mixedInvitations.calls || [])
-        .filter((call) => call.tool === "accept_invitation")
-        .map((call) => call.request.invitation_id);
-      if (accepted.length !== 1 || accepted[0] !== 1) return "expected only invitation 1 accepted: " + JSON.stringify(accepted);
-      if (!state.invitations["1"] || state.invitations["1"].state !== "accepted") return "expected invitation 1 accepted in state";
-      if (!state.invitations["2"] || state.invitations["2"].state) return "expected invitation 2 pending";
-      if (sent !== 0) return "expected no dispatch for invitations";
-      return pending.length === 0 ? null : "expected no queued item";
-    }
-  );
-
-  await scenario(
-    "an accepted invitation is not accepted twice",
-    mixedInvitations,
-    afterInvitations,
-    () => (callCount(mixedInvitations, "accept_invitation") === 1 ? null : "expected no second accept")
-  );
-
-  const ownerInvitation = {
-    invitations: [
-      [{ id: 3, inviter: { login: "collaborator" }, repository: { full_name: "disafronov/owned", owner: { login: "disafronov" } } }]
-    ]
+  // ---- state migration -----------------------------------------------------
+  // Invitation reconciliation moved to its own service. Its state fields are
+  // dropped on the next run; queue, notification, discovery and policy state
+  // are not reset.
+  const legacyInvitationState = {
+    seen: { "o/r#40": { u: "2026-12-11T10:00:00Z", c: 0, e: "" } },
+    reviewEpoch: {},
+    pending: [{
+      key: "o/r#40",
+      number: 40,
+      stamp: "2026-12-11T10:00:00Z",
+      url: "https://github.com/o/r/pull/40",
+      title: "o/r#40: old work",
+      repo: "o/r",
+      kind: "PR review requested",
+      dispatch: true,
+      contractVersion: 3,
+      ticketType: "pr",
+      policyId: "old",
+      text: "queued work"
+    }],
+    policy: "GitHub task instructions: previous",
+    policies: { old: "older policy text" },
+    invitations: { "1": { attempts: 12, nextAttemptAt: "2026-12-11T10:10:00Z" } },
+    invitationsError: "backend unavailable",
+    notifications: { seen: { "5": "2026-12-11T09:00:00Z" }, ack: {}, page: 1, pageSize: 3 },
+    discovered: [],
+    searchCursor: 1,
+    lastPoll: "2026-12-11T09:00:00Z"
   };
   await scenario(
-    "an invitation to a trusted owner's repository is accepted",
-    ownerInvitation,
-    null,
-    (_pending, _sent, state) =>
-      state.invitations["3"] && state.invitations["3"].state === "accepted" ? null : "expected invitation 3 accepted"
-  );
-
-  // A full first page forces the poller to read the second page before any
-  // accept: the complete list is a deterministic snapshot.
-  const manyInvitations = [];
-  for (let id = 100; id < 200; id += 1) {
-    manyInvitations.push({ id, inviter: { login: "nobody" }, repository: { full_name: "nobody/r", owner: { login: "nobody" } } });
-  }
-  const pagedInvitations = {
-    invitations: [manyInvitations, [{ id: 200, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/p", owner: { login: "disafronov" } } }]]
-  };
-  await scenario(
-    "all invitation pages are listed before the first acceptance",
-    pagedInvitations,
-    null,
-    (_pending, _sent, state) => {
-      const calls = pagedInvitations.calls || [];
-      const firstAccept = calls.findIndex((call) => call.tool === "accept_invitation");
-      const pages = calls.filter((call) => call.tool === "list_invitations").map((call) => call.request.page);
-      if (pages.join(",") !== "1,2") return "expected pages 1,2 listed, got " + pages.join(",");
-      if (firstAccept === -1) return "expected the trusted invitation to be accepted";
-      if (firstAccept < 2) return "expected the listing to finish before the first accept";
-      if (callCount(pagedInvitations, "accept_invitation") !== 1) return "expected exactly one accept";
-      return state.invitations["200"] && state.invitations["200"].state === "accepted" ? null : "expected invitation 200 accepted";
-    }
-  );
-
-  // A full first page keeps the pagination going; the same invitation is then
-  // listed again on the second page.
-  const duplicateFirstPage = [];
-  for (let id = 300; id < 399; id += 1) {
-    duplicateFirstPage.push({ id, inviter: { login: "nobody" }, repository: { full_name: "nobody/r", owner: { login: "nobody" } } });
-  }
-  duplicateFirstPage.push({ id: 5, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/d", owner: { login: "disafronov" } } });
-  const duplicateInvitations = {
-    invitations: [
-      duplicateFirstPage,
-      [{ id: 5, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/d", owner: { login: "disafronov" } } }]
-    ]
-  };
-  await scenario(
-    "an invitation listed on two pages is accepted once",
-    duplicateInvitations,
-    null,
-    () => (callCount(duplicateInvitations, "accept_invitation") === 1 ? null : "expected one accept for the duplicate")
-  );
-
-  const expiredInvitation = {
-    invitations: [[{ id: 6, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/e", owner: { login: "disafronov" } } }]],
-    acceptFailures: { 6: "404" }
-  };
-  const afterExpired = await scenario(
-    "an expired or already accepted invitation is not retried",
-    expiredInvitation,
-    null,
-    (_pending, _sent, state) =>
-      state.invitations["6"] && state.invitations["6"].state === "gone" ? null : "expected invitation 6 marked gone"
-  );
-  await scenario(
-    "a gone invitation is not called again",
-    expiredInvitation,
-    afterExpired,
-    () => (callCount(expiredInvitation, "accept_invitation") === 1 ? null : "expected no retry of a gone invitation")
-  );
-
-  const failingInvitation = {
-    invitations: [[{ id: 7, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/f", owner: { login: "disafronov" } } }]],
-    acceptFailures: { 7: "backend hiccup" }
-  };
-  const afterFailure = await scenario(
-    "a failed acceptance is recorded for a retry",
-    failingInvitation,
-    null,
-    (_pending, _sent, state) =>
-      state.invitations["7"] && state.invitations["7"].attempts === 1 && state.invitations["7"].lastError === "backend hiccup"
-        ? null
-        : "expected a recorded failure"
-  );
-  await scenario(
-    "a failed acceptance backs off instead of retrying every run",
-    failingInvitation,
-    afterFailure,
-    (_pending, _sent, state) =>
-      callCount(failingInvitation, "accept_invitation") === 1 && state.invitations["7"].attempts === 1
-        ? null
-        : "expected no retry before the backoff elapsed"
-  );
-  // More than ten failures is not abandonment: once the (capped) backoff has
-  // elapsed the trusted invitation is tried again and can recover.
-  failingInvitation.acceptFailures = {};
-  await scenario(
-    "a trusted invitation recovers after more than ten failures",
-    failingInvitation,
+    "invitation state is migrated away without losing other state",
     {
-      ...afterFailure,
-      invitations: {
-        ...afterFailure.invitations,
-        "7": { ...afterFailure.invitations["7"], attempts: 12, nextAttemptAt: new Date(Date.now() - 1000).toISOString() }
-      }
+      assigned: [item(40, { pr: true })],
+      notifications: [[{ id: "5", unread: false, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }]],
+      dismiss: []
     },
-    (_pending, _sent, state) =>
-      callCount(failingInvitation, "accept_invitation") === 2 && state.invitations["7"].state === "accepted"
-        ? null
-        : "expected the invitation to be accepted after the backoff"
-  );
-  const callsBeforeBackoffRun = callCount(failingInvitation, "accept_invitation");
-  await scenario(
-    "a future backoff keeps the invitation instead of abandoning it",
-    failingInvitation,
-    {
-      lastPoll: "2026-12-11T09:00:00Z",
-      invitations: {
-        "7": { attempts: 12, lastError: "hiccup", nextAttemptAt: new Date(Date.now() + 60 * 60 * 1000).toISOString() }
-      }
-    },
-    (_pending, _sent, state) =>
-      callCount(failingInvitation, "accept_invitation") === callsBeforeBackoffRun &&
-      state.invitations["7"] &&
-      state.invitations["7"].attempts === 12
-        ? null
-        : "expected the invitation to be kept for a later run"
-  );
-
-  const unavailableInvitations = {
-    invitations: [],
-    invitationListError: "backend unavailable",
-    assigned: [item(12)],
-    comments: { 12: [humanComment] }
-  };
-  await scenario(
-    "an unavailable invitation backend does not disrupt polling",
-    unavailableInvitations,
-    null,
+    legacyInvitationState,
     (pending, sent, state) =>
-      sent === 1 && pending.length === 1 && state.invitationsError === "backend unavailable"
+      state.invitations === undefined &&
+      state.invitationsError === undefined &&
+      pending.length === 1 && pending[0].key === "o/r#40" &&
+      state.seen["o/r#40"] &&
+      state.notifications.seen["5"] === "2026-12-11T09:00:00Z" &&
+      state.policies && state.policies.old === "older policy text" &&
+      sent === 0
         ? null
-        : "expected the normal poll to continue"
-  );
-
-  // The MCP adapter can answer with an isError envelope instead of throwing.
-  const envelopeErrorInvitations = {
-    invitations: [],
-    invitationListEnvelopeError: "Request failed with status code 500",
-    assigned: [item(12)],
-    comments: { 12: [humanComment] }
-  };
-  await scenario(
-    "an invitation MCP error envelope is an error, not an empty list",
-    envelopeErrorInvitations,
-    null,
-    (pending, sent, state) =>
-      sent === 1 &&
-      pending.length === 1 &&
-      /500/.test(state.invitationsError || "")
-        ? null
-        : "expected the envelope error to be recorded"
-  );
-
-  const oddInvitations = {
-    invitations: [],
-    invitationListOddShape: true,
-    assigned: [item(12)],
-    comments: { 12: [humanComment] }
-  };
-  const beforeOdd = {
-    lastPoll: "2026-12-11T09:00:00Z",
-    invitations: { "9": { attempts: 0 } },
-    invitationsError: null
-  };
-  await scenario(
-    "an unexpected invitation shape fails observably without losing state",
-    oddInvitations,
-    beforeOdd,
-    (pending, sent, state) =>
-      sent === 1 &&
-      /unexpected invitation response/.test(state.invitationsError || "") &&
-      state.invitations["9"] &&
-      state.invitations["9"].attempts === 0
-        ? null
-        : "expected the tracking to survive an unexpected shape"
-  );
-
-  const envelopeAcceptFailure = {
-    invitations: [[{ id: 8, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/g", owner: { login: "disafronov" } } }]],
-    acceptFailures: { 8: "envelope" }
-  };
-  await scenario(
-    "an acceptance MCP error envelope is not a success",
-    envelopeAcceptFailure,
-    null,
-    (_pending, _sent, state) =>
-      state.invitations["8"] && !state.invitations["8"].state && state.invitations["8"].attempts === 1
-        ? null
-        : "expected the failed acceptance to be recorded, not accepted"
-  );
-
-  // A search failure returns early, but the invitation phase already ran.
-  const searchFailsWithInvitation = {
-    searchError: true,
-    invitations: [[{ id: 9, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/h", owner: { login: "disafronov" } } }]]
-  };
-  await scenario(
-    "a trusted invitation is still accepted when the search fails",
-    searchFailsWithInvitation,
-    null,
-    (_pending, sent, state, prompt, report) =>
-      sent === 0 &&
-      report.length > 0 &&
-      state.invitations["9"] &&
-      state.invitations["9"].state === "accepted"
-        ? null
-        : "expected the invitation outcome in the early return"
+        : "expected the invitation state removed and everything else kept"
   );
 
   // ---- notifications ------------------------------------------------------
