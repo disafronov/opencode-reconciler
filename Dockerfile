@@ -16,6 +16,8 @@ WORKDIR /build
 COPY build-payload.js poller-code.js runner-code.js nudger-code.js ./
 COPY lib ./lib
 COPY nudger ./nudger
+COPY poller ./poller
+COPY runner ./runner
 
 RUN mkdir dispatch && node build-payload.js
 

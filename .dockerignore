@@ -7,5 +7,7 @@
 !nudger-code.js
 !lib/
 !nudger/
+!poller/
+!runner/
 !dispatch/
 !dispatch/reconciler.js
