@@ -687,9 +687,22 @@ function activeSessions() {
   return active;
 }
 
+// The GitHub policy a v3 entry was queued under. The poller keeps the current
+// text in state.policy and any older version still referenced by queued work in
+// state.policies, so a policy update never rewrites an already queued prompt.
+// An entry written before per-entry ids existed has no id and uses the current
+// policy. A v2 entry carries its policy inside `text` and needs none.
+function entryPolicy(entry, state) {
+  if (entry.contractVersion !== 3) return "";
+  const policies = state.policies && typeof state.policies === "object" && !Array.isArray(state.policies)
+    ? state.policies
+    : {};
+  if (entry.policyId && typeof policies[entry.policyId] === "string") return policies[entry.policyId];
+  return typeof state.policy === "string" ? state.policy : "";
+}
+
 // Compose the task prompt: the poller's ticket text, then the source policy
-// for a v3 entry (stored once in the poller state), then the execution
-// contract. A v2 entry already carries its policy inside `text`.
+// for a v3 entry, then the execution contract.
 function taskPrompt(entry, policy) {
   const sourcePolicy = entry.contractVersion === 3 && policy ? "\n\n" + policy : "";
   return entry.text + sourcePolicy + "\n\n" + EXECUTION_INSTRUCTIONS;
@@ -773,9 +786,10 @@ function pass() {
       reportFailure("validate queued item", "invalid queued task contract", entry.key);
       continue;
     }
-    // A v3 entry relies on the policy stored once in the poller state; without
-    // it the delivered prompt would silently lose the GitHub policy.
-    if (entry.contractVersion === 3 && (typeof state.policy !== "string" || !state.policy)) {
+    // A v3 entry relies on the policy kept in the poller state; without it the
+    // delivered prompt would silently lose the GitHub policy.
+    const policy = entryPolicy(entry, state);
+    if (entry.contractVersion === 3 && !policy) {
       reportFailure("validate queued item", "v3 entry without the poller policy", entry.key);
       continue;
     }
@@ -815,7 +829,7 @@ function pass() {
           log("session " + sessionID + " worktree invalid (" + err.message + "); recovering");
           if (moveToWorktree(sessionID, repo, entry, existing.location?.directory) === null) continue;
         }
-        if (!deliver(sessionID, entry, state.policy)) continue;
+        if (!deliver(sessionID, entry, policy)) continue;
         log("delivered to " + sessionID + " " + entry.title);
       } else {
         const repo = projectDirectory(entry, true);
@@ -830,7 +844,7 @@ function pass() {
             normalizeDirectory(actual.location.directory) !== directory) {
           throw new Error("session creation did not return the expected worktree");
         }
-        if (!deliver(sessionID, entry, state.policy)) continue;
+        if (!deliver(sessionID, entry, policy)) continue;
         log("started " + sessionID + " " + entry.title + " in " + directory);
       }
       // Acknowledge only after the prompt was accepted.

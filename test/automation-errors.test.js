@@ -225,6 +225,7 @@ function runPendingRunner(sessionLookup, options = {}) {
           name: "poller-github",
           state: {
             ...(options.policy === undefined ? {} : { policy: options.policy }),
+            ...(options.policies === undefined ? {} : { policies: options.policies }),
             pending: [
               {
                 stamp: "stamp-1",
@@ -399,6 +400,23 @@ test("runner delivers a v3 entry with the poller policy between text and executi
   assert.ok(
     prompt.payload.text.startsWith("- [issue assigned] ticket\n\nGitHub task instructions:\n- policy line\n\n"),
     "the policy sits between the ticket text and the execution contract"
+  );
+});
+
+test("runner delivers the policy a v3 entry was queued under, not the current one", () => {
+  const { calls } = runPendingRunner((endpoint) => {
+    throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
+  }, {
+    policy: "the updated policy",
+    policies: { "deadbeefdeadbeef": "the policy it was queued under" },
+    entry: { contractVersion: 3, text: "- [issue assigned] ticket", policyId: "deadbeefdeadbeef" }
+  });
+
+  const prompt = calls.find(call => call.method === "post" && String(call.endpoint).endsWith("/prompt"));
+  assert.ok(prompt, "the work is delivered");
+  assert.ok(
+    prompt.payload.text.startsWith("- [issue assigned] ticket\n\nthe policy it was queued under\n\n"),
+    "the queued policy version is appended, not the current one"
   );
 });
 
