@@ -193,8 +193,9 @@ source-scoped branch and directory derived from session identity. An existing
 session whose directory is not a dedicated worktree is recovered by moving it
 into one; an active session is never moved and recovers after it idles. A
 legacy worktree without its session is never discarded blindly: unfinished
-work (dirty, unpushed or with live processes) is adopted by the new session,
-and only a provably clean, fully pushed worktree is removed. The old directory
+work (dirty files or unpushed commits) is adopted by the new session, live
+processes or unknown safety defer the item, and only a provably clean, fully
+pushed worktree is removed. The old directory
 is always left untouched, and a failed checkout/worktree validation never
 falls back to the shared checkout or acknowledges the activity. Failures are
 reported to the system session; pending work remains retryable.

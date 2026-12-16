@@ -7,7 +7,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
-const { spawnSync, execFileSync } = require("node:child_process");
+const { spawnSync, spawn, execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -439,6 +439,43 @@ test("runner removes only a clean, fully pushed orphan legacy worktree", (t) => 
   assert.equal(creates.length, 1);
   assert.ok(creates[0].payload.location.directory.startsWith(box.worktrees + "/dispatch-issue-28-"));
   assert.equal(fs.existsSync(legacy), false, "the clean, pushed legacy worktree is gone");
+});
+
+test("runner defers a legacy worktree with live processes even when it is dirty", async (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
+  fs.writeFileSync(path.join(legacy, "unfinished.txt"), "wip\n");
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: legacy, stdio: "ignore" });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  for (let i = 0; i < 100 && !(child.pid && fs.existsSync("/proc/" + child.pid)); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const result = run(box, fixture(box));
+  assert.equal(posts(result).filter((call) => call.endpoint === "/api/session").length, 0, "no session starts there");
+  assert.equal(workPrompts(result).length, 0);
+  assert.equal(result.ledgerText, null);
+  assert.match(result.stdout, /live processes/);
+});
+
+test("runner defers a legacy worktree whose safety cannot be read", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
+  // Make the unpushed-commit check fail for this worktree only.
+  const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const wrapper = path.join(box.bin, "git");
+  fs.writeFileSync(wrapper,
+    "#!/bin/sh\ncase \"$*\" in\n  *\"-C " + legacy + " rev-list --count HEAD --not --remotes\"*) echo \"history unavailable\" >&2; exit 1;;\nesac\nexec " +
+    JSON.stringify(realGit) + " \"$@\"\n",
+    { mode: 0o755 });
+  const result = run(box, fixture(box));
+  assert.equal(posts(result).filter((call) => call.endpoint === "/api/session").length, 0, "no session starts there");
+  assert.equal(workPrompts(result).length, 0);
+  assert.equal(result.ledgerText, null);
+  assert.match(result.stdout, /not safe to adopt \(history unreadable\)/);
 });
 
 test("runner never adopts a legacy worktree owned by another session", (t) => {
