@@ -429,6 +429,24 @@ test("notification-only pending work survives until the runner delivers it", asy
 });
 
 
+test("search-queued work survives a notification-only pass", async () => {
+  // First pass: no notification backend, so the search queues an assignment.
+  const first = await poll({ assigned: [item(72)] }, null);
+  assert.equal(first.state.pending.length, 1);
+  assert.equal(first.state.pending[0].key, "o/r#72");
+  // The notification backend appears: this pass lists threads but runs no
+  // search (the default), so it never inspects the queued item. The runner may
+  // not have delivered it yet, so it must not be pruned.
+  const fixture = {
+    notifications: [[{ id: "95", unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }]],
+    dismiss: []
+  };
+  const second = await poll(fixture, first.state);
+  assert.equal(second.state.pending.length, 1);
+  assert.equal(second.state.pending[0].key, "o/r#72");
+});
+
+
 test("poller work limits can be overridden in the deployed payload", async () => {
   const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
   const overrides = { POLLER_NOTIFICATION_PAGE_SIZE: "2", POLLER_MAX_NOTIFICATION_PAGES: "2", POLLER_MAX_INVITATION_ACCEPTS: "1" };
@@ -455,6 +473,10 @@ test("empty notification search fallback is opt-in and only applies to an empty 
   const nonempty = fixture();
   nonempty.notifications = [[{ id: "noise", unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }]];
   assert.equal((await enabled(toolsFor(nonempty), null, null)).state.pending.length, 0);
+  // Evidence for the residual discovery gap: a nonempty notification window
+  // suppresses the search entirely, so an assignment invisible to
+  // notifications (already read or dismissed elsewhere) is not discovered.
+  assert.equal(nonempty.calls.filter((call) => call.tool === "search_issues").length, 0);
   const later = await enabled(toolsFor(fixture()), null, { notifications: { page: 2, pageSize: 3 } });
   assert.equal(later.state.pending.length, 0);
   assert.equal(later.state.notifications.page, 1);
@@ -561,9 +583,16 @@ test("a budget-cut run keeps the previous queue instead of pruning it", async ()
   );
   assert.deepEqual(cut.state.pending.map((entry) => entry.key), ["o/r#99"], "uninspected work is not pruned");
 
-  // Control: a complete run prunes it exactly as before.
+  // Control: a complete run that did not consult the search keeps it for the
+  // bounded retention time instead of pruning work it never inspected.
   const complete = await poll({ notifications: [[]], dismiss: [], invitations: [] }, previous);
-  assert.deepEqual(complete.state.pending, []);
+  assert.deepEqual(complete.state.pending.map((entry) => entry.key), ["o/r#99"]);
+  // Past the retention window it is pruned like any stale entry.
+  const expired = await poll({ notifications: [[]], dismiss: [], invitations: [] }, {
+    ...previous,
+    pending: previous.pending.map((entry) => ({ ...entry, queuedAt: new Date(Date.now() - 8 * 24 * 60 * 60 * 1000).toISOString() }))
+  });
+  assert.deepEqual(expired.state.pending, []);
 });
 
 test("a search cut by the budget keeps the review epoch and the mention window", async () => {

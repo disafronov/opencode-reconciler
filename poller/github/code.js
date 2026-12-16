@@ -651,7 +651,10 @@ async function trackItem(item, kind) {
     // The session starts in its repository directory (the deployment layout).
     directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0
       ? "/srv"
-      : "/srv/github.com/" + repo
+      : "/srv/github.com/" + repo,
+    // When this work was queued: a pass that did not inspect it keeps it for a
+    // bounded time so a slow runner can still deliver it.
+    queuedAt: (pendingByKey[key] && pendingByKey[key].queuedAt) || new Date().toISOString()
   };
   pendingByKey[key] = versionEntry(entry);
   console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
@@ -851,11 +854,12 @@ for (const item of reviews) {
 // queue, never a second dispatcher: every thread is resolved back to its issue
 // or PR and goes through trackItem, so the search-based polling above stays
 // the fallback and the seen cache deduplicates both channels.
-// A notification-only queue entry is kept until the search sees the item or
-// this long after it was queued: the runner delivers it, and the poller must
-// not prune it in between just because the search index lags.
-const NOTIFICATION_PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-
+// Queued work is kept until the search sees the item again or this long after
+// it was queued. A pass that lists notifications without running the search
+// never inspects search-origin work (and a notification thread may point at an
+// item the search does not see yet), so the runner must still be able to
+// deliver it in between.
+const PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // The backend answers with the GitHub JSON array of threads (as an MCP text
 // block or structured content). Any other shape is an error, not an empty list.
 function notificationItems(result) {
@@ -1136,9 +1140,17 @@ for (const key of Object.keys(reviewEpoch)) allowed[key] = true;
 // kept for a bounded time instead of being pruned on the next poll.
 const retained = {};
 for (const entry of previous.pending || []) {
-  if (!entry || !entry.notification) continue;
-  const queuedAt = Date.parse(entry.queuedAt || "");
-  if (Number.isFinite(queuedAt) && nowMs - queuedAt < NOTIFICATION_PENDING_TTL_MS) retained[entry.key] = true;
+  if (!entry) continue;
+  // The search did not run this pass: nothing queued earlier was inspected,
+  // whatever queued it, so keep it for the bounded time instead of pruning it.
+  if (!entry.notification && searchFallback) continue;
+  let queuedAt = Date.parse(entry.queuedAt || "");
+  if (!Number.isFinite(queuedAt)) {
+    // Entries from before the queue carried a time start their window now.
+    entry.queuedAt = new Date(nowMs).toISOString();
+    queuedAt = nowMs;
+  }
+  if (nowMs - queuedAt < PENDING_TTL_MS) retained[entry.key] = true;
 }
 const previousByKey = {};
 for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
