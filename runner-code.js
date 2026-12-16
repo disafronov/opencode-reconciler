@@ -598,10 +598,22 @@ function provisionWorktree(repo, entry, sessionID) {
       // owned by another session is a precise blocker, not adoption material.
       validateWorktree(repo, legacy, sessionID);
       const reason = keepReason(legacy);
-      if (reason) {
+      // Only work that cannot be recreated justifies adoption: dirty files and
+      // unpushed commits. keepReason returns before checking processes for
+      // those, so live processes are checked independently below.
+      const preservable = reason === "dirty" || reason.startsWith("unpushed commits");
+      if (preservable) {
+        const pids = worktreeProcesses(legacy);
+        if (pids === null) throw new Error("legacy worktree process list unreadable; deferring: " + legacy);
+        if (pids.length > 0) {
+          throw new Error("legacy worktree has live processes (" + pids.join(",") + "); deferring: " + legacy);
+        }
         log("adopting legacy worktree (" + reason + "): " + legacy);
         return validateWorktree(repo, legacy, sessionID);
       }
+      // A process, or an unreadable status/history/process list, is unknown
+      // safety: never start a new agent there.
+      if (reason) throw new Error("legacy worktree is not safe to adopt (" + reason + "); deferring: " + legacy);
       execFileSync("git", ["-C", repo, "worktree", "remove", legacy], { encoding: "utf8" });
       log("removed clean legacy worktree: " + legacy);
     }
@@ -629,7 +641,19 @@ function provisionWorktree(repo, entry, sessionID) {
 // pending until they go idle.
 function moveToWorktree(sessionID, repo, entry, from) {
   const directory = provisionWorktree(repo, entry, sessionID);
-  api("post", "/api/session/" + sessionID + "/move", { directory });
+  // Re-read right before the move: the pass-start snapshot may be stale, and
+  // an active session is never moved.
+  if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) {
+    log("not moving " + sessionID + ": it became active");
+    return null;
+  }
+  try {
+    api("post", "/api/session/" + sessionID + "/move", { directory });
+  } catch (err) {
+    // A server-side rejection (for example a race with a starting turn) keeps
+    // the item pending: nothing is acknowledged.
+    throw new Error("session move rejected: " + (err && err.message ? err.message : err));
+  }
   const moved = api("get", "/api/session/" + sessionID);
   const actual = moved && moved.data;
   if (!actual || actual.id !== sessionID || !actual.location ||
@@ -759,7 +783,7 @@ function pass() {
           // an inactive session into a dedicated worktree. The old directory
           // is left untouched, so dirty or unpushed work is never discarded.
           log("session " + sessionID + " worktree invalid (" + err.message + "); recovering");
-          moveToWorktree(sessionID, repo, entry, existing.location?.directory);
+          if (moveToWorktree(sessionID, repo, entry, existing.location?.directory) === null) continue;
         }
         if (!deliver(sessionID, entry)) continue;
         log("delivered to " + sessionID + " " + entry.title);
