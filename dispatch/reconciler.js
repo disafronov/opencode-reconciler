@@ -70,7 +70,24 @@ function render(value) {
   if (typeof value === "string") {
     return value.replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) => {
       const fromEnv = process.env[name];
-      if (fromEnv !== undefined && fromEnv !== "") return fromEnv;
+      if (fromEnv !== undefined && fromEnv !== "") {
+        if (name === "POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS" && !/^[01]$/.test(fromEnv)) {
+          throw new Error(name + " must be 0 or 1");
+        }
+        if (["POLLER_NOTIFICATION_PAGE_SIZE", "POLLER_MAX_NOTIFICATION_PAGES", "POLLER_MAX_INVITATION_ACCEPTS"].includes(name)) {
+          if (!/^[1-9][0-9]*$/.test(fromEnv) || !Number.isSafeInteger(Number(fromEnv))) {
+            throw new Error(name + " must be a positive safe integer");
+          }
+        }
+        // The runtime hard-caps a code action at 30 seconds: a soft budget at
+        // or near that cap would defeat its purpose.
+        if (name === "POLLER_RUN_BUDGET_MS") {
+          if (!/^[1-9][0-9]*$/.test(fromEnv) || Number(fromEnv) > 25000) {
+            throw new Error(name + " must be an integer between 1 and 25000");
+          }
+        }
+        return fromEnv;
+      }
       if (fallback !== undefined) return fallback;
       throw new Error("unknown parameter " + name);
     });

@@ -123,6 +123,49 @@ on the next pass (the API has no idempotency key). A missing ledger is a fresh
 start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
 being silently replaced.
 
+## Poller work limits
+
+Set these optional positive integer overrides in the reconciler environment
+(`.reconciler.env`). Recreate the reconciler to apply changed environment values.
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `POLLER_NOTIFICATION_PAGE_SIZE` | 3 | Threads requested per notification page. |
+| `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
+| `POLLER_MAX_INVITATION_ACCEPTS` | 3 | Invitation acceptance attempts per pass. |
+| `POLLER_RUN_BUDGET_MS` | 15000 | Soft run budget in milliseconds (max 25000; the runtime hard-caps a pass at 30 seconds). |
+
+Optional search fallback: set `POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS=1` to
+run ordinary search polling when a successful notification listing starting
+at page 1 returns zero threads. The default is `0` (disabled). A nonempty
+listing never triggers this fallback, even if all threads are irrelevant;
+an empty later page only resets the cursor. Listing errors still trigger the
+existing search fallback regardless of this setting.
+
+Increasing these limits increases sequential MCP work and can reintroduce
+execution timeouts. A changed notification page size resets the pagination cursor.
+
+The limits bound the work, they cannot guarantee it fits the runtime's hard
+30 second cap on a code action (a timed-out run persists nothing). The poller
+therefore also enforces a soft run budget (`POLLER_RUN_BUDGET_MS`, 15000 by
+default and never accepted above 25000): once it is spent, the pass stops
+starting new work and returns its progress instead - inspected items are
+queued and acknowledged, the notification window is retried from its first
+page, the queue is not pruned, an unobserved review epoch or mention window is
+kept, and a thread is never acknowledged or marked read before its work is
+durable. An activity read is only started when the remaining budget can
+plausibly pay for all of its calls; it is then deferred whole, never
+classified from a partial view, and every skipped eyes reaction is remembered
+on its queue entry and retried. Discovery rotates across passes - the search
+channels resume where the previous pass stopped - so sustained latency cannot
+starve one channel forever.
+
+Residual limitation: a single MCP call has no timeout of its own and cannot
+be cancelled from Code Mode, so the hard cap can still kill a pass inside one
+call; that pass persists nothing and is simply repeated. A read whose calls
+cost more than the budget keeps being deferred while latency stays that high,
+but it never corrupts state, and short reads keep progressing.
+
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source
