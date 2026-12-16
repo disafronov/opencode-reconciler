@@ -43,7 +43,7 @@ jobs:
           git diff --exit-code
 
   integration:
-    name: "Integration (OpenCode ${{ env.OPENCODE_VERSION }})"
+    name: "Integration"
     runs-on: ubuntu-latest
     concurrency:
       group: integration-${{ github.event.pull_request.number || github.ref }}
