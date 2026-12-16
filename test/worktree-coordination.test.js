@@ -15,6 +15,7 @@
 
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
@@ -40,6 +41,8 @@ function queueItem(box, number) {
         state: {
           pending: [{
             key: "acme/demo#" + number,
+            contractVersion: 2,
+            ticketType: "issue",
             number,
             stamp: "2026-12-14T08:00:00.000Z",
             title: "acme/demo#" + number + ": disable IPv6 by default",
@@ -52,6 +55,14 @@ function queueItem(box, number) {
       }]
     }
   });
+}
+
+// The source-scoped worktree path the runner derives for a queued item.
+function worktreeFor(box, number) {
+  const digest = crypto.createHash("sha1").update(["poller-github", "acme/demo", "issue", number].join("|")).digest("hex").slice(0, 8);
+  const sessionID = ("ses_github_acme_demo_issue_" + number + "_" + digest).toLowerCase();
+  const token = crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
+  return path.join(box.worktrees, "dispatch-issue-" + number + "-" + token);
 }
 
 // --- inventory -----------------------------------------------------------
@@ -298,7 +309,7 @@ test("runner provisions a worktree from the remote default branch", (t) => {
 
   const out = run(box);
 
-  const worktree = path.join(box.worktrees, "acme-demo-issue7");
+  const worktree = worktreeFor(box, 7);
   assert.ok(fs.existsSync(worktree), "the worktree is provisioned");
   assert.equal(h.git(worktree, ["rev-parse", "HEAD"]).trim(), head, "the ticket branch starts at the default branch");
   assert.doesNotMatch(out, /worktree failed/);
@@ -318,7 +329,7 @@ test("runner falls back to the checked-out branch's upstream without origin/HEAD
 
   run(box);
 
-  const worktree = path.join(box.worktrees, "acme-demo-issue8");
+  const worktree = worktreeFor(box, 8);
   assert.ok(fs.existsSync(worktree), "the worktree is provisioned");
   assert.equal(h.git(worktree, ["rev-parse", "HEAD"]).trim(), head, "the ticket branch starts at the upstream");
 });

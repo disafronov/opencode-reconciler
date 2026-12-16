@@ -128,11 +128,18 @@ if (method === "get" && (endpoint === "/api/session" || endpoint.indexOf("/api/s
 if (method === "get" && endpoint === "/api/experimental/automation") return reply(control.automations || { data: [] });
 if (method === "get" && endpoint === "/api/model/default") return reply(control.model || { data: { id: "test-model", providerID: "test" } });
 if (method === "get" && endpoint.indexOf("/api/session/") === 0 && endpoint.indexOf("/message") !== -1) return reply({ data: control.messages || [] });
+if (method === "get" && /^\\/api\\/session\\/[^/]+$/.test(endpoint)) {
+  const id = endpoint.split("/")[3];
+  const pages = Array.isArray(control.sessions) ? control.sessions : Object.values(control.sessions || {});
+  const found = pages.map((page) => page && page.data || []).flat().find((session) => session && session.id === id);
+  if (!found) fail("HTTP 404 Not Found");
+  return reply({ data: found });
+}
 if (method === "post" && endpoint === "/api/session") {
   let count = 0;
   try { count = fs.readFileSync(process.env.FAKE_CREATED, "utf8").split("\\n").filter(Boolean).length; } catch (err) {}
   fs.appendFileSync(process.env.FAKE_CREATED, JSON.stringify(payload) + "\\n");
-  return reply({ data: { id: control.newSessionId || "ses_created_" + (count + 1) } });
+  return reply({ data: { id: control.newSessionId || payload.id || "ses_created_" + (count + 1), location: payload.location } });
 }
 if (method === "post" && endpoint.indexOf("/api/session/") === 0) {
   if (control.failPrompt && endpoint.indexOf("/prompt") !== -1) fail("prompt rejected");
