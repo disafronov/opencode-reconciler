@@ -15,6 +15,7 @@ const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_menti
 const NOTIFICATION_PAGE_SIZE = {{POLLER_NOTIFICATION_PAGE_SIZE:3}};
 const MAX_NOTIFICATION_PAGES = {{POLLER_MAX_NOTIFICATION_PAGES:1}};
 const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
+const SEARCH_ON_EMPTY_NOTIFICATIONS = {{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}} === 1;
 // Failure reporting to the system session: a code automation returns at most
 // one `send`, so distinct failures are queued in the state and handed off one
 // per run (see takeReport).
@@ -469,8 +470,7 @@ const invitationOutcome = await acceptInvitations(previous);
 
 // Notifications are the primary trigger: they natively carry mentions,
 // assignments and review requests. The search channel is only a fallback -
-// when the notification tools are unavailable or the previous notification
-// pass failed.
+// when notification listing fails, or optionally when the first page is empty.
 // The notification tools are optional: if they are missing the listing below
 // throws and the search fallback takes over (the platform forbids inspecting
 // the tools object).
@@ -484,6 +484,7 @@ const notificationAck = { ...(notificationSource.ack || {}) };
 // and advances; a short page wraps back to the newest threads.
 // A page cursor from a previous page size is not meaningful.
 let nextNotificationPage = notificationSource.pageSize === NOTIFICATION_PAGE_SIZE && Number(notificationSource.page) > 0 ? Number(notificationSource.page) : 1;
+const notificationStartPage = nextNotificationPage;
 let lastNotificationsError = previous.lastNotificationsError || null;
 // The listing happens before the search so a failure falls back to search in
 // the same run instead of the next one. Both tools are needed: list to find
@@ -514,7 +515,12 @@ let notificationThreads = null;
     reportFailure("list notifications", err);
   }
 }
-const searchFallback = notificationThreads === null;
+// An empty later page only means the rotating window reached the end.
+// Wait for the next pass to confirm that the inbox itself is empty.
+const emptyNotificationFallback = SEARCH_ON_EMPTY_NOTIFICATIONS && notificationStartPage === 1 &&
+  notificationThreads !== null && notificationThreads.length === 0;
+const searchFallback = notificationThreads === null || emptyNotificationFallback;
+if (emptyNotificationFallback) console.log("notification inbox empty; falling back to search");
 
 let assigned = [];
 let reviews = [];

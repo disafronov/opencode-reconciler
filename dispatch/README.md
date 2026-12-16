@@ -134,6 +134,13 @@ Set these optional positive integer overrides in the reconciler environment
 | `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
 | `POLLER_MAX_INVITATION_ACCEPTS` | 3 | Invitation acceptance attempts per pass. |
 
+Optional search fallback: set `POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS=1` to
+run ordinary search polling when a successful notification listing starting
+at page 1 returns zero threads. The default is `0` (disabled). A nonempty
+listing never triggers this fallback, even if all threads are irrelevant;
+an empty later page only resets the cursor. Listing errors still trigger the
+existing search fallback regardless of this setting.
+
 Increasing these limits increases sequential MCP work and can reintroduce
 execution timeouts. A changed notification page size resets the pagination cursor.
 

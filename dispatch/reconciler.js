@@ -71,6 +71,9 @@ function render(value) {
     return value.replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) => {
       const fromEnv = process.env[name];
       if (fromEnv !== undefined && fromEnv !== "") {
+        if (name === "POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS" && !/^[01]$/.test(fromEnv)) {
+          throw new Error(name + " must be 0 or 1");
+        }
         if (["POLLER_NOTIFICATION_PAGE_SIZE", "POLLER_MAX_NOTIFICATION_PAGES", "POLLER_MAX_INVITATION_ACCEPTS"].includes(name)) {
           if (!/^[1-9][0-9]*$/.test(fromEnv) || !Number.isSafeInteger(Number(fromEnv))) {
             throw new Error(name + " must be a positive safe integer");

@@ -438,3 +438,23 @@ test("poller work limits can be overridden in the deployed payload", async () =>
   assert.deepEqual(fixture.calls.filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]), [[1, 2], [2, 2]]);
   assert.equal(fixture.calls.filter(c => c.tool === "accept_invitation").length, 1);
 });
+
+
+test("empty notification search fallback is opt-in and only applies to an empty first page", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const enabled = new AsyncFunction("tools", "args", "state", renderDefaults(raw.action.code.replace("{{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}}", "1")));
+  const fixture = () => ({ notifications: [], dismiss: [], assigned: [item(71)] });
+  const disabled = await poll(fixture(), null);
+  assert.equal(disabled.state.pending.length, 0);
+  const empty = await enabled(toolsFor(fixture()), null, null);
+  assert.equal(empty.state.pending[0].key, "o/r#71");
+  const nonempty = fixture();
+  nonempty.notifications = [[{ id: "noise", unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }]];
+  assert.equal((await enabled(toolsFor(nonempty), null, null)).state.pending.length, 0);
+  const later = await enabled(toolsFor(fixture()), null, { notifications: { page: 2, pageSize: 3 } });
+  assert.equal(later.state.pending.length, 0);
+  assert.equal(later.state.notifications.page, 1);
+  const failed = fixture();
+  failed.notificationsError = "listing failed";
+  assert.equal((await poll(failed, null)).state.pending[0].key, "o/r#71");
+});
