@@ -193,6 +193,12 @@ function mcpJson(result) {
   }
 }
 
+// A mutation that answers 204 No Content resolves with an empty result: that
+// is success. An MCP error envelope is not, even though the call resolved.
+function checkToolSuccess(result) {
+  mcpPayload(result);
+}
+
 // A short bounded rendering for error messages (never the whole body).
 function describeResult(result) {
   let text;
@@ -343,21 +349,6 @@ function trimMapTo(object, cap, ageOf) {
   while (Object.keys(object).length > 0 && jsonBytes(object) > cap) dropOldest(object, ageOf);
 }
 
-// Invitations with a live retry record keep their attempts and backoff across
-// runs: forgetting one would reset its backoff and retry an invitation that is
-// deliberately waiting. Only settled (accepted/gone) records are forgotten -
-// a still-listed one is merely re-listed, and an unknown one stays visible.
-function settledInvitation(entry) {
-  return Boolean(entry && (entry.state === "accepted" || entry.state === "gone"));
-}
-function dropInvitation(invitations) {
-  if (!invitations || typeof invitations !== "object") return false;
-  const settled = Object.keys(invitations).find((key) => settledInvitation(invitations[key]));
-  if (!settled) return false;
-  delete invitations[settled];
-  return true;
-}
-
 // Keep every section inside its own cap even when the whole value fits; the
 // caps are the first line of defence, fitOutput is the guarantee.
 function trimCappedSections(state) {
@@ -394,7 +385,6 @@ function fitOutput(state) {
   const array = (value) => Array.isArray(value) ? value : [];
   state.seen = object(state.seen);
   state.reviewEpoch = object(state.reviewEpoch);
-  state.invitations = object(state.invitations);
   state.reported = object(state.reported);
   state.pendingReports = array(state.pendingReports);
   state.discovered = array(state.discovered);
@@ -416,7 +406,6 @@ function fitOutput(state) {
     }
     if (dropOldest(state.notifications.seen, (stamp) => stamp)) return true;
     if (dropOldest(state.reported, (at) => at)) return true;
-    if (dropInvitation(state.invitations)) return true;
     // Only v3 entries read the shared policy; a v2 entry carries its own.
     if ((state.policy || state.policies) && !array(state.pending).some((entry) => entry && entry.contractVersion === 3)) {
       delete state.policy;
@@ -603,163 +592,6 @@ async function hasRecentMention(item, sinceIso) {
   return events.some((event) => event.at >= sinceIso && event.by && event.by !== BOT_LOGIN && mention.test(event.body));
 }
 
-// ---- repository invitations ----------------------------------------------
-// Invitations are accepted through the optional github-extra MCP backend
-// (the two invitation tools of the GitHub invitations OpenAPI subset). When
-// that backend is not deployed, or a call fails, the phase is skipped and the
-// normal polling is untouched.
-//
-// The policy is data: an invitation is accepted only when its inviter or its
-// repository owner is trusted. Everything else stays pending for a human.
-const INVITATION_POLICY = {
-  inviters: ["disafronov"],
-  owners: ["disafronov"]
-};
-// The GET endpoint pages; ask for the maximum and cap the loop so a broken
-// pagination can never spin forever.
-const INVITATION_PAGE_SIZE = 100;
-const MAX_INVITATION_PAGES = 5;
-const MAX_INVITATION_ACCEPTS = {{POLLER_MAX_INVITATION_ACCEPTS:3}};
-// A failing acceptance backs off across runs, with a cap so it always retries
-// eventually: transient failures are never abandoned permanently.
-const INVITATION_BACKOFF_BASE_MS = 5 * 60 * 1000;
-const INVITATION_BACKOFF_MAX_MS = 6 * 60 * 60 * 1000;
-const INVITATION_MAX_EXPONENT = 10;
-
-// The backend answers with the GitHub JSON array (as an MCP text block or as
-// structured content). Any other shape is an error, not an empty list.
-function invitationItems(result) {
-  const value = mcpJson(result);
-  if (Array.isArray(value)) return value;
-  if (value && Array.isArray(value.items)) return value.items;
-  throw new Error("unexpected invitation response: " + describeResult(result));
-}
-
-// The acceptance answers 204 No Content: an empty result is success, an MCP
-// error envelope is not.
-function checkToolSuccess(result) {
-  mcpPayload(result);
-}
-
-function trustedLogin(list, login) {
-  const value = String(login || "").toLowerCase();
-  return !!value && list.some((candidate) => String(candidate).toLowerCase() === value);
-}
-
-// Accept trusted invitations deterministically: the complete pending list is
-// read first, deduplicated and accepted in id order, so a mutation never
-// changes what the same run would list afterwards. Never throws.
-async function acceptInvitations(previous) {
-  const tracked = previous.invitations && typeof previous.invitations === "object" ? previous.invitations : {};
-  const outcome = { invitations: tracked, invitationsError: previous.invitationsError || null };
-  // The backend is optional: a missing tool throws inside the try below and
-  // skips the phase (the platform forbids inspecting the tools object).
-  let listed = [];
-  try {
-    for (let page = 1; page <= MAX_INVITATION_PAGES; page += 1) {
-      if (!hasBudget()) {
-        // An incomplete snapshot is never acted on: keep the previous
-        // tracking and retry the listing on the next run.
-        runIncomplete = true;
-        return outcome;
-      }
-      const pageItems = invitationItems(
-        await tools["github-extra"].github_user_repository_invitations({ page, per_page: INVITATION_PAGE_SIZE })
-      );
-      listed.push(...pageItems);
-      // A short page is the last one.
-      if (pageItems.length < INVITATION_PAGE_SIZE) break;
-    }
-  } catch (err) {
-    // Keep the previous tracking; the next run retries.
-    outcome.invitationsError = String(err && err.message ? err.message : err);
-    reportFailure("list invitations", err);
-    return outcome;
-  }
-  outcome.invitationsError = null;
-
-  // Snapshot complete: the same invitation can be listed on several pages.
-  const byId = {};
-  for (const invitation of listed) {
-    if (invitation && invitation.id !== undefined && invitation.id !== null) {
-      byId[String(invitation.id)] = invitation;
-    }
-  }
-  const next = {};
-  const ids = Object.keys(byId).sort((a, b) => Number(a) - Number(b) || a.localeCompare(b));
-  let acceptedThisPass = 0;
-  for (const id of ids) {
-    const before = tracked[id];
-    // Accepted or gone: wait until it leaves the listing, then forget it.
-    if (before && (before.state === "accepted" || before.state === "gone")) {
-      next[id] = before;
-      continue;
-    }
-    const inviter = byId[id].inviter && byId[id].inviter.login;
-    const owner = byId[id].repository && byId[id].repository.owner && byId[id].repository.owner.login;
-    if (!trustedLogin(INVITATION_POLICY.inviters, inviter) && !trustedLogin(INVITATION_POLICY.owners, owner)) {
-      // Unknown inviter/owner: left pending for a human.
-      next[id] = before || { attempts: 0 };
-      continue;
-    }
-    const attempts = (before && before.attempts) || 0;
-    if (!/^\d+$/.test(id)) {
-      // An id that is not a number can never be accepted; keep it visible.
-      next[id] = before || { attempts: 0, lastError: "invalid invitation id" };
-      continue;
-    }
-    // Exponential backoff across runs, capped: after a burst of failures the
-    // invitation is retried later instead of being abandoned forever.
-    if (before && before.nextAttemptAt && Date.parse(before.nextAttemptAt) > Date.now()) {
-      next[id] = before;
-      continue;
-    }
-    // Out of budget: carry the invitation untouched into the next run.
-    if (!hasBudget()) {
-      runIncomplete = true;
-      next[id] = before || { attempts: 0 };
-      continue;
-    }
-    if (acceptedThisPass >= MAX_INVITATION_ACCEPTS) {
-      next[id] = before || { attempts: 0 };
-      continue;
-    }
-    acceptedThisPass += 1;
-    try {
-      // HTTP 204: the invitation is accepted and the repository is already
-      // usable by Git and the official MCP. An MCP error envelope is not a
-      // success even though the tool call resolved.
-      checkToolSuccess(await tools["github-extra"].github_user_repository_invitations_invitation_id({ invitation_id: Number(id) }));
-      next[id] = { attempts: attempts + 1, state: "accepted", at: new Date().toISOString() };
-      console.log("invitation accepted " + id);
-    } catch (err) {
-      const message = String(err && err.message ? err.message : err);
-      console.error("invitation " + id + " failed: " + message);
-      // The item is retried with backoff, so a single failure is normal; a
-      // repeated one is reported once per message.
-      if (attempts + 1 >= 3 && !/404|not found|already accepted|expired/i.test(message)) {
-        reportFailure("accept invitation " + id, message);
-      }
-      if (/404|not found|already accepted|expired/i.test(message)) {
-        // Expired, revoked or accepted elsewhere: never retried.
-        next[id] = { attempts: attempts + 1, state: "gone", lastError: clip(message, 300) };
-      } else {
-        const delay = Math.min(
-          INVITATION_BACKOFF_MAX_MS,
-          INVITATION_BACKOFF_BASE_MS * Math.pow(2, Math.min(attempts, INVITATION_MAX_EXPONENT))
-        );
-        next[id] = {
-          attempts: attempts + 1,
-          lastError: clip(message, 300),
-          nextAttemptAt: new Date(Date.now() + delay).toISOString()
-        };
-      }
-    }
-  }
-  outcome.invitations = next;
-  return outcome;
-}
-
 const fields = ["number", "title", "html_url", "updated_at", "comments", "repository_url", "pull_request", "user"];
 const assignedQuery = "assignee:@me is:open -author:" + BOT_LOGIN;
 const reviewQuery = "review-requested:@me is:open -author:" + BOT_LOGIN;
@@ -790,6 +622,14 @@ const previousPolicies = {
 };
 if (previousPolicyText) previousPolicies[previousPolicyId] = previousPolicyText;
 const previous = { ...previousState, pending: (previousState.pending || []).map((entry) => versionEntry(entry, previousPolicyId)) };
+// Repository invitations are reconciled by the standalone
+// github-invitations-reconciler. A state persisted by an earlier deployment
+// still carries the poller's invitation tracking and its last error; drop
+// those obsolete fields once, keeping every other section - the queue, the
+// seen/discovery caches, the notification state, the policy versions and the
+// failure reports - untouched, so no fingerprint or pending work changes.
+delete previous.invitations;
+delete previous.invitationsError;
 
 // The policy texts a v3 queue still needs: the current one is state.policy,
 // older versions are kept per referenced entry until that entry leaves the
@@ -803,11 +643,6 @@ function policyState(pending) {
   }
   return policies;
 }
-
-// Invitations are an independent phase: run them before the search so an
-// early search failure can never skip them, and carry their outcome into the
-// error return below.
-const invitationOutcome = await acceptInvitations(previous);
 
 // Notifications are the primary trigger: they natively carry mentions,
 // assignments and review requests. The search channel is only a fallback -
@@ -1084,7 +919,7 @@ try {
 
 if (error) {
   console.error("poller error: " + error);
-  // Keep every other field (queue, invitation tracking, notification acks):
+  // Keep every other field (queue, notification acks, discovery state):
   // the automation state is replaced by the returned object.
   const report = takeReport(previous);
   const failed = {
@@ -1093,8 +928,6 @@ if (error) {
     // appends the version each entry was queued under.
     policy: GITHUB_INSTRUCTIONS,
     policies: policyState(previous.pending),
-    invitations: invitationOutcome.invitations,
-    invitationsError: invitationOutcome.invitationsError ? clip(invitationOutcome.invitationsError, 400) : null,
     lastError: clip(error, 400),
     reported: report.reported,
     pendingReports: report.pendingReports
@@ -1605,8 +1438,6 @@ return fitOutput({
   // candidates it found but could not process yet.
   searchCursor: nextSearchCursor,
   discovered,
-  invitations: invitationOutcome.invitations,
-  invitationsError: invitationOutcome.invitationsError ? clip(invitationOutcome.invitationsError, 400) : null,
   notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
   lastNotificationsError: lastNotificationsError ? clip(lastNotificationsError, 400) : null,
   reported: report.reported,
