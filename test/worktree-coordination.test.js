@@ -28,6 +28,32 @@ function run(box) {
   return h.run(box, RUNNER);
 }
 
+// Queue one dispatchable item: the runner provisions its worktree before
+// starting the session. The repository is the sandbox one, so the clone step
+// is skipped and only the worktree branch is exercised.
+function queueItem(box, number) {
+  h.setControl(box, {
+    sessions: { "": { data: [h.systemSession()] } },
+    automations: {
+      data: [{
+        name: "poller-github",
+        state: {
+          pending: [{
+            key: "acme/demo#" + number,
+            number,
+            stamp: "2026-12-14T08:00:00.000Z",
+            title: "acme/demo#" + number + ": disable IPv6 by default",
+            text: "Disable IPv6 by default.",
+            dispatch: true,
+            repo: "acme/demo",
+            directory: box.repo
+          }]
+        }
+      }]
+    }
+  });
+}
+
 // --- inventory -----------------------------------------------------------
 
 test("runner keeps a worktree owned by a session", (t) => {
@@ -256,4 +282,43 @@ test("runner never force-removes a worktree", (t) => {
   const removals = calls.filter((call) => call.includes("worktree remove"));
   assert.equal(removals.length, 1, "the clean orphan is removed");
   assert.equal(removals[0].includes("--force"), false, "removal must not force");
+});
+
+// --- provisioning --------------------------------------------------------
+
+test("runner provisions a worktree from the remote default branch", (t) => {
+  const box = h.sandbox(t);
+  // Not every repository defaults to main: origin/HEAD records the real one.
+  h.git(box.repo, ["branch", "-m", "main", "master"]);
+  h.git(box.repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  h.git(box.repo, ["update-ref", "-d", "refs/remotes/origin/main"]);
+  h.git(box.repo, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"]);
+  const head = h.git(box.repo, ["rev-parse", "HEAD"]).trim();
+  queueItem(box, 7);
+
+  const out = run(box);
+
+  const worktree = path.join(box.worktrees, "acme-demo-issue7");
+  assert.ok(fs.existsSync(worktree), "the worktree is provisioned");
+  assert.equal(h.git(worktree, ["rev-parse", "HEAD"]).trim(), head, "the ticket branch starts at the default branch");
+  assert.doesNotMatch(out, /worktree failed/);
+});
+
+test("runner falls back to the checked-out branch's upstream without origin/HEAD", (t) => {
+  const box = h.sandbox(t);
+  // No origin/HEAD and no origin/main: the branch upstream is the next anchor.
+  h.git(box.repo, ["remote", "add", "origin", box.repo]);
+  h.git(box.repo, ["update-ref", "-d", "refs/remotes/origin/main"]);
+  h.git(box.repo, ["branch", "-m", "main", "develop"]);
+  h.git(box.repo, ["update-ref", "refs/remotes/origin/develop", "HEAD"]);
+  h.git(box.repo, ["config", "branch.develop.remote", "origin"]);
+  h.git(box.repo, ["config", "branch.develop.merge", "refs/heads/develop"]);
+  const head = h.git(box.repo, ["rev-parse", "HEAD"]).trim();
+  queueItem(box, 8);
+
+  run(box);
+
+  const worktree = path.join(box.worktrees, "acme-demo-issue8");
+  assert.ok(fs.existsSync(worktree), "the worktree is provisioned");
+  assert.equal(h.git(worktree, ["rev-parse", "HEAD"]).trim(), head, "the ticket branch starts at the upstream");
 });
