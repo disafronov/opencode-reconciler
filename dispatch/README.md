@@ -176,9 +176,11 @@ but it never corrupts state, and short reads keep progressing.
 Pollers own external-system event interpretation, assignment policy, task
 context, and source-specific reporting. GitHub policy (including PR closing
 keywords) lives in `poller/github/instructions.txt`. Runner owns generic execution
-and isolation; its final-response contract lives in `runner/instructions.txt`.
-The two texts are embedded at build time. Successful, verified completion
-returns only `[DISPATCH:COMPLETED]`, which Nudger already recognizes.
+and isolation; its execution instructions live in `runner/instructions.txt`.
+The two texts are embedded at build time. The initial work prompt does not
+request a completion marker. Only Nudger's separate verification prompt
+requests `[DISPATCH:COMPLETED]` after the agent checks the current assignment
+and actual results.
 
 Queue contract v2 adds `contractVersion: 2` and `ticketType: "issue" | "pr"`.
 The existing key, stamp, event, repo, number, directory, title and text remain.

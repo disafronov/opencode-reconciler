@@ -149,7 +149,7 @@ test("runner creates a session with an explicit ID in a dedicated worktree and d
   assert.ok(info.location.directory.startsWith(path.join(box.root, "worktrees") + path.sep), "the session starts in a managed worktree");
   assert.notEqual(info.location.directory, repo, "never in the shared checkout");
   await waitFor(async () => (await userTexts(server, id)).some(
-    (text) => text.includes(entry.text) && text.includes("Execution contract:") && text.includes("[DISPATCH:COMPLETED]")
+    (text) => text.includes(entry.text) && text.includes("Execution contract:") && !text.includes("[DISPATCH:COMPLETED]")
   ), "the v2 prompt to be delivered");
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
 });
