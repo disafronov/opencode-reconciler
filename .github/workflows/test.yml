@@ -6,10 +6,6 @@ name: Test
     branches:
       - main
       - rc
-  push:
-    branches:
-      - main
-      - rc
 
 env:
   # The integration suite runs against this exact OpenCode release.
