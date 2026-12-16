@@ -86,7 +86,7 @@ is retried instead of being marked as reported.
 | File | Purpose |
 |---|---|
 | `reconciler.js` | One reconciliation pass (supports `--dry-run`). |
-| `poller-github.automation.json` | GitHub work poller: turns activity into the queue; accepts trusted invitations and processes notifications when those backends are available. |
+| `poller-github.automation.json` | GitHub work poller: turns activity into the queue and processes notifications when that backend is available. |
 | `runner.automation.json` | Queue delivery, session and worktree lifecycle. |
 | `nudger.automation.json` | Detects and nudges potentially unfinished sessions. |
 
@@ -101,15 +101,12 @@ event that caused it (identity and author) and an explicit dispatch intent.
 The runner never re-classifies a queued entry with the newer mutable `seen`
 cache - a newer bot event must not acknowledge older human work.
 
-The poller also accepts repository invitations from trusted actors through the
-optional `github-extra` backend and resolves actionable notifications through
-the same queue when the GitHub MCP exposes the notification tools. Both phases
-are optional: without those tools it falls back to search polling, unknown
-invitations stay pending, and a notification is marked read only after the run
-that queued its work persisted its state and only when the listing shows no
-newer activity in that thread. Failed invitation acceptances back off across
-runs (capped, never abandoned), and the notification window rotates so
-persistent unread noise cannot starve later threads. Tool results are
+The poller resolves actionable notifications through the same queue when the
+GitHub MCP exposes the notification tools. The phase is optional: without those
+tools it falls back to search polling, and a notification is marked read only
+after the run that queued its work persisted its state and only when the
+listing shows no newer activity in that thread. The notification window rotates
+so persistent unread noise cannot starve later threads. Tool results are
 validated: the unwrapped payload and the raw MCP result are both understood,
 and an `isError` envelope is an error, never an empty list or a success. Work
 queued from a notification alone stays in the queue for a bounded time (7 days)
@@ -137,7 +134,6 @@ Set these optional positive integer overrides in the reconciler environment
 |---|---:|---|
 | `POLLER_NOTIFICATION_PAGE_SIZE` | 3 | Threads requested per notification page. |
 | `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
-| `POLLER_MAX_INVITATION_ACCEPTS` | 3 | Invitation acceptance attempts per pass. |
 | `POLLER_RUN_BUDGET_MS` | 15000 | Soft run budget in milliseconds (max 25000; the runtime hard-caps a pass at 30 seconds). |
 
 Optional search fallback: set `POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS=1` to
@@ -308,8 +304,7 @@ make test
 exactly what is deployed.
 
 The GitHub poller registers its core tools by default. Set
-`DISPATCH_GITHUB_INVITATIONS=1` when OpenCode exposes the `github-extra`
-invitation tools. Set `DISPATCH_GITHUB_NOTIFICATIONS=1` when the GitHub MCP
-server exposes both `list_notifications` and `dismiss_notification`. Set these
-flags in the Compose project environment and recreate the reconciler. OpenCode
+`DISPATCH_GITHUB_NOTIFICATIONS=1` when the GitHub MCP
+server exposes both `list_notifications` and `dismiss_notification`. Set this
+flag in the Compose project environment and recreate the reconciler. OpenCode
 validates all referenced tools when it registers an automation.

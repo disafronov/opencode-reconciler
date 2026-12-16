@@ -155,10 +155,6 @@ function pollerTools(overrides = {}) {
         list_notifications: async () => [],
         issue_read: ok,
         pull_request_read: ok
-      },
-      "github-extra": {
-        github_user_repository_invitations: async () => [],
-        github_user_repository_invitations_invitation_id: async () => ({})
       }
     },
     overrides
@@ -678,22 +674,6 @@ test("poller reports a formerly log-only notification listing failure", async ()
 
   const second = await runPoller(tools, first.result.state);
   assert.equal(second.result.send, undefined, "the same failure is not reported twice");
-});
-
-test("poller reports an invitation listing failure", async () => {
-  const tools = pollerTools({
-    "github-extra": {
-      github_user_repository_invitations: async () => {
-        throw new Error("invitations boom");
-      },
-      github_user_repository_invitations_invitation_id: async () => ({})
-    }
-  });
-
-  const { result } = await runPoller(tools, null);
-  assert.ok(result.send);
-  assert.match(result.send.prompt, /list invitations/);
-  assert.match(result.send.prompt, /invitations boom/);
 });
 
 test("poller sends one notification per distinct failure across runs", async () => {

@@ -35,9 +35,8 @@ identity, failure reporting, queue and delivery guarantees.
 | `lib/` | Shared automation helpers (logging, API, ledger). |
 | `build-payload.js` | Generates the payloads in `dispatch/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |
-| `test/` | Regression tests for the payloads, the reconciler and github-extra. |
+| `test/` | Regression tests for the payloads and the reconciler. |
 | `test/integration/` | Black-box tests against a real OpenCode server and CLI (see its [README](test/integration/README.md)). |
-| `github-extra/` | Generator and OpenAPI subset of the optional invitations MCP backend. |
 
 ## Build and test
 
