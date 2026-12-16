@@ -538,7 +538,8 @@ test("runner delivers to a verified existing legacy worktree", (t) => {
   const result=run(box,fixture(box,{sessions:[systemSession(),{id:workerId(entry),title:entry.title,location:{directory},time:{updated:Date.now()}}]}));
   assert.equal(workPrompts(result).length,1);
   assert.equal(workPosts(result).filter(p=>p.endpoint==="/api/session").length,0);
-  assert.doesNotMatch(workPrompts(result)[0].payload.text,/\[DISPATCH:COMPLETED\]/);
+  assert.ok(workPrompts(result)[0].payload.text.includes("Never emit [DISPATCH:COMPLETED] on your own."));
+  assert.ok(workPrompts(result)[0].payload.text.includes("Only emit it in direct response to an explicit completion-verification request from Nudger"));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
 });
 
