@@ -47,6 +47,14 @@ else if (method === "get" && endpoint.startsWith("/api/session/")) {
   if (!response) { process.stderr.write("HTTP 404 Not Found\\n"); process.exit(1); }
 }
 else if (method === "post" && endpoint === "/api/session") response = { id: payload.id, location: payload.location };
+else if (method === "post" && /^\\/api\\/session\\/[^/]+\\/move$/.test(endpoint)) {
+  const id = endpoint.split("/")[3];
+  const target = (fixture.sessions || []).find(s => s.id === id);
+  if (!target) { process.stderr.write("HTTP 404 Not Found\\n"); process.exit(1); }
+  target.location = { directory: payload.directory };
+  fs.writeFileSync(process.env.FAKE_OPENCODE_FIXTURE, JSON.stringify(fixture));
+  response = {};
+}
 else if (method === "post" && endpoint.indexOf("/api/session/") === 0 && endpoint.endsWith("/prompt")) {
   if (fixture.failPrompt) {
     process.stderr.write("prompt failed\\n");
@@ -378,14 +386,71 @@ test("a stale finished ticket session is removed, a recent one is kept", (t) => 
 });
 
 
-test("runner fails closed on an existing session in the shared checkout", (t) => {
+test("runner moves an inactive session from the shared checkout into a dedicated worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
   const result = run(box, fixture(box,{sessions:[systemSession(),{id:workerId(entry),title:entry.title,location:{directory:box.work},time:{updated:Date.now()}}]}));
-  assert.equal(workPrompts(result).length,0);
-  assert.equal(result.ledgerText,null);
-  assert.ok(prompts(result).some(p=>/not a dedicated managed worktree/.test(p.payload.text)));
+  assert.equal(result.status, 0, result.stderr);
+  const moves = posts(result).filter((call) => call.endpoint.endsWith("/move"));
+  assert.equal(moves.length, 1, "the inactive session is relocated");
+  assert.ok(moves[0].payload.directory.startsWith(box.worktrees + "/dispatch-issue-28-"));
+  assert.equal(workPrompts(result).length, 1, "the recovered session receives its work");
+  assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
+});
+
+test("runner never moves an active session out of the shared checkout", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry = item(box);
+  const id = workerId(entry);
+  const result = run(box, fixture(box,{
+    active: { [id]: true },
+    sessions: [systemSession(), { id, title: entry.title, location: { directory: box.work }, time: { updated: Date.now() } }]
+  }));
+  assert.equal(posts(result).filter((call) => call.endpoint.endsWith("/move")).length, 0);
+  assert.equal(workPrompts(result).length, 0);
+  assert.equal(result.ledgerText, null);
+});
+
+test("runner adopts an orphan legacy worktree that holds unfinished work", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
+  fs.writeFileSync(path.join(legacy, "unfinished.txt"), "wip\n");
+  const result = run(box, fixture(box));
+  assert.equal(result.status, 0, result.stderr);
+  const creates = posts(result).filter((call) => call.endpoint === "/api/session");
+  assert.equal(creates.length, 1);
+  assert.equal(creates[0].payload.location.directory, legacy, "the session continues in the legacy worktree");
+  assert.equal(workPrompts(result).length, 1);
+  assert.ok(fs.existsSync(path.join(legacy, "unfinished.txt")), "unfinished work is preserved");
+});
+
+test("runner removes only a clean, fully pushed orphan legacy worktree", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
+  const result = run(box, fixture(box));
+  assert.equal(result.status, 0, result.stderr);
+  const creates = posts(result).filter((call) => call.endpoint === "/api/session");
+  assert.equal(creates.length, 1);
+  assert.ok(creates[0].payload.location.directory.startsWith(box.worktrees + "/dispatch-issue-28-"));
+  assert.equal(fs.existsSync(legacy), false, "the clean, pushed legacy worktree is gone");
+});
+
+test("runner never adopts a legacy worktree owned by another session", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
+  const other = { id: "ses_other", title: "other", location: { directory: legacy }, time: { updated: Date.now() } };
+  const result = run(box, fixture(box, { sessions: [systemSession(), other] }));
+  assert.equal(workPrompts(result).length, 0);
+  assert.equal(result.ledgerText, null);
+  assert.ok(prompts(result).some((call) => /owned by another session/.test(call.payload.text)));
 });
 
 test("runner delivers to a verified existing legacy worktree", (t) => {

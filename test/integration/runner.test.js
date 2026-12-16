@@ -1,0 +1,202 @@
+// Black-box integration tests for the Runner automation against a real
+// OpenCode server and CLI. Only the external model provider is mocked.
+"use strict";
+
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+
+const {
+  createSession,
+  messages,
+  mockProvider,
+  readLedger,
+  runRunner,
+  sandbox,
+  sessionInfo,
+  startServer,
+  waitFor,
+  writeConfig,
+} = require("./opencode-harness.js");
+
+const REPO = "acme/demo";
+const KEY = REPO + "#1";
+const LEDGER_KEY = "poller-github|" + KEY;
+const STAMP = "2026-12-14T08:00:00.000Z";
+
+// The deterministic worker session ID the Runner derives from the item.
+function workerId(entry, poller = "poller-github") {
+  const service = poller.replace(/^poller-/, "").replace(/[^A-Za-z0-9]+/g, "_");
+  const repo = entry.repo.replace(/[^A-Za-z0-9]+/g, "_");
+  const digest = crypto.createHash("sha1").update([poller, entry.repo, entry.ticketType, entry.number].join("|")).digest("hex").slice(0, 8);
+  return ("ses_" + service + "_" + repo + "_" + entry.ticketType + "_" + entry.number + "_" + digest).toLowerCase();
+}
+
+// A real project checkout in the sandbox workspace, shaped like the
+// deployment (/srv/<host>/<owner>/<repo> -> box.workspace/<host>/<owner>/<repo>).
+function projectRepo(box) {
+  const repo = path.join(box.workspace, "github.com", "acme", "demo");
+  fs.mkdirSync(repo, { recursive: true });
+  fs.writeFileSync(path.join(repo, "README.md"), "demo\n");
+  const git = (args) => require("node:child_process").execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "Runner Test"]);
+  git(["config", "user.email", "runner@example.test"]);
+  git(["add", "."]);
+  git(["commit", "-m", "init"]);
+  git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
+  return repo;
+}
+
+// One queued activity as the GitHub poller emits it under queue contract v2.
+function queuedEntry(box, overrides = {}) {
+  return Object.assign({
+    key: KEY,
+    contractVersion: 2,
+    ticketType: "issue",
+    number: 1,
+    stamp: STAMP,
+    url: "https://github.com/acme/demo/issues/1",
+    title: REPO + "#1: fix it",
+    repo: REPO,
+    kind: "issue assigned",
+    author: "disafronov",
+    event: { at: STAMP, author: "disafronov", source: "comment", id: 10 },
+    dispatch: true,
+    directory: path.join(box.workspace, "github.com", "acme", "demo"),
+    text: "Follow-up: please also handle the failed delivery."
+  }, overrides);
+}
+
+// Seed a poller automation whose state the Runner drains. A code action
+// returns the state literally; replacing it deletes the old automation and
+// mounts a new one with the next state, exactly like a Poller rewriting its
+// queue between passes.
+async function seedPoller(server, box, state) {
+  const seedSession = await createSession(server, { title: "poller state seed" });
+  const mount = async (next) => {
+    const created = await server.call("POST", "/api/experimental/automation", {
+      name: "poller-github",
+      sessionID: seedSession.id,
+      trigger: { type: "every", every: "1 hour" },
+      action: { type: "code", code: "return { state: " + JSON.stringify(next) + " };" }
+    });
+    if (created.status !== 200) throw new Error("automation create failed: " + created.text);
+    const automation = created.json.data;
+    const run = await server.call("POST", "/api/experimental/automation/" + automation.id + "/run");
+    if (run.status !== 200) throw new Error("automation run failed: " + run.text);
+    await waitFor(async () => {
+      const current = await server.call("GET", "/api/experimental/automation/" + automation.id);
+      return JSON.stringify((current.json || {}).data && current.json.data.state) === JSON.stringify(next);
+    }, "the poller state to update");
+    return automation.id;
+  };
+  const first = await mount(state);
+  return async (next) => {
+    await server.call("DELETE", "/api/experimental/automation/" + first);
+    return mount(next);
+  };
+}
+
+// The system session is part of every real session inventory.
+function systemSession(server) {
+  return createSession(server, { id: "ses_system", title: "System Session (DO NOT TOUCH)" });
+}
+
+// Prompt texts delivered to a session, oldest first.
+async function userTexts(server, sessionID) {
+  const list = await messages(server, sessionID);
+  return list.filter((message) => message.type === "user").map((message) => message.text || "");
+}
+
+test("runner creates a session with an explicit ID in a dedicated worktree and delivers the v2 prompt", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await systemSession(server);
+  const repo = projectRepo(box);
+  const entry = queuedEntry(box);
+  await seedPoller(server, box, { pending: [entry] });
+
+  runRunner(box, server);
+
+  const id = workerId(entry);
+  const info = await sessionInfo(server, id);
+  assert.ok(info.location.directory.startsWith(path.join(box.root, "worktrees") + path.sep), "the session starts in a managed worktree");
+  assert.notEqual(info.location.directory, repo, "never in the shared checkout");
+  await waitFor(async () => (await userTexts(server, id)).some(
+    (text) => text.includes(entry.text) && text.includes("Execution contract:") && text.includes("[DISPATCH:COMPLETED]")
+  ), "the v2 prompt to be delivered");
+  assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
+});
+
+test("runner reuses an existing valid legacy worktree instead of creating a session", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await systemSession(server);
+  const repo = projectRepo(box);
+  const entry = queuedEntry(box);
+  const worktree = path.join(box.root, "worktrees", "legacy-issue1");
+  require("node:child_process").execFileSync("git", ["-C", repo, "worktree", "add", "-b", "issue-1", worktree, "origin/main"]);
+  const id = workerId(entry);
+  await createSession(server, { id, title: entry.title, location: { directory: worktree } });
+  await seedPoller(server, box, { pending: [entry] });
+
+  runRunner(box, server);
+
+  const listed = (await server.call("GET", "/api/session?limit=100")).json.data;
+  assert.equal(listed.filter((session) => session.location.directory === worktree).length, 1, "no duplicate session is created");
+  assert.ok((await userTexts(server, id)).some((text) => text.includes(entry.text)), "the existing session receives its work");
+  assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
+});
+
+test("runner leaves a v1 queue entry pending until the producer migrates it", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await systemSession(server);
+  projectRepo(box);
+  const migrated = queuedEntry(box);
+  const legacy = { ...migrated, text: "old mixed policy" };
+  delete legacy.contractVersion;
+  delete legacy.ticketType;
+  const update = await seedPoller(server, box, { pending: [legacy] });
+
+  const first = runRunner(box, server);
+  assert.match(first, /waiting for producer queue contract v2/);
+  assert.equal(readLedger(box, "runner.json"), null, "nothing is acknowledged");
+  assert.equal((await server.call("GET", "/api/session/" + workerId(migrated))).status, 404, "no worker session is started");
+
+  // The poller migrates its own queue: same identity and stamp, v2 contract.
+  await update({ pending: [migrated] });
+  runRunner(box, server);
+
+  assert.ok((await userTexts(server, workerId(migrated))).some((text) => text.includes(migrated.text)));
+  assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], migrated.stamp);
+});
+
+test("runner moves an inactive session from the shared checkout into a worktree before delivering", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await systemSession(server);
+  const repo = projectRepo(box);
+  const entry = queuedEntry(box);
+  const id = workerId(entry);
+  await createSession(server, { id, title: entry.title, location: { directory: repo } });
+  await seedPoller(server, box, { pending: [entry] });
+
+  runRunner(box, server);
+
+  const info = await sessionInfo(server, id);
+  assert.ok(info.location.directory.startsWith(path.join(box.root, "worktrees") + path.sep), "the session is relocated");
+  assert.ok((await userTexts(server, id)).some((text) => text.includes(entry.text)), "the recovered session receives its work");
+  assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
+});

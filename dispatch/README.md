@@ -189,11 +189,15 @@ Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the
 repository, managed roots and complete session inventory before delivery.
 An existing session keeps its verified legacy worktree. New worktrees use a
-source-scoped branch and directory derived from session identity. A retained
-legacy orphan is reported for reconciliation instead of silently starting
-duplicate work; a failed checkout/worktree validation never falls back to the
-shared checkout or acknowledges the activity. Failures are reported to the
-system session; pending work remains retryable.
+source-scoped branch and directory derived from session identity. An existing
+session whose directory is not a dedicated worktree is recovered by moving it
+into one; an active session is never moved and recovers after it idles. A
+legacy worktree without its session is never discarded blindly: unfinished
+work (dirty, unpushed or with live processes) is adopted by the new session,
+and only a provably clean, fully pushed worktree is removed. The old directory
+is always left untouched, and a failed checkout/worktree validation never
+falls back to the shared checkout or acknowledges the activity. Failures are
+reported to the system session; pending work remains retryable.
 
 ## Updating a poller
 

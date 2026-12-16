@@ -30,6 +30,7 @@ unchanged.
 |---|---|
 | `opencode-harness.js` | Reusable sandbox: isolated `HOME` and XDG roots, a real server handle (start/stop/crash/restart), an OpenAI-compatible mock provider, API and CLI helpers. |
 | `nudger.test.js` | Nudger scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, interruption, crash/restart, failed execution, ambiguous admission, pagination and the SSE log contract. |
+| `runner.test.js` | Runner scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
 
 Design decisions:
 

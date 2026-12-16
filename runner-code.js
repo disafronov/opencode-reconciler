@@ -29,7 +29,8 @@ const POLLER_PREFIX = "poller-";
 // The operations console session; it is never cleaned or treated as a worker.
 const SYSTEM_SESSION = "{{SYSTEM_SESSION_ID:ses_system}}";
 // The workspace root: sessions only ever start in a subdirectory of it.
-const WORKSPACE_ROOT = "/srv";
+// Parameterized so the integration suite can point the runner at a sandbox.
+const WORKSPACE_ROOT = "{{DISPATCH_WORKSPACE_ROOT:/srv}}";
 // Durable state (ledger and lock). Overridable so the runner can be tested
 // without touching the real home directory.
 const STATE_DIR = "{{DISPATCH_STATE_DIR:/home/node/.local/state}}";
@@ -588,9 +589,22 @@ function provisionWorktree(repo, entry, sessionID) {
   const worktree = path.join(WORKTREE_ROOT, branch);
   fs.mkdirSync(WORKTREE_ROOT, { recursive: true });
   if (!fs.existsSync(worktree)) {
-    // Do not discard unfinished legacy work after a session was removed.
+    // A legacy worktree without its session holds work from an older dispatch.
+    // It is never discarded blindly: unfinished work is adopted by the new
+    // session, and only a provably clean, fully pushed worktree is removed.
     const legacy = path.join(WORKTREE_ROOT, entry.repo.replace("/", "-") + "-issue" + entry.number);
-    if (fs.existsSync(legacy)) throw new Error("legacy worktree needs ownership reconciliation: " + legacy);
+    if (fs.existsSync(legacy)) {
+      // Validate before touching it: a worktree of another repository or one
+      // owned by another session is a precise blocker, not adoption material.
+      validateWorktree(repo, legacy, sessionID);
+      const reason = keepReason(legacy);
+      if (reason) {
+        log("adopting legacy worktree (" + reason + "): " + legacy);
+        return validateWorktree(repo, legacy, sessionID);
+      }
+      execFileSync("git", ["-C", repo, "worktree", "remove", legacy], { encoding: "utf8" });
+      log("removed clean legacy worktree: " + legacy);
+    }
     try {
       gitOutput(repo, ["worktree", "add", "-b", branch, worktree, baseRef(repo)]);
     } catch (err) {
@@ -606,6 +620,24 @@ function provisionWorktree(repo, entry, sessionID) {
     }
   }
   return validateWorktree(repo, worktree, sessionID);
+}
+
+// An existing session whose directory is not a dedicated worktree (for
+// example the shared checkout) is recovered by moving it into one. The API
+// move keeps the session and its history; files in the old directory are
+// never deleted. Active sessions are never moved - the caller leaves them
+// pending until they go idle.
+function moveToWorktree(sessionID, repo, entry, from) {
+  const directory = provisionWorktree(repo, entry, sessionID);
+  api("post", "/api/session/" + sessionID + "/move", { directory });
+  const moved = api("get", "/api/session/" + sessionID);
+  const actual = moved && moved.data;
+  if (!actual || actual.id !== sessionID || !actual.location ||
+      normalizeDirectory(actual.location.directory) !== directory) {
+    throw new Error("session move did not land in the expected worktree");
+  }
+  log("moved " + sessionID + " from " + (from || "unknown") + " to " + directory);
+  return directory;
 }
 
 function activeSessions() {
@@ -715,7 +747,20 @@ function pass() {
           throw new Error("existing session is not an open root worker session");
         }
         const repo = projectDirectory(entry, false);
-        validateWorktree(repo, existing.location?.directory, sessionID);
+        try {
+          validateWorktree(repo, existing.location?.directory, sessionID);
+        } catch (err) {
+          // Never move a session that is running; it recovers after it idles.
+          if (Object.prototype.hasOwnProperty.call(active, sessionID)) {
+            log("pending " + entry.title + ": active session " + sessionID + " keeps its worktree");
+            continue;
+          }
+          // Fail-closed recovery instead of an item pending forever: relocate
+          // an inactive session into a dedicated worktree. The old directory
+          // is left untouched, so dirty or unpushed work is never discarded.
+          log("session " + sessionID + " worktree invalid (" + err.message + "); recovering");
+          moveToWorktree(sessionID, repo, entry, existing.location?.directory);
+        }
         if (!deliver(sessionID, entry)) continue;
         log("delivered to " + sessionID + " " + entry.title);
       } else {

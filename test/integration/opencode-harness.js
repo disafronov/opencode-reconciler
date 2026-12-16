@@ -362,6 +362,33 @@ function runNudger(box, server, options = {}) {
   });
 }
 
+// Run the real Runner shell automation, extracted from the generated payload,
+// with its deployment parameters pointed at the sandbox. This is exactly what
+// the OpenCode runtime executes.
+function runRunner(box, server, options = {}) {
+  const command = loadCommand("runner.automation.json");
+  const worktrees = options.worktreeRoot || path.join(box.root, "worktrees");
+  fs.mkdirSync(worktrees, { recursive: true });
+  const rendered = renderParameters(command, {
+    OPENCODE_SERVER: server.base,
+    DISPATCH_STATE_DIR: box.state,
+    DISPATCH_WORKTREE_ROOT: worktrees,
+    DISPATCH_WORKSPACE_ROOT: box.workspace,
+    SYSTEM_SESSION_ID: options.systemSessionID || "ses_system",
+    RUNNER_LOCK_NAME: "opencode-runner-" + path.basename(box.root),
+    WORKTREE_LOCK_NAME: "opencode-worktree-" + path.basename(box.root),
+  })
+    // The payload logs to the container journal (pid 1). In the sandbox that
+    // is this test process, so keep the logs instead of failing on writes.
+    .replaceAll("/proc/1/fd/1", "/proc/self/fd/1")
+    .replaceAll("/proc/1/fd/2", "/proc/self/fd/2");
+  return execFileSync("sh", ["-c", rendered], {
+    cwd: box.workspace,
+    env: box.env,
+    encoding: "utf8",
+  });
+}
+
 // Run the real OpenCode CLI against the sandbox server, as a deployment would.
 function cli(box, server, args) {
   return execFileSync("opencode", ["--server", server.base, ...args], {
@@ -471,6 +498,7 @@ module.exports = {
   recoveryMessages,
   renderParameters,
   runNudger,
+  runRunner,
   sandbox,
   sessionInfo,
   sleep,
