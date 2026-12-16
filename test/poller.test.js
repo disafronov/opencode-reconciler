@@ -91,6 +91,7 @@ function toolsFor(fixture) {
   // without them.
   if (fixture.notifications !== undefined) {
     github.list_notifications = async (request) => {
+      (fixture.calls = fixture.calls || []).push({ tool: "list_notifications", request });
       if (fixture.notificationsError) throw new Error(fixture.notificationsError);
       if (fixture.notificationsEnvelopeError) return mcpError(fixture.notificationsEnvelopeError);
       const pages = fixture.notifications;
@@ -431,12 +432,12 @@ test("poller work limits can be overridden in the deployed payload", async () =>
   const code = renderDefaults(raw.action.code.replace(/\{\{(POLLER_[A-Z_]+):[^}]+\}\}/g, (match, name) => overrides[name] || match));
   const run = new AsyncFunction("tools", "args", "state", code);
   const noise = (id) => ({ id: String(id), unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" });
-  const fixture = { notifications: [[noise(1), noise(2)], [noise(3), noise(4)]], dismiss: [], invitations: [1, 2].map(id => ({ id, inviter: { login: "disafronov" } })) };
+  const fixture = { notifications: [[noise(1), noise(2)], [noise(3), noise(4)]], dismiss: [], invitations: [1, 2].map(id => ({ id, inviter: { login: "disafronov" }, repository: { full_name: "disafronov/r" + id, owner: { login: "disafronov" } } })) };
   const result = await run(toolsFor(fixture), null, { notifications: { page: 9, pageSize: 3 } });
   assert.equal(result.state.notifications.pageSize, 2);
   assert.equal(result.state.notifications.page, 3);
   assert.deepEqual(fixture.calls.filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]), [[1, 2], [2, 2]]);
-  assert.equal(fixture.calls.filter(c => c.tool === "accept_invitation").length, 1);
+  assert.equal((fixture.accepted || []).length, 1);
 });
 
 
