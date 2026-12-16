@@ -1,5 +1,11 @@
-# The image only needs the runtime bundle; keep the build context minimal.
+# Keep the build context minimal: the runtime bundle, plus the sources the
+# payload builder stage generates the automation payloads from.
 *
+!build-payload.js
+!poller-code.js
+!runner-code.js
+!nudger-code.js
+!lib/
+!nudger/
 !dispatch/
 !dispatch/reconciler.js
-!dispatch/*.automation.json

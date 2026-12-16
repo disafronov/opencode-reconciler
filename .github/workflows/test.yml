@@ -37,11 +37,6 @@ jobs:
       - name: Run the test suites
         run: make test
 
-      - name: Check that the payloads are up to date
-        run: |
-          make payload
-          git diff --exit-code
-
   integration:
     name: "Integration"
     runs-on: ubuntu-latest

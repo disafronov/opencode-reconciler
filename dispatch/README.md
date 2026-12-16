@@ -91,7 +91,8 @@ is retried instead of being marked as reported.
 | `nudger.automation.json` | Detects and nudges potentially unfinished sessions. |
 
 The payloads are generated from the sources at the repository root
-(`make payload`); the regression tests live in `test/`.
+(`make payload`); they are build artifacts and are not committed. The
+regression tests live in `test/`.
 
 ## Queue and delivery
 
@@ -203,8 +204,9 @@ reported to the system session; pending work remains retryable.
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source
-(`poller-code.js`, `runner-code.js`, `nudger-code.js` or `lib/`), run
-`make payload` and commit the regenerated JSON. The reconciler picks the
+(`poller-code.js`, `runner-code.js`, `nudger-code.js` or `lib/`) and run
+`make payload` to regenerate them locally. The JSON is never committed; the
+Docker build generates it in a builder stage. The reconciler picks the
 change up on its next pass and reseeds the automation from its live state.
 
 ## Session and worktree lifecycle
