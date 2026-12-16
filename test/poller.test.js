@@ -795,6 +795,8 @@ test("an unchanged item is not deferred by the budget", async () => {
     runPoller(chargeTools(toolsFor(fixture), () => advance(1800)), null, previous)
   );
   assert.notEqual(result.state.lastPoll, previous.lastPoll, "an unchanged item does not mark the run incomplete");
+});
+
 test("GitHub task policy contains closing keywords but no generic execution or worktree instructions", async () => {
   const result=await poll({assigned:[item(81)]},null);
   const entry=result.state.pending[0];
