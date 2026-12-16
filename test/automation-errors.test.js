@@ -420,6 +420,52 @@ test("runner delivers the policy a v3 entry was queued under, not the current on
   );
 });
 
+test("runner accepts a v3 entry whose policy id matches the current policy", async () => {
+  // Produce a real v3 entry and policy with the poller, so the id and the text
+  // are consistent by construction.
+  const github = Object.assign(pollerTools().github, {
+    // No notification backend: the search channel is the fallback that runs.
+    list_notifications: async () => { throw new Error("no notifications backend"); },
+    search_issues: async (request) => request.query.indexOf("assignee") === 0
+      ? { items: [{
+          number: 5,
+          title: "item 5",
+          html_url: "https://github.com/owner/repo/issues/5",
+          repository_url: "https://api.github.com/repos/owner/repo",
+          updated_at: "2026-12-16T10:00:00Z",
+          comments: 0,
+          user: { login: "human" }
+        }] }
+      : { items: [] }
+  });
+  const polled = (await runPoller(pollerTools({ github }), null)).result.state;
+  const entry = polled.pending[0];
+  assert.ok(entry.policyId);
+
+  const { calls } = runPendingRunner((endpoint) => {
+    throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
+  }, { policy: polled.policy, entry });
+  const prompt = calls.find(call => call.method === "post" && String(call.endpoint).endsWith("/prompt") && !call.endpoint.includes("ses_system"));
+  assert.ok(prompt, "the work is delivered");
+  assert.ok(prompt.payload.text.startsWith(entry.text + "\n\n" + polled.policy + "\n\n"));
+});
+
+test("runner refuses a v3 entry with an unknown explicit policy id", () => {
+  const { calls } = runPendingRunner((endpoint) => {
+    throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
+  }, {
+    policy: "a nonempty current policy",
+    entry: { contractVersion: 3, text: "ticket", policyId: "0000000000000000" }
+  });
+
+  assert.equal(
+    calls.some(call => call.method === "post" && String(call.endpoint).endsWith("/prompt") && !call.endpoint.includes("ses_system")),
+    false,
+    "the current policy is not silently substituted"
+  );
+  assert.ok(reportPrompts(calls).some(prompt => /policy version 0000000000000000 is missing/.test(prompt.payload.text)));
+});
+
 test("runner refuses a v3 entry when the poller state carries no policy", () => {
   const { calls } = runPendingRunner((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");

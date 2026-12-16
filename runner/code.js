@@ -687,18 +687,36 @@ function activeSessions() {
   return active;
 }
 
+// The same 64-bit fingerprint the poller uses for policy ids. It is duplicated
+// because the two automations are separate self-contained payloads.
+function fingerprint(text) {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return first.toString(16).padStart(8, "0") + second.toString(16).padStart(8, "0");
+}
+
 // The GitHub policy a v3 entry was queued under. The poller keeps the current
 // text in state.policy and any older version still referenced by queued work in
 // state.policies, so a policy update never rewrites an already queued prompt.
 // An entry written before per-entry ids existed has no id and uses the current
-// policy. A v2 entry carries its policy inside `text` and needs none.
+// policy. An explicit id is never silently replaced by the current policy: it
+// must resolve to exactly that policy version, or the entry stays pending. A
+// v2 entry carries its policy inside `text` and needs none.
 function entryPolicy(entry, state) {
-  if (entry.contractVersion !== 3) return "";
+  if (entry.contractVersion !== 3) return { policy: "" };
+  const current = typeof state.policy === "string" ? state.policy : "";
+  if (!entry.policyId) return { policy: current };
   const policies = state.policies && typeof state.policies === "object" && !Array.isArray(state.policies)
     ? state.policies
     : {};
-  if (entry.policyId && typeof policies[entry.policyId] === "string") return policies[entry.policyId];
-  return typeof state.policy === "string" ? state.policy : "";
+  if (typeof policies[entry.policyId] === "string") return { policy: policies[entry.policyId] };
+  if (current && fingerprint(current) === entry.policyId) return { policy: current };
+  return { policy: "", error: "the policy version " + entry.policyId + " is missing from the poller state" };
 }
 
 // Compose the task prompt: the poller's ticket text, then the source policy
@@ -786,13 +804,15 @@ function pass() {
       reportFailure("validate queued item", "invalid queued task contract", entry.key);
       continue;
     }
-    // A v3 entry relies on the policy kept in the poller state; without it the
-    // delivered prompt would silently lose the GitHub policy.
-    const policy = entryPolicy(entry, state);
-    if (entry.contractVersion === 3 && !policy) {
-      reportFailure("validate queued item", "v3 entry without the poller policy", entry.key);
+    // A v3 entry relies on the policy kept in the poller state; without its
+    // exact version the delivered prompt would silently lose or change the
+    // GitHub policy, so the entry stays pending instead.
+    const resolvedPolicy = entryPolicy(entry, state);
+    if (entry.contractVersion === 3 && !resolvedPolicy.policy) {
+      reportFailure("validate queued item", resolvedPolicy.error || "v3 entry without the poller policy", entry.key);
       continue;
     }
+    const policy = resolvedPolicy.policy;
     const sessionID = sessionIdFor(poller.name, entry);
     if (Object.prototype.hasOwnProperty.call(active, sessionID)) {
       log("pending " + entry.title + ": session " + sessionID + " is active");
