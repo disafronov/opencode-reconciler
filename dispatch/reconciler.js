@@ -28,7 +28,7 @@ const DISPATCH_DIR = process.env.DISPATCH_DIR || __dirname;
 // self-contained default here; the reconciler env file may override any of
 // them, and none of them is required.
 const SYSTEM_SESSION_ID = process.env.SYSTEM_SESSION_ID || "ses_system";
-const SYSTEM_SESSION_TITLE = process.env.SYSTEM_SESSION_TITLE || "System Session (DO NOT TOUCH)";
+const SYSTEM_SESSION_TITLE = process.env.SYSTEM_SESSION_TITLE || "System (DO NOT TOUCH)";
 // The pipeline is carried by the prompt, not by the agent, but the desired
 // state pins the agent so the session is predictable.
 const SYSTEM_SESSION_AGENT = process.env.SYSTEM_SESSION_AGENT || "build";
@@ -71,6 +71,9 @@ function render(value) {
     return value.replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) => {
       const fromEnv = process.env[name];
       if (fromEnv !== undefined && fromEnv !== "") {
+        if (name === "POLLER_GITHUB_MCP_SERVER" && !/^[A-Za-z0-9_.-]+$/.test(fromEnv)) {
+          throw new Error(name + " must be an MCP server name containing only letters, digits, dots, underscores or hyphens");
+        }
         if (name === "POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS" && !/^[01]$/.test(fromEnv)) {
           throw new Error(name + " must be 0 or 1");
         }

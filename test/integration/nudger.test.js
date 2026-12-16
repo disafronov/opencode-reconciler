@@ -36,7 +36,7 @@ function recoveryPromptID(sessionID, taskID, attempt) {
 
 // A system session the Nudger reports failures to.
 async function createSystemSession(server, id = "ses_system") {
-  return createSession(server, { id, title: "System Session (DO NOT TOUCH)" });
+  return createSession(server, { id, title: "System (DO NOT TOUCH)" });
 }
 
 // A dispatcher-owned ticket session with one settled ordinary assignment.

@@ -116,7 +116,7 @@ function sandbox() {
 // The deployment's operations console session; it is part of every real
 // session inventory.
 function systemSession() {
-  return { id: "ses_system", title: "System Session (DO NOT TOUCH)", location: { directory: "/srv" }, time: { updated: 0 } };
+  return { id: "ses_system", title: "System (DO NOT TOUCH)", location: { directory: "/srv" }, time: { updated: 0 } };
 }
 
 // One queued activity, shaped like a poller pending entry. It is

@@ -120,6 +120,16 @@ async function poll(fixture, state) {
   return runPoller(toolsFor(fixture), null, state);
 }
 
+test("the poller uses the configured GitHub MCP server name", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("{{POLLER_GITHUB_MCP_SERVER:github}}", "custom-github"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const fixture = { assigned: [item(1)] };
+  const result = await run({ "custom-github": toolsFor(fixture).github }, null, null);
+  assert.ok(fixture.calls.some((call) => call.tool === "search_issues"));
+  assert.equal(result.state.pending.length, 1);
+});
+
 const HUMAN = { id: 101, created_at: "2026-12-11T10:05:00Z", user: { login: "human" } };
 const BOT_COMMENT = { id: 202, created_at: "2026-12-11T10:10:00Z", user: { login: BOT } };
 

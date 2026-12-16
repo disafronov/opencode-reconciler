@@ -123,7 +123,7 @@ async function seedStoppedPoller(server, state) {
 
 // The system session is part of every real session inventory.
 function systemSession(server) {
-  return createSession(server, { id: "ses_system", title: "System Session (DO NOT TOUCH)" });
+  return createSession(server, { id: "ses_system", title: "System (DO NOT TOUCH)" });
 }
 
 // Prompt texts delivered to a session, oldest first.
