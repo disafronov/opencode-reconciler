@@ -262,7 +262,7 @@ function isLockHeld(name) {
 }
 
 function systemSession() {
-  return { id: "ses_system", title: "System Session (DO NOT TOUCH)", location: { directory: "/srv" }, time: { updated: 0 } };
+  return { id: "ses_system", title: "System (DO NOT TOUCH)", location: { directory: "/srv" }, time: { updated: 0 } };
 }
 
 function ownerSession(directory) {

@@ -19,7 +19,7 @@ native OpenCode automations.
 Each reconciliation pass:
 
 1. Ensures the system session (`ses_system` by default, title
-   `System Session (DO NOT TOUCH)`, agent `build`) exists and converges its
+   `System (DO NOT TOUCH)`, agent `build`) exists and converges its
    title, agent, model and directory to the configured values. A session moved
    to another project is moved back to `SYSTEM_SESSION_DIRECTORY` (`/srv` by
    default) with a `steer` delivery: the move lands on the next safe step
@@ -45,7 +45,7 @@ reconciler environment file (`.reconciler.env`); none of them is required:
 | Variable | Default |
 |---|---|
 | `SYSTEM_SESSION_ID` | `ses_system` |
-| `SYSTEM_SESSION_TITLE` | `System Session (DO NOT TOUCH)` |
+| `SYSTEM_SESSION_TITLE` | `System (DO NOT TOUCH)` |
 | `SYSTEM_SESSION_AGENT` | `build` |
 | `SYSTEM_SESSION_DIRECTORY` | `/srv` |
 
@@ -132,6 +132,7 @@ Set these optional positive integer overrides in the reconciler environment
 
 | Variable | Default | Purpose |
 |---|---:|---|
+| `POLLER_GITHUB_MCP_SERVER` | `github` | Name of the GitHub MCP server used by the poller. |
 | `POLLER_NOTIFICATION_PAGE_SIZE` | 3 | Threads requested per notification page. |
 | `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
 | `POLLER_RUN_BUDGET_MS` | 15000 | Soft run budget in milliseconds (max 25000; the runtime hard-caps a pass at 30 seconds). |

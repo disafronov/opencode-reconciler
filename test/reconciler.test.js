@@ -16,7 +16,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const RECONCILER = path.join(__dirname, "..", "dispatch", "reconciler.js");
-const DEFAULT_TITLE = "System Session (DO NOT TOUCH)";
+const DEFAULT_TITLE = "System (DO NOT TOUCH)";
 
 // A session that already matches the built-in desired state.
 function convergedSession(overrides) {
@@ -159,7 +159,7 @@ test("legacy dispatcher overrides are ignored", async () => {
 });
 
 test("converges the title of an existing session", async () => {
-  const session = convergedSession({ title: "Old title" });
+  const session = convergedSession({ title: "System Session (DO NOT TOUCH)" });
   const { requests } = await run((request) => {
     if (request.method === "GET" && request.path === "/api/session/ses_system") {
       return { body: { data: session } };
