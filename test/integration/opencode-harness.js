@@ -183,6 +183,9 @@ class MockProvider {
   }
 
   #handle(request, response) {
+    // A client that goes away (a crashed server, a killed turn) must not turn a
+    // delayed scripted reply into an uncaught stream error.
+    response.on("error", () => {});
     let raw = "";
     request.on("data", (chunk) => { raw += chunk; });
     request.on("end", async () => {
@@ -203,6 +206,8 @@ class MockProvider {
         return;
       }
       if (reply.delayMs) await sleep(reply.delayMs);
+      // The connection died while the scripted reply was held: nothing to say.
+      if (response.destroyed) return;
       const text = reply.text === undefined ? "mock reply" : reply.text;
       const id = "chatcmpl-mock-" + recorded.index;
       const created = Math.floor(Date.now() / 1000);
@@ -435,9 +440,11 @@ async function waitIdle(server, sessionID) {
 // Wait until an admitted prompt was delivered and its execution settled.
 // Waiting for the inbox to drain first closes the race where `wait` returns
 // before the execution that the prompt just started has registered; the final
-// check requires an idle watermark newer than the call.
-async function drain(server, sessionID) {
-  const since = Date.now();
+// check requires an idle watermark newer than `since` (the timestamp taken
+// before the action that started the execution, default now) so a stale idle
+// from an earlier turn cannot be mistaken for the new one.
+async function drain(server, sessionID, options = {}) {
+  const since = options.since === undefined ? Date.now() : options.since;
   await waitFor(async () => (await inbox(server, sessionID)).length === 0, "the inbox of " + sessionID + " to drain");
   await waitIdle(server, sessionID);
   await waitFor(async () => {
