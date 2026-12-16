@@ -21,7 +21,24 @@ const SEARCH_ON_EMPTY_NOTIFICATIONS = {{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}}
 // per run (see takeReport).
 const AUTOMATION = "poller-github";
 const REPORT_LIMIT = 100;
+// The runtime caps one code action at 30 seconds and discards a timed-out run
+// without persisting anything. The poller therefore stops starting new work
+// after this budget and returns its progress: a backlog is drained across runs
+// instead of livelocking the automation forever.
+const RUN_BUDGET_MS = 15000;
+const RUN_STARTED_AT = Date.now();
+// Whether the run was cut short by the budget. A cut run leaves the work it
+// did not inspect untouched: it never prunes or acknowledges it.
+let runIncomplete = false;
 const failures = [];
+
+// How much of the run budget is left, and whether anything may still start.
+function remainingBudgetMs() {
+  return RUN_BUDGET_MS - (Date.now() - RUN_STARTED_AT);
+}
+function hasBudget() {
+  return remainingBudgetMs() > 0;
+}
 
 // Rules every queued session gets. Only dispatch-specific rules: workspace
 // layout, git identity, branching and sign-off already come from AGENTS.md
@@ -352,6 +369,12 @@ async function acceptInvitations(previous) {
   let listed = [];
   try {
     for (let page = 1; page <= MAX_INVITATION_PAGES; page += 1) {
+      if (!hasBudget()) {
+        // An incomplete snapshot is never acted on: keep the previous
+        // tracking and retry the listing on the next run.
+        runIncomplete = true;
+        return outcome;
+      }
       const pageItems = invitationItems(
         await tools["github-extra"].github_user_repository_invitations({ page, per_page: INVITATION_PAGE_SIZE })
       );
@@ -401,6 +424,12 @@ async function acceptInvitations(previous) {
     // invitation is retried later instead of being abandoned forever.
     if (before && before.nextAttemptAt && Date.parse(before.nextAttemptAt) > Date.now()) {
       next[id] = before;
+      continue;
+    }
+    // Out of budget: carry the invitation untouched into the next run.
+    if (!hasBudget()) {
+      runIncomplete = true;
+      next[id] = before || { attempts: 0 };
       continue;
     }
     if (acceptedThisPass >= MAX_INVITATION_ACCEPTS) {
@@ -495,6 +524,12 @@ let notificationThreads = null;
     notificationThreads = [];
     let page = nextNotificationPage;
     for (let index = 0; index < MAX_NOTIFICATION_PAGES; index += 1) {
+      if (!hasBudget()) {
+        // The window is incomplete: restart it on the next run.
+        runIncomplete = true;
+        nextNotificationPage = notificationStartPage;
+        break;
+      }
       const pageItems = notificationItems(
         await tools.github.list_notifications({ page, perPage: NOTIFICATION_PAGE_SIZE })
       );
@@ -528,6 +563,11 @@ let authored = [];
 let mentioned = [];
 let error = null;
 if (searchFallback) {
+if (!hasBudget()) {
+  // No budget left for the fallback: nothing is inspected and the previous
+  // window is kept for the next run.
+  runIncomplete = true;
+} else
 try {
   const assignedResult = await tools.github.search_issues({
     query: assignedQuery,
@@ -589,6 +629,12 @@ let scanFailed = false;
 if (searchFallback) {
   try {
     for (const scope of ["user:" + MAINTAINER_LOGIN, "user:" + BOT_LOGIN]) {
+      if (!hasBudget()) {
+        // An incomplete scan must not advance the mention window.
+        scanFailed = true;
+        runIncomplete = true;
+        break;
+      }
       const result = await tools.github.search_issues({
         query: scope + " is:open updated:>=" + sinceIso + " sort:updated-desc",
         fields,
@@ -605,7 +651,7 @@ if (searchFallback) {
 // The mention window only advances when the scan actually ran.
 const nextPoll = !searchFallback
   ? previous.lastPoll
-  : scanFailed
+  : scanFailed || runIncomplete
     ? previous.lastPoll
     : new Date(nowMs).toISOString();
 
@@ -620,7 +666,8 @@ for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
 //
 // The outcome is returned for callers that must acknowledge their source
 // (notifications): "skipped" (already tracked this run), "unchanged" (nothing
-// new), "ignored" (only bot activity) or "queued".
+// new), "ignored" (only bot activity), "deferred" (out of run budget) or
+// "queued".
 const trackedKeys = {};
 async function trackItem(item, kind) {
   if (!item.number) return "skipped";
@@ -628,6 +675,12 @@ async function trackItem(item, kind) {
   // The same item can match several searches; the first (highest-priority)
   // kind wins and the item is tracked once per run.
   if (trackedKeys[key]) return "skipped";
+  // A deferred item records nothing at all - no seen stamp, no queue entry -
+  // so the next run inspects it again from scratch.
+  if (!hasBudget()) {
+    runIncomplete = true;
+    return "deferred";
+  }
   trackedKeys[key] = true;
   const stamp = { u: item.updated_at || "", c: item.comments || 0 };
   const old = (previous.seen || {})[key];
@@ -684,6 +737,10 @@ for (const item of mentioned) {
 // Mentions written in comments cannot be found by search; use the scan.
 for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
   if (!item.number) continue;
+  if (!hasBudget()) {
+    runIncomplete = true;
+    break;
+  }
   if (await hasRecentMention(item, sinceIso)) {
     await trackItem(item, item.pull_request ? "PR mentioned in comment" : "issue mentioned in comment");
   }
@@ -768,6 +825,11 @@ function notificationKind(reason, pull) {
     // can still be marked read - the queued work is already durable, so
     // nothing is lost, but the marker cannot be atomic with the listing.
     for (const [threadId, record] of Object.entries(notificationAck)) {
+      if (!hasBudget()) {
+        // The remaining acknowledgements are applied on the next run.
+        runIncomplete = true;
+        break;
+      }
       const thread = listed[threadId];
       if (!thread) continue;
       const threadStamp = String(thread.updated_at || "");
@@ -817,6 +879,13 @@ function notificationKind(reason, pull) {
       }
     }
     for (const thread of threads) {
+      if (!hasBudget()) {
+        // The rest stays unread (and unseen): the next run continues the
+        // window from its first page.
+        runIncomplete = true;
+        nextNotificationPage = notificationStartPage;
+        break;
+      }
       if (!thread || thread.unread === false) continue;
       const threadId = String(thread.id || "");
       if (!threadId || ackedThisRun[threadId]) continue;
@@ -836,6 +905,7 @@ function notificationKind(reason, pull) {
         const repoFull = String((thread.repository && thread.repository.full_name) || "");
         const parts = repoFull.split("/");
         let ciKey = null;
+        let ciDeferred = false;
         if (runId && /fail/i.test(String(subject.title || "")) && parts.length === 2) {
           try {
             const runResult = await tools.github.actions_get({
@@ -853,7 +923,7 @@ function notificationKind(reason, pull) {
               if (pull) {
                 ciKey = repoFull + "#" + pull.number;
                 pull.repository_url = "https://api.github.com/repos/" + repoFull;
-                await trackItem(pull, "CI failed");
+                ciDeferred = (await trackItem(pull, "CI failed")) === "deferred";
               }
             }
           } catch (err) {
@@ -862,6 +932,8 @@ function notificationKind(reason, pull) {
             continue;
           }
         }
+        // Out of budget: the thread is neither queued nor dismissed.
+        if (ciDeferred) continue;
         if (ciKey && pendingByKey[ciKey]) {
           if (!notificationAck[threadId]) notificationAck[threadId] = { key: ciKey, stamp: threadStamp, attempts: 0 };
         } else {
@@ -925,6 +997,11 @@ function notificationKind(reason, pull) {
       // pruning applies); a notification-only entry is retained below.
       const searchTracked = !!trackedKeys[key];
       const status = await trackItem(item, notificationKind(reason, target.pull));
+      if (status === "deferred") {
+        // Out of budget: nothing was queued for this thread, so it must stay
+        // unread and unacknowledged for the next run.
+        continue;
+      }
       if (status === "ignored") {
         // Bot noise: nothing to dispatch.
         await markThreadRead(threadId, threadStamp);
@@ -971,21 +1048,29 @@ for (const entry of previous.pending || []) {
   const queuedAt = Date.parse(entry.queuedAt || "");
   if (Number.isFinite(queuedAt) && nowMs - queuedAt < NOTIFICATION_PENDING_TTL_MS) retained[entry.key] = true;
 }
-// The queue holds everything still tracked; the runner drains it by stamp.
+const previousByKey = {};
+for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
+// The queue holds everything still tracked; the runner drains it by stamp. A
+// run cut short by the budget did not inspect everything, so it never prunes
+// an entry it simply did not reach.
 const pending = Object.keys(pendingByKey)
-  .filter((key) => allowed[key] || retained[key])
+  .filter((key) => allowed[key] || retained[key] || (runIncomplete && previousByKey[key]))
   .map((key) => pendingByKey[key]);
 
 // Mark newly queued items with an eyes reaction so the maintainer can see
 // that the bot picked them up. Best effort: a failed call never blocks.
-const previousByKey = {};
-for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
 for (const entry of pending) {
+  if (!hasBudget()) {
+    // The marker is best effort; the queue is what matters.
+    runIncomplete = true;
+    break;
+  }
   // React once per activity stamp, not only when the item first appears.
   const before = previousByKey[entry.key];
   if (before && before.stamp === entry.stamp) continue;
-  // The bot's own activity is not an acknowledgement target.
-  if (String((seen[entry.key] && seen[entry.key].e) || "").endsWith("|" + BOT_LOGIN)) continue;
+  // The bot's own activity is not an acknowledgement target. The entry's own
+  // event decides, never the newer seen cache.
+  if (entry.event && entry.event.author === BOT_LOGIN) continue;
   const parts = entry.repo.split("/");
   if (parts.length !== 2) continue;
   try {
@@ -1020,6 +1105,10 @@ for (const entry of pending) {
     // A 404 is a deleted comment; anything else is a real API failure.
     if (!/404|not found/i.test(message)) reportFailure("add reaction", message, entry.key);
   }
+}
+
+if (runIncomplete) {
+  console.log("run budget exhausted after " + (Date.now() - RUN_STARTED_AT) + "ms; the remaining work is retried on the next run");
 }
 
 // Hand off at most one queued failure per run; the rest stays in the state.

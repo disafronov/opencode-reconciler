@@ -144,6 +144,15 @@ existing search fallback regardless of this setting.
 Increasing these limits increases sequential MCP work and can reintroduce
 execution timeouts. A changed notification page size resets the pagination cursor.
 
+The limits bound the work, they cannot guarantee it fits the runtime's hard
+30 second cap on a code action (a timed-out run persists nothing). The poller
+therefore also enforces an internal run budget of 15 seconds: once it is spent,
+the pass stops starting new work and returns its progress instead - inspected
+items are queued and acknowledged, the notification window is retried from its
+first page, the queue is not pruned, and a thread is never acknowledged or
+marked read before its work is durable. A backlog drains across passes instead
+of livelocking the automation.
+
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source

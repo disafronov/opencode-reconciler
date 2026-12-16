@@ -483,6 +483,27 @@ async function scenario(name, fixture, state, check) {
     () => ((botActivityFixture.reactions || []).length === 0 ? null : "expected no reaction")
   );
 
+  // The seen cache is mutable and keeps tracking the latest activity. A queued
+  // entry must decide the acknowledgement reaction from its own event: a stale
+  // bot event in the cache must not suppress the reaction to a review request.
+  const staleSeenFixture = { reviews: [item(22, { pr: true })], reactions: [] };
+  await scenario(
+    "review request reacts despite a stale bot event in the seen cache",
+    staleSeenFixture,
+    {
+      seen: { "o/r#22": { u: "2026-12-11T10:00:00Z", c: 1, e: "2026-12-11T10:00:00Z|" + BOT } },
+      reviewEpoch: {},
+      pending: [],
+      lastError: null
+    },
+    () => {
+      const reaction = (staleSeenFixture.reactions || [])[0];
+      return reaction && reaction.issue_number === 22 && reaction.reaction === "eyes"
+        ? null
+        : "expected an eyes reaction on the review request";
+    }
+  );
+
   const reviewCommentFixture = {
     assigned: [item(19, { pr: true, updated: "2026-12-11T10:15:00Z" })],
     reviewThreadsByPr: {

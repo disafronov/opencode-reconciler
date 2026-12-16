@@ -459,3 +459,106 @@ test("empty notification search fallback is opt-in and only applies to an empty 
   failed.notificationsError = "listing failed";
   assert.equal((await poll(failed, null)).state.pending[0].key, "o/r#71");
 });
+
+
+// The runtime caps a code action at 30 seconds and a timed-out run persists
+// nothing, so the poller budgets itself. The tests move a fake clock forward on
+// every tool call instead of sleeping, and restore it even when the poller
+// throws.
+async function withClock(fn) {
+  const realNow = Date.now;
+  let now = realNow();
+  Date.now = () => now;
+  try {
+    return await fn((ms) => { now += ms; });
+  } finally {
+    Date.now = realNow;
+  }
+}
+
+// Charge every tool call of `toolset` against the fake clock.
+function chargeTools(toolset, charge) {
+  for (const namespace of Object.values(toolset)) {
+    for (const name of Object.keys(namespace)) {
+      const original = namespace[name];
+      namespace[name] = async (...callArgs) => {
+        charge();
+        return original(...callArgs);
+      };
+    }
+  }
+  return toolset;
+}
+
+test("an exhausted run budget stops the sweep and keeps the rest for the next run", async () => {
+  const numbers = [101, 102, 103];
+  const fixture = {
+    notifications: [numbers.map((number) => ({
+      id: String(number),
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item " + number, type: "Issue", url: "https://api.github.com/repos/o/r/issues/" + number }
+    }))],
+    items: Object.fromEntries(numbers.map((number) => [
+      number,
+      {
+        number,
+        title: "item " + number,
+        html_url: "https://github.com/o/r/issues/" + number,
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 0,
+        user: { login: "human" }
+      }
+    ])),
+    comments: {},
+    dismiss: [],
+    dismissed: [],
+    invitations: []
+  };
+  // Three seconds per call: the invitation probe, the listing and the first
+  // item (read + comments) fit; the second item is read but cannot be tracked.
+  const first = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(3000)), null, null)
+  );
+  assert.deepEqual(first.state.pending.map((entry) => entry.key), ["o/r#101"]);
+  assert.ok(first.state.notifications.ack["101"]);
+  assert.equal(first.state.notifications.ack["102"], undefined, "a deferred thread is not acknowledged");
+  assert.equal(first.state.seen["o/r#102"], undefined, "a deferred item is not cached as seen");
+  assert.deepEqual(fixture.dismissed, [], "nothing is marked read while its queue is not durable");
+  assert.equal(first.state.notifications.page, 1, "the interrupted window is retried next run");
+  assert.equal(first.send, undefined);
+
+  // The next run continues where the cut one stopped: the acknowledgement is
+  // applied and the remaining threads are queued.
+  const second = await poll(fixture, first.state);
+  assert.deepEqual(fixture.dismissed, ["101"]);
+  assert.deepEqual(second.state.pending.map((entry) => entry.key).sort(), ["o/r#101", "o/r#102", "o/r#103"]);
+});
+
+test("a budget-cut run keeps the previous queue instead of pruning it", async () => {
+  const previous = {
+    seen: {},
+    pending: [{
+      key: "o/r#99",
+      number: 99,
+      stamp: "2026-12-11T10:00:00Z",
+      url: "https://github.com/o/r/issues/99",
+      title: "old",
+      repo: "o/r",
+      kind: "issue mentioned",
+      dispatch: true,
+      text: "old"
+    }]
+  };
+  // One call costs more than the whole budget, so the run is cut short before
+  // it can re-inspect the queued item.
+  const cut = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor({ notifications: [[]], dismiss: [], invitations: [] }), () => advance(20000)), null, previous)
+  );
+  assert.deepEqual(cut.state.pending.map((entry) => entry.key), ["o/r#99"], "uninspected work is not pruned");
+
+  // Control: a complete run prunes it exactly as before.
+  const complete = await poll({ notifications: [[]], dismiss: [], invitations: [] }, previous);
+  assert.deepEqual(complete.state.pending, []);
+});
