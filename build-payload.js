@@ -1,4 +1,5 @@
-// Regenerate the automation payloads from poller-code.js and supervisor-code.js.
+// Regenerate the automation payloads from the component sources in poller/,
+// runner/ and nudger/.
 //
 // The OpenCode automation API takes the whole code action as one JSON string,
 // so the payload is generated here instead of being escaped by hand in shell.
@@ -9,17 +10,18 @@ const path = require("node:path");
 const here = __dirname;
 // The generated payloads are the deployment bundle shipped in the image.
 const out = path.join(here, "dispatch");
-function embedInstructions(source, component) {
-  const marker = new RegExp("/\\* " + component.toUpperCase() + "_TEXT:instructions \\*/ null", "g");
-  const matches = source.match(marker) || [];
+function embedInstructions(file, marker) {
+  const source = fs.readFileSync(file, "utf8");
+  const pattern = new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:instructions \\*/ null", "g");
+  const matches = source.match(pattern) || [];
   if (matches.length !== 1) {
-    throw new Error(component + ": expected exactly one instructions marker, found " + matches.length);
+    throw new Error(marker + ": expected exactly one instructions marker, found " + matches.length);
   }
-  const instructions = fs.readFileSync(path.join(here, component, "instructions.txt"), "utf8").trimEnd();
-  if (!instructions.trim()) throw new Error(component + ": instructions must not be empty");
-  return source.replace(marker, () => JSON.stringify(instructions));
+  const instructions = fs.readFileSync(path.join(path.dirname(file), "instructions.txt"), "utf8").trimEnd();
+  if (!instructions.trim()) throw new Error(marker + ": instructions must not be empty");
+  return source.replace(pattern, () => JSON.stringify(instructions));
 }
-const code = embedInstructions(fs.readFileSync(path.join(here, "poller-code.js"), "utf8"), "poller");
+const code = embedInstructions(path.join(here, "poller", "github", "code.js"), "poller");
 
 // The deployed automation is a build artifact: a header that says so, then the
 // shared library parts it uses, then the component program itself. There are
@@ -86,7 +88,7 @@ function shellPayload(name, source, interval, heredoc, libs) {
 }
 
 const maintenance = [
-  ["nudger.automation.json", shellPayload("nudger", "nudger-code.js", "{{NUDGER_INTERVAL:10 minutes}}", "NUDGER_EOF", ["log", "api", "ledger"])],
+  ["nudger.automation.json", shellPayload("nudger", "nudger/code.js", "{{NUDGER_INTERVAL:10 minutes}}", "NUDGER_EOF", ["log", "api", "ledger"])],
 ];
 for (const [file, payload] of maintenance) {
   fs.writeFileSync(path.join(out, file), JSON.stringify(payload, null, 2) + "\n");
@@ -94,7 +96,7 @@ for (const [file, payload] of maintenance) {
 }
 
 // The runner drains the poller queue: a model-free shell automation.
-const runner = bundle(["log", "api", "ledger"], embedInstructions(fs.readFileSync(path.join(here, "runner-code.js"), "utf8"), "runner"));
+const runner = bundle(["log", "api", "ledger"], embedInstructions(path.join(here, "runner", "code.js"), "runner"));
 const runnerPayload = {
   name: "runner",
   trigger: {

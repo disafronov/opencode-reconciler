@@ -29,9 +29,9 @@ identity, failure reporting, queue and delivery guarantees.
 |---|---|
 | `dispatch/reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
 | `dispatch/*.automation.json` | Generated automation payloads (build artifacts, not committed; generated into the image and by the test targets). |
-| `poller-code.js` | Source of the GitHub work poller. |
-| `runner-code.js` | Source of the queue runner. |
-| `nudger-code.js` | Source of the session nudger. |
+| `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
+| `runner/` | Source of the queue runner (`code.js`) and its final-response contract (`instructions.txt`). |
+| `nudger/` | Source of the session nudger (`code.js`) and its recovery texts. |
 | `lib/` | Shared automation helpers (logging, API, ledger). |
 | `build-payload.js` | Generates the payloads in `dispatch/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |
