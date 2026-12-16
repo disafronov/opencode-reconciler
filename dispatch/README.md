@@ -149,9 +149,12 @@ The limits bound the work, they cannot guarantee it fits the runtime's hard
 therefore also enforces an internal run budget of 15 seconds: once it is spent,
 the pass stops starting new work and returns its progress instead - inspected
 items are queued and acknowledged, the notification window is retried from its
-first page, the queue is not pruned, and a thread is never acknowledged or
-marked read before its work is durable. A backlog drains across passes instead
-of livelocking the automation.
+first page, the queue is not pruned, an unobserved review epoch or mention
+window is kept, and a thread is never acknowledged or marked read before its
+work is durable. An activity read that cannot finish is deferred whole, never
+classified from a partial view, and a skipped eyes reaction is remembered on
+the queue entry and retried. A backlog drains across passes instead of
+livelocking the automation.
 
 ## Updating a poller
 

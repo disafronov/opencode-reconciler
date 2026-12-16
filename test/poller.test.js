@@ -562,3 +562,74 @@ test("a budget-cut run keeps the previous queue instead of pruning it", async ()
   const complete = await poll({ notifications: [[]], dismiss: [], invitations: [] }, previous);
   assert.deepEqual(complete.state.pending, []);
 });
+
+test("a search cut by the budget keeps the review epoch and the mention window", async () => {
+  const previous = {
+    seen: {},
+    reviewEpoch: { "o/r#7": true },
+    pending: [],
+    lastPoll: "2026-12-11T09:00:00Z"
+  };
+  const fixture = {
+    invitations: [],
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: []
+  };
+  // Six seconds per call: the invitation listing, the failed notification
+  // listing and the assigned search fit; review discovery does not.
+  const result = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(6000)), null, previous)
+  );
+  // Not observed this run is not the same as no longer outstanding.
+  assert.equal(result.state.reviewEpoch["o/r#7"], true);
+  // The mention window only advances when the search actually completed.
+  assert.equal(result.state.lastPoll, previous.lastPoll);
+});
+
+test("a mention pass cut by the budget keeps the window and retries the reaction", async () => {
+  const mentionComment = { id: 11, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@" + BOT + " look" };
+  const fixture = () => ({
+    invitations: [],
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: [],
+    recentlyUpdated: [item(1), item(2)],
+    comments: { 1: [mentionComment], 2: [mentionComment] }
+  });
+  const previous = { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" };
+  // 1.5 seconds per call: the scan completes, the first mention is queued, the
+  // second mention and the eyes reaction no longer fit.
+  const first = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture()), () => advance(1500)), null, previous)
+  );
+  assert.equal(first.state.lastPoll, previous.lastPoll, "the window is not advanced past an unprocessed mention");
+  assert.deepEqual(first.state.pending.map((entry) => entry.key), ["o/r#1"]);
+  assert.equal(first.state.pending[0].reactionPending, true, "the skipped reaction is remembered");
+
+  // The next run performs the deferred reaction instead of skipping it
+  // forever behind the persisted stamp.
+  const nextFixture = fixture();
+  const second = await poll(nextFixture, first.state);
+  assert.ok((nextFixture.reactions || []).some((reaction) => reaction.issue_number === 1 && reaction.reaction === "eyes"));
+  assert.equal(second.state.pending.find((entry) => entry.key === "o/r#1").reactionPending, undefined);
+});
+
+test("a mention whose activity read is cut is deferred without being cached", async () => {
+  const fixture = {
+    invitations: [],
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: [],
+    recentlyUpdated: [item(1)],
+    comments: { 1: [{ id: 11, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@" + BOT + " look" }] }
+  };
+  const previous = { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" };
+  // 1.75 seconds per call: the mention read starts, the activity read does not.
+  const result = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(1750)), null, previous)
+  );
+  assert.deepEqual(result.state.pending, [], "nothing is queued from an incomplete classification");
+  assert.equal(result.state.seen["o/r#1"], undefined, "nothing is cached from an incomplete classification");
+  assert.equal(result.state.lastPoll, previous.lastPoll);
+});

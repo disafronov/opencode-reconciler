@@ -39,6 +39,9 @@ function remainingBudgetMs() {
 function hasBudget() {
   return remainingBudgetMs() > 0;
 }
+// A read that cannot start because the budget is spent: the caller defers the
+// whole item instead of classifying it from a partial view.
+const WORK_DEFERRED = { deferred: true };
 
 // Rules every queued session gets. Only dispatch-specific rules: workspace
 // layout, git identity, branching and sign-off already come from AGENTS.md
@@ -188,6 +191,7 @@ async function latestActivity(item) {
   const repo = parts[1];
   const events = [];
 
+  if (!hasBudget()) return WORK_DEFERRED;
   try {
     const thread = await tools.github.issue_read({
       owner,
@@ -205,6 +209,7 @@ async function latestActivity(item) {
   }
 
   if (item.pull_request) {
+    if (!hasBudget()) return WORK_DEFERRED;
     try {
       const reviews = await tools.github.pull_request_read({
         owner,
@@ -220,6 +225,7 @@ async function latestActivity(item) {
       // Fail open.
       reportFailure("read reviews for " + keyOf(item), err);
     }
+    if (!hasBudget()) return WORK_DEFERRED;
     try {
       // Inline review comments carry mentions too; a submitted review alone
       // does not reveal them.
@@ -239,6 +245,7 @@ async function latestActivity(item) {
       // Fail open.
       reportFailure("read review comments for " + keyOf(item), err);
     }
+    if (!hasBudget()) return WORK_DEFERRED;
     try {
       const commits = await tools.github.pull_request_read({
         owner,
@@ -277,6 +284,7 @@ async function hasRecentMention(item, sinceIso) {
   const owner = parts[0];
   const repo = parts[1];
   const events = [];
+  if (!hasBudget()) return WORK_DEFERRED;
   try {
     const thread = await tools.github.issue_read({
       owner,
@@ -293,6 +301,7 @@ async function hasRecentMention(item, sinceIso) {
     reportFailure("read mention activity for " + keyOf(item), err);
   }
   if (item.pull_request) {
+    if (!hasBudget()) return WORK_DEFERRED;
     try {
       const threads = await tools.github.pull_request_read({
         owner,
@@ -563,36 +572,25 @@ let authored = [];
 let mentioned = [];
 let error = null;
 if (searchFallback) {
-if (!hasBudget()) {
-  // No budget left for the fallback: nothing is inspected and the previous
-  // window is kept for the next run.
-  runIncomplete = true;
-} else
+// One search, or null when the budget does not allow it: an unobserved
+// channel must never look like an empty one.
+async function searchItems(query) {
+  if (!hasBudget()) {
+    runIncomplete = true;
+    return null;
+  }
+  const result = await tools.github.search_issues({ query, fields, perPage: 100 });
+  return result.items || [];
+}
 try {
-  const assignedResult = await tools.github.search_issues({
-    query: assignedQuery,
-    fields,
-    perPage: 100
-  });
-  assigned = assignedResult.items || [];
-  const reviewResult = await tools.github.search_issues({
-    query: reviewQuery,
-    fields,
-    perPage: 100
-  });
-  reviews = reviewResult.items || [];
-  const authoredResult = await tools.github.search_issues({
-    query: authoredQuery,
-    fields,
-    perPage: 100
-  });
-  authored = authoredResult.items || [];
-  const mentionResult = await tools.github.search_issues({
-    query: mentionQuery,
-    fields,
-    perPage: 100
-  });
-  mentioned = mentionResult.items || [];
+  const assignedItems = await searchItems(assignedQuery);
+  if (assignedItems) assigned = assignedItems;
+  const reviewItems = await searchItems(reviewQuery);
+  if (reviewItems) reviews = reviewItems;
+  const authoredItems = await searchItems(authoredQuery);
+  if (authoredItems) authored = authoredItems;
+  const mentionedItems = await searchItems(mentionQuery);
+  if (mentionedItems) mentioned = mentionedItems;
 } catch (err) {
   error = String(err && err.message ? err.message : err);
   reportFailure("search issues", err);
@@ -648,13 +646,6 @@ if (searchFallback) {
     reportFailure("scan recently updated items", err);
   }
 }
-// The mention window only advances when the scan actually ran.
-const nextPoll = !searchFallback
-  ? previous.lastPoll
-  : scanFailed || runIncomplete
-    ? previous.lastPoll
-    : new Date(nowMs).toISOString();
-
 const seen = {};
 const pendingByKey = {};
 for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
@@ -689,6 +680,11 @@ async function trackItem(item, kind) {
     return "unchanged";
   }
   const latest = await latestActivity(item);
+  if (latest === WORK_DEFERRED) {
+    // Nothing is cached or queued from a partial activity view.
+    runIncomplete = true;
+    return "deferred";
+  }
   const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
   seen[key] = { ...stamp, e: eventKey };
   if (latest && latest.author === BOT_LOGIN) {
@@ -741,15 +737,33 @@ for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
     runIncomplete = true;
     break;
   }
-  if (await hasRecentMention(item, sinceIso)) {
+  const mentionedRecently = await hasRecentMention(item, sinceIso);
+  if (mentionedRecently === WORK_DEFERRED) {
+    // The item was not classified: the window is retried on the next run.
+    runIncomplete = true;
+    break;
+  }
+  if (mentionedRecently) {
     await trackItem(item, item.pull_request ? "PR mentioned in comment" : "issue mentioned in comment");
   }
 }
+// The mention window only advances when the scan and every mention in it were
+// actually processed: an incomplete pass keeps the previous watermark.
+const nextPoll = !searchFallback
+  ? previous.lastPoll
+  : scanFailed || runIncomplete
+    ? previous.lastPoll
+    : new Date(nowMs).toISOString();
 
 // Review requests: queue once per request epoch. GitHub removes the request
 // after a review is submitted, so a later re-request starts a new epoch;
 // comments made inside one epoch do not retrigger.
 const reviewEpoch = {};
+// Incomplete discovery is not an empty epoch: an outstanding request that was
+// not observed this run would otherwise be enqueued again on the next one.
+if (runIncomplete) {
+  for (const key of Object.keys(previous.reviewEpoch || {})) reviewEpoch[key] = true;
+}
 for (const item of reviews) {
   if (!item.number) continue;
   const key = keyOf(item);
@@ -917,7 +931,11 @@ function notificationKind(reason, pull) {
             const runData = JSON.parse(JSON.stringify(runResult)).workflow_run;
             const runInfo = (runData && runData.workflow_run) || runData;
             const branch = runInfo && runInfo.conclusion === "failure" ? runInfo.head_branch : null;
-            if (branch) {
+            if (branch && !hasBudget()) {
+              // The budget ended between the two reads: leave the thread for
+              // the next run instead of dismissing it unprocessed.
+              ciDeferred = true;
+            } else if (branch) {
               const openPrs = await tools.github.list_pull_requests({ owner: parts[0], repo: parts[1], state: "open", perPage: 100 });
               const pull = (openPrs || []).find((entry) => entry.head && entry.head.ref === branch);
               if (pull) {
@@ -1060,19 +1078,22 @@ const pending = Object.keys(pendingByKey)
 // Mark newly queued items with an eyes reaction so the maintainer can see
 // that the bot picked them up. Best effort: a failed call never blocks.
 for (const entry of pending) {
-  if (!hasBudget()) {
-    // The marker is best effort; the queue is what matters.
-    runIncomplete = true;
-    break;
-  }
-  // React once per activity stamp, not only when the item first appears.
+  // React once per activity stamp, not only when the item first appears. A
+  // marker left by an earlier cut pass retries a reaction the budget skipped.
   const before = previousByKey[entry.key];
-  if (before && before.stamp === entry.stamp) continue;
+  if (before && before.stamp === entry.stamp && !entry.reactionPending) continue;
   // The bot's own activity is not an acknowledgement target. The entry's own
   // event decides, never the newer seen cache.
   if (entry.event && entry.event.author === BOT_LOGIN) continue;
   const parts = entry.repo.split("/");
   if (parts.length !== 2) continue;
+  if (!hasBudget()) {
+    // Remember the skipped marker: the persisted stamp would otherwise hide
+    // it from every later pass. It is retried on the next run.
+    entry.reactionPending = true;
+    runIncomplete = true;
+    break;
+  }
   try {
     if (entry.commentId && entry.commentSource === "comment") {
       // React on the comment that caused the work, not only on the item.
@@ -1105,6 +1126,8 @@ for (const entry of pending) {
     // A 404 is a deleted comment; anything else is a real API failure.
     if (!/404|not found/i.test(message)) reportFailure("add reaction", message, entry.key);
   }
+  // Attempted either way: the marker exists only for a skipped attempt.
+  delete entry.reactionPending;
 }
 
 if (runIncomplete) {
