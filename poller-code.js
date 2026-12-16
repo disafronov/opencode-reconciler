@@ -969,8 +969,9 @@ for (const entry of pending) {
   // React once per activity stamp, not only when the item first appears.
   const before = previousByKey[entry.key];
   if (before && before.stamp === entry.stamp) continue;
-  // The bot's own activity is not an acknowledgement target.
-  if (String((seen[entry.key] && seen[entry.key].e) || "").endsWith("|" + BOT_LOGIN)) continue;
+  // The bot's own activity is not an acknowledgement target. The entry's own
+  // event decides, never the newer seen cache.
+  if (entry.event && entry.event.author === BOT_LOGIN) continue;
   const parts = entry.repo.split("/");
   if (parts.length !== 2) continue;
   try {
