@@ -25,7 +25,10 @@ const REPORT_LIMIT = 100;
 // without persisting anything. The poller therefore stops starting new work
 // after this budget and returns its progress: a backlog is drained across runs
 // instead of livelocking the automation forever.
-const RUN_BUDGET_MS = 15000;
+const RUN_BUDGET_MS = {{POLLER_RUN_BUDGET_MS:15000}};
+// A tool call has no timeout of its own; this allowance only decides whether a
+// multi-call read is started, never how long a started call may take.
+const CALL_ALLOWANCE_MS = 2000;
 const RUN_STARTED_AT = Date.now();
 // Whether the run was cut short by the budget. A cut run leaves the work it
 // did not inspect untouched: it never prunes or acknowledges it.
@@ -39,8 +42,14 @@ function remainingBudgetMs() {
 function hasBudget() {
   return remainingBudgetMs() > 0;
 }
-// A read that cannot start because the budget is spent: the caller defers the
-// whole item instead of classifying it from a partial view.
+// A read is never resumed: starting one that the remaining budget cannot
+// plausibly pay for would only waste calls that are then discarded. `calls` is
+// how many sequential calls the read may need.
+function canStartRead(calls) {
+  return remainingBudgetMs() >= calls * CALL_ALLOWANCE_MS;
+}
+// A read that cannot start for that reason: the caller defers the whole item
+// instead of classifying it from a partial view.
 const WORK_DEFERRED = { deferred: true };
 
 // Rules every queued session gets. Only dispatch-specific rules: workspace
@@ -571,6 +580,18 @@ let reviews = [];
 let authored = [];
 let mentioned = [];
 let error = null;
+// Discovery is served round-robin across runs: under sustained latency a pass
+// may afford only a few searches, and restarting from the first one every time
+// would starve the rest forever. The cursor is persisted in the state.
+const SEARCH_CHANNELS = [
+  ["assigned", assignedQuery],
+  ["reviews", reviewQuery],
+  ["authored", authoredQuery],
+  ["mentioned", mentionQuery]
+];
+let searchCursor = Number(previous.searchCursor);
+if (!Number.isInteger(searchCursor) || searchCursor < 0 || searchCursor >= SEARCH_CHANNELS.length) searchCursor = 0;
+let nextSearchCursor = searchCursor;
 if (searchFallback) {
 // One search, or null when the budget does not allow it: an unobserved
 // channel must never look like an empty one.
@@ -583,14 +604,18 @@ async function searchItems(query) {
   return result.items || [];
 }
 try {
-  const assignedItems = await searchItems(assignedQuery);
-  if (assignedItems) assigned = assignedItems;
-  const reviewItems = await searchItems(reviewQuery);
-  if (reviewItems) reviews = reviewItems;
-  const authoredItems = await searchItems(authoredQuery);
-  if (authoredItems) authored = authoredItems;
-  const mentionedItems = await searchItems(mentionQuery);
-  if (mentionedItems) mentioned = mentionedItems;
+  for (let offset = 0; offset < SEARCH_CHANNELS.length; offset += 1) {
+    const index = (searchCursor + offset) % SEARCH_CHANNELS.length;
+    const channel = SEARCH_CHANNELS[index][0];
+    const items = await searchItems(SEARCH_CHANNELS[index][1]);
+    // No budget: the next run resumes at this channel.
+    if (items === null) break;
+    if (channel === "assigned") assigned = items;
+    else if (channel === "reviews") reviews = items;
+    else if (channel === "authored") authored = items;
+    else mentioned = items;
+    nextSearchCursor = (index + 1) % SEARCH_CHANNELS.length;
+  }
 } catch (err) {
   error = String(err && err.message ? err.message : err);
   reportFailure("search issues", err);
@@ -667,8 +692,9 @@ async function trackItem(item, kind) {
   // kind wins and the item is tracked once per run.
   if (trackedKeys[key]) return "skipped";
   // A deferred item records nothing at all - no seen stamp, no queue entry -
-  // so the next run inspects it again from scratch.
-  if (!hasBudget()) {
+  // so the next run inspects it again from scratch. A pull request read is
+  // four sequential calls, an issue read one.
+  if (!canStartRead(item.pull_request ? 4 : 1)) {
     runIncomplete = true;
     return "deferred";
   }
@@ -830,6 +856,8 @@ function notificationKind(reason, pull) {
     }
     // Threads acknowledged by this run: the listing still shows them unread.
     const ackedThisRun = {};
+    // A thread was left unprocessed: the window is retried from its first page.
+    let sweepIncomplete = false;
     // An ack recorded by an earlier run is safe to apply: that run's queued
     // state was persisted. It is dismissed only when this listing confirms
     // that no newer event arrived since it was recorded; newer activity is
@@ -894,10 +922,9 @@ function notificationKind(reason, pull) {
     }
     for (const thread of threads) {
       if (!hasBudget()) {
-        // The rest stays unread (and unseen): the next run continues the
-        // window from its first page.
+        // The rest stays unread (and unseen).
         runIncomplete = true;
-        nextNotificationPage = notificationStartPage;
+        sweepIncomplete = true;
         break;
       }
       if (!thread || thread.unread === false) continue;
@@ -950,8 +977,13 @@ function notificationKind(reason, pull) {
             continue;
           }
         }
-        // Out of budget: the thread is neither queued nor dismissed.
-        if (ciDeferred) continue;
+        // Out of budget: the thread is neither queued nor dismissed, and the
+        // window is retried.
+        if (ciDeferred) {
+          runIncomplete = true;
+          sweepIncomplete = true;
+          continue;
+        }
         if (ciKey && pendingByKey[ciKey]) {
           if (!notificationAck[threadId]) notificationAck[threadId] = { key: ciKey, stamp: threadStamp, attempts: 0 };
         } else {
@@ -1017,7 +1049,9 @@ function notificationKind(reason, pull) {
       const status = await trackItem(item, notificationKind(reason, target.pull));
       if (status === "deferred") {
         // Out of budget: nothing was queued for this thread, so it must stay
-        // unread and unacknowledged for the next run.
+        // unread and unacknowledged, and the window is retried, for the next
+        // run.
+        sweepIncomplete = true;
         continue;
       }
       if (status === "ignored") {
@@ -1040,6 +1074,9 @@ function notificationKind(reason, pull) {
         await markThreadRead(threadId, threadStamp);
       }
     }
+    // An interrupted sweep retries its window from the first page; the queue
+    // is kept because the run is incomplete.
+    if (sweepIncomplete) nextNotificationPage = notificationStartPage;
     // Forget threads that are no longer listed.
     for (const threadId of Object.keys(notificationSeen)) {
       if (!listed[threadId] && !notificationAck[threadId]) delete notificationSeen[threadId];
@@ -1088,11 +1125,11 @@ for (const entry of pending) {
   const parts = entry.repo.split("/");
   if (parts.length !== 2) continue;
   if (!hasBudget()) {
-    // Remember the skipped marker: the persisted stamp would otherwise hide
-    // it from every later pass. It is retried on the next run.
+    // Remember every skipped marker, not just the first: the persisted stamp
+    // would otherwise hide them from all later passes. Each is retried.
     entry.reactionPending = true;
     runIncomplete = true;
-    break;
+    continue;
   }
   try {
     if (entry.commentId && entry.commentSource === "comment") {
@@ -1143,6 +1180,8 @@ return {
     pending,
     lastError: null,
     lastPoll: nextPoll,
+    // Where the round-robin discovery resumes on the next run.
+    searchCursor: nextSearchCursor,
     invitations: invitationOutcome.invitations,
     invitationsError: invitationOutcome.invitationsError,
     notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },

@@ -52,6 +52,7 @@ function item(number, options) {
 function toolsFor(fixture) {
   const github = {
     search_issues: async (request) => {
+      (fixture.calls = fixture.calls || []).push({ tool: "search_issues", request });
       if (fixture.searchError) throw new Error("search failed");
       const query = request.query;
       if (query.indexOf("assignee") === 0) return { items: fixture.assigned || [] };
@@ -598,10 +599,10 @@ test("a mention pass cut by the budget keeps the window and retries the reaction
     comments: { 1: [mentionComment], 2: [mentionComment] }
   });
   const previous = { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" };
-  // 1.5 seconds per call: the scan completes, the first mention is queued, the
+  // 1.4 seconds per call: the scan completes, the first mention is queued, the
   // second mention and the eyes reaction no longer fit.
   const first = await withClock((advance) =>
-    runPoller(chargeTools(toolsFor(fixture()), () => advance(1500)), null, previous)
+    runPoller(chargeTools(toolsFor(fixture()), () => advance(1400)), null, previous)
   );
   assert.equal(first.state.lastPoll, previous.lastPoll, "the window is not advanced past an unprocessed mention");
   assert.deepEqual(first.state.pending.map((entry) => entry.key), ["o/r#1"]);
@@ -632,4 +633,114 @@ test("a mention whose activity read is cut is deferred without being cached", as
   assert.deepEqual(result.state.pending, [], "nothing is queued from an incomplete classification");
   assert.equal(result.state.seen["o/r#1"], undefined, "nothing is cached from an incomplete classification");
   assert.equal(result.state.lastPoll, previous.lastPoll);
+});
+
+test("discovery rotates across passes with identical slow timings", async () => {
+  // Six seconds per call: the invitation listing, the failed notification
+  // listing and exactly one search fit in every pass. Restarting from the
+  // first search every time would starve the other channels forever.
+  let state = null;
+  const searched = [];
+  for (let pass = 0; pass < 4; pass += 1) {
+    const fixture = { invitations: [], notifications: [], notificationsError: "listing failed", dismiss: [] };
+    state = (await withClock((advance) =>
+      runPoller(chargeTools(toolsFor(fixture), () => advance(6000)), null, state)
+    )).state;
+    searched.push(fixture.calls.filter((call) => call.tool === "search_issues").map((call) => call.request.query.split(" ")[0]));
+  }
+  assert.deepEqual(searched, [["assignee:@me"], ["review-requested:@me"], ["author:@me"], ["mentions:@me"]]);
+  assert.equal(state.searchCursor, 0, "a full cycle returns to the first channel");
+});
+
+test("every reaction skipped by the budget is remembered, not just the first", async () => {
+  const numbers = [111, 112, 113];
+  const fixture = () => ({
+    invitations: [],
+    notifications: [numbers.map((number) => ({
+      id: String(number),
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item " + number, type: "Issue", url: "https://api.github.com/repos/o/r/issues/" + number }
+    }))],
+    items: Object.fromEntries(numbers.map((number) => [
+      number,
+      {
+        number,
+        title: "item " + number,
+        html_url: "https://github.com/o/r/issues/" + number,
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 0,
+        user: { login: "human" }
+      }
+    ])),
+    comments: {},
+    dismiss: [],
+    dismissed: []
+  });
+  const firstFixture = fixture();
+  // 2.2 seconds per call: two threads are queued, the third is deferred, and
+  // no budget is left for any reaction.
+  const first = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(firstFixture), () => advance(2200)), null, null)
+  );
+  assert.deepEqual(
+    first.state.pending.filter((entry) => entry.reactionPending).map((entry) => entry.key),
+    ["o/r#111", "o/r#112"],
+    "every eligible skipped entry is marked"
+  );
+
+  const secondFixture = fixture();
+  await poll(secondFixture, first.state);
+  assert.deepEqual(
+    (secondFixture.reactions || []).map((reaction) => reaction.issue_number).sort(),
+    [111, 112, 113],
+    "the remembered reactions are applied on the next run"
+  );
+});
+
+test("a deferred last thread still retries the notification window", async () => {
+  const numbers = [121, 122, 123];
+  const fixture = {
+    invitations: [],
+    notifications: [numbers.map((number) => ({
+      id: String(number),
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item " + number, type: "Issue", url: "https://api.github.com/repos/o/r/issues/" + number }
+    }))],
+    items: Object.fromEntries(numbers.map((number) => [
+      number,
+      {
+        number,
+        title: "item " + number,
+        html_url: "https://github.com/o/r/issues/" + number,
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 0,
+        user: { login: "human" }
+      }
+    ])),
+    comments: {},
+    dismiss: [],
+    dismissed: []
+  };
+  // Two seconds per call: the last thread of the window is read but deferred,
+  // and the loop then ends naturally instead of hitting its guard.
+  const result = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(2000)), null, null)
+  );
+  assert.equal(result.state.notifications.page, 1, "the window is retried even when the deferred thread is last");
+});
+
+test("the run budget can be overridden in the deployed payload", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  // Zero is below the reconciler's minimum and exists only to make the
+  // substitution observable: every budget check fails deterministically.
+  const code = renderDefaults(raw.action.code.replace("{{POLLER_RUN_BUDGET_MS:15000}}", "0"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const fixture = { invitations: [], notifications: [[]], dismiss: [] };
+  const result = await run(toolsFor(fixture), null, { reviewEpoch: { "o/r#1": true }, pending: [], seen: {} });
+  assert.equal(fixture.calls, undefined, "nothing is even listed");
+  assert.equal(result.state.reviewEpoch["o/r#1"], true);
 });

@@ -79,6 +79,13 @@ function render(value) {
             throw new Error(name + " must be a positive safe integer");
           }
         }
+        // The runtime hard-caps a code action at 30 seconds: a soft budget at
+        // or near that cap would defeat its purpose.
+        if (name === "POLLER_RUN_BUDGET_MS") {
+          if (!/^[1-9][0-9]*$/.test(fromEnv) || Number(fromEnv) > 25000) {
+            throw new Error(name + " must be an integer between 1 and 25000");
+          }
+        }
         return fromEnv;
       }
       if (fallback !== undefined) return fallback;
