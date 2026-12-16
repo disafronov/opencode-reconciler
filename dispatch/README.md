@@ -196,7 +196,9 @@ prompt and `entry.policyId` names the policy version it was queued under;
 `state.policy` holds the current text and `state.policies` keeps an older version
 while a queued entry still references it, so a policy update never rewrites the
 prompt of already queued work. The Runner resolves the policy per entry and
-appends it, then its execution contract, at delivery. The Poller migrates a v2
+appends it, then its execution contract, at delivery; an explicit `policyId` that
+cannot be resolved is reported and the entry stays pending instead of silently
+using a different policy. The Poller migrates a v2
 entry only when its text ends with exactly the current policy, preserving the key,
 stamp, event, reaction metadata and the prompt itself; an entry carrying a
 different policy stays v2 and is delivered unchanged. Replace the Runner (which
@@ -223,8 +225,10 @@ Undelivered queue entries and failure reports are never discarded to fit. When a
 legacy persisted state still exceeds the budget after every reduction, the Poller
 returns no state at all - the runtime keeps the previous one untouched, so nothing
 is dropped or acknowledged - and stops the automation (`done`) with a report to the
-system session. The operator can drain or inspect the queue and then recreate or
-reactivate the automation; the runtime never receives an oversized value.
+system session. The Runner keeps draining the stopped automation's durable
+queue; once it fits, the operator recreates the automation with that live state
+as the bootstrap seed, and the Runner ledger prevents a second delivery of an
+already delivered stamp. The runtime never receives an oversized value.
 
 Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the

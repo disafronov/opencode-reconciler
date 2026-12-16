@@ -100,6 +100,27 @@ async function seedPoller(server, box, state) {
   };
 }
 
+// A poller automation that has stopped with its state kept, like the output
+// budget's explicit recovery path returns it (done, no state in the result).
+async function seedStoppedPoller(server, state) {
+  const seedSession = await createSession(server, { title: "stopped poller seed" });
+  const created = await server.call("POST", "/api/experimental/automation", {
+    name: "poller-github",
+    sessionID: seedSession.id,
+    trigger: { type: "every", every: "1 hour" },
+    action: { type: "code", code: "return { state: " + JSON.stringify(state) + ", done: true };" }
+  });
+  if (created.status !== 200) throw new Error("automation create failed: " + created.text);
+  const id = created.json.data.id;
+  const run = await server.call("POST", "/api/experimental/automation/" + id + "/run");
+  if (run.status !== 200) throw new Error("automation run failed: " + run.text);
+  await waitFor(async () => {
+    const current = (await server.call("GET", "/api/experimental/automation/" + id)).json.data;
+    return current.status === "done" && JSON.stringify(current.state) === JSON.stringify(state);
+  }, "the poller to stop with its state kept");
+  return (await server.call("GET", "/api/experimental/automation/" + id)).json.data;
+}
+
 // The system session is part of every real session inventory.
 function systemSession(server) {
   return createSession(server, { id: "ses_system", title: "System Session (DO NOT TOUCH)" });
@@ -199,4 +220,47 @@ test("runner moves an inactive session from the shared checkout into a worktree 
   assert.ok(info.location.directory.startsWith(path.join(box.root, "worktrees") + path.sep), "the session is relocated");
   assert.ok((await userTexts(server, id)).some((text) => text.includes(entry.text)), "the recovered session receives its work");
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
+});
+
+test("runner drains a stopped poller and a recreated poller keeps the remaining work without duplicate delivery", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await systemSession(server);
+  projectRepo(box);
+  const entry = queuedEntry(box);
+  const stopped = await seedStoppedPoller(server, { pending: [entry] });
+  assert.equal(stopped.status, "done", "the poller is stopped");
+
+  // The recovery procedure starts by draining: the Runner reads every poller's
+  // durable state regardless of the automation status.
+  runRunner(box, server);
+  const id = workerId(entry);
+  await waitFor(async () => (await userTexts(server, id)).some((text) => text.includes(entry.text)), "the queued work to be delivered");
+  assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
+
+  // Then the automation is recreated with the live state as the bootstrap
+  // seed, exactly like the reconciler carries it forward: the remaining work
+  // survives.
+  await server.call("DELETE", "/api/experimental/automation/" + stopped.id);
+  const recreated = await server.call("POST", "/api/experimental/automation", {
+    name: "poller-github",
+    sessionID: stopped.sessionID,
+    trigger: { type: "every", every: "1 hour" },
+    action: { type: "code", code: "return { state: args };", args: stopped.state }
+  });
+  assert.equal(recreated.status, 200, recreated.text);
+  const recreatedId = recreated.json.data.id;
+  await server.call("POST", "/api/experimental/automation/" + recreatedId + "/run");
+  await waitFor(async () => {
+    const current = (await server.call("GET", "/api/experimental/automation/" + recreatedId)).json.data;
+    return JSON.stringify(current.state) === JSON.stringify(stopped.state);
+  }, "the recreated poller to adopt the live state");
+
+  // The delivered stamp is in the Runner ledger, so the recreated queue is not
+  // delivered twice.
+  runRunner(box, server);
+  const texts = await userTexts(server, id);
+  assert.equal(texts.filter((text) => text.includes(entry.text)).length, 1, "no duplicate delivery");
 });
