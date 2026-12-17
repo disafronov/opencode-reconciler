@@ -632,6 +632,50 @@ const previous = { ...previousState, pending: (previousState.pending || []).map(
 delete previous.invitations;
 delete previous.invitationsError;
 
+// ---- queue acknowledgement ------------------------------------------------
+// The runner is the only writer of the delivery ledger, so its last output is
+// the acknowledgement source: a JSON line naming, per poller, the stamp of
+// every queued entry it already delivered. Dropping exactly those entries
+// keeps the admission budget for undelivered work. A missing runner, an
+// unreadable namespace, a truncated or stale output all keep the queue: an
+// entry is never dropped without an exact key and stamp match.
+const ACK_VERSION = 1;
+async function readRunnerAcks() {
+  try {
+    const listing = await tools.automation.list();
+    const automations = listing && Array.isArray(listing.automations) ? listing.automations : [];
+    const runner = automations.find((entry) => entry && entry.name === "runner");
+    if (!runner || typeof runner.lastOutput !== "string") return null;
+    const lines = runner.lastOutput.split("\n").reverse();
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        const value = JSON.parse(line);
+        if (value && value.version === ACK_VERSION && value.ack && typeof value.ack === "object" && !Array.isArray(value.ack)) {
+          return value.ack;
+        }
+      } catch (err) {
+        // A diagnostic line before the protocol, not the protocol itself.
+      }
+    }
+  } catch (err) {
+    console.error("runner acknowledgement unavailable: " + (err && err.message ? err.message : err));
+  }
+  return null;
+}
+const runnerAcks = await readRunnerAcks();
+const ownAcks = runnerAcks && runnerAcks[AUTOMATION] && typeof runnerAcks[AUTOMATION] === "object"
+  ? runnerAcks[AUTOMATION]
+  : null;
+if (ownAcks) {
+  const kept = previous.pending.filter((entry) =>
+    !entry || typeof entry.key !== "string" || typeof ownAcks[entry.key] !== "string" || ownAcks[entry.key] !== entry.stamp);
+  if (kept.length !== previous.pending.length) {
+    console.log("pruned " + (previous.pending.length - kept.length) + " acknowledged queue entr(ies)");
+    previous.pending = kept;
+  }
+}
+
 // The policy texts a v3 queue still needs: the current one is state.policy,
 // older versions are kept per referenced entry until that entry leaves the
 // queue. Unreferenced versions are forgotten.
@@ -929,6 +973,9 @@ if (error) {
     // appends the version each entry was queued under.
     policy: GITHUB_INSTRUCTIONS,
     policies: policyState(previous.pending),
+    // The admission budget is published so the runner reports queue pressure
+    // against the real number instead of a copy.
+    queueBudget: PENDING_BUDGET_BYTES,
     lastError: clip(error, 400),
     reported: report.reported,
     pendingReports: report.pendingReports
@@ -1430,6 +1477,9 @@ return fitOutput({
   // queued before a policy update.
   policy: GITHUB_INSTRUCTIONS,
   policies: policyState(pending),
+  // The admission budget is published so the runner reports queue pressure
+  // against the real number instead of a copy.
+  queueBudget: PENDING_BUDGET_BYTES,
   seen,
   reviewEpoch,
   pending,

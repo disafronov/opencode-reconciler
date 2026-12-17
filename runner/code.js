@@ -47,6 +47,15 @@ const EXHAUSTED = /* RUNNER_TEXT:exhausted */ null;
 
 // Sessions started per pass; the next pass continues the queue.
 const MAX_START = 3;
+// Queue pressure reporting: a poller queue close to its admission budget means
+// new tickets will be deferred, which is worth waking the system session for.
+// Warning and critical are distinct levels; the report is deduplicated by level
+// and by the oldest delivered entry, so a changing size does not wake the
+// session every minute.
+const QUEUE_WARNING_RATIO = 0.8;
+const QUEUE_CRITICAL_RATIO = 0.9;
+// Mirrors the poller's admission budget when its state does not carry it.
+const DEFAULT_QUEUE_BUDGET_BYTES = 20000;
 const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
@@ -973,29 +982,35 @@ function pass() {
   cleanupOrphanWorktrees(inventory);
   cleanupStaleSessions(allSessions, active, skip);
   const list = (api("get", "/api/experimental/automation") || {}).data || [];
-  dispatch(list, active, skip);
+  const ack = dispatch(list, active, skip);
 
   // Never run two recovery writers during migration. A failed legacy removal
   // is retried by the reconciler. Dispatch and its durable commit come first.
-  if (list.some(a => a.name === "nudger" && a.sessionID === SYSTEM_SESSION &&
+  const legacyNudger = list.some(a => a.name === "nudger" && a.sessionID === SYSTEM_SESSION &&
       a.action?.type === "shell" &&
-      a.action.command?.startsWith("node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode"))) return;
-  try {
-    // Reuse the complete inventory, oldest first. A missing system session
-    // disables destructive cleanup but does not invalidate a complete listing.
-    if (inventory.sessions) recoverSessions(inventory.sessions.slice().reverse(), active, skip);
-  } catch (err) {
-    recoveryReports.reportFailure("recovery pass", err);
-  } finally {
-    recoveryReports.flushFailures();
+      a.action.command?.startsWith("node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode"));
+  if (!legacyNudger) {
+    try {
+      // Reuse the complete inventory, oldest first. A missing system session
+      // disables destructive cleanup but does not invalidate a complete listing.
+      if (inventory.sessions) recoverSessions(inventory.sessions.slice().reverse(), active, skip);
+    } catch (err) {
+      recoveryReports.reportFailure("recovery pass", err);
+    } finally {
+      recoveryReports.flushFailures();
+    }
   }
+  // The machine protocol is published last, after the delivery ledger is
+  // durable: a lost acknowledgement only delays a prune, while the next pass
+  // publishes the same entries again from the ledger.
+  publishAcks(ack);
 }
 
 function dispatch(list, active, skip) {
   const pollers = list.filter((entry) => String(entry.name || "").indexOf(POLLER_PREFIX) === 0);
   if (pollers.length === 0) {
     log("no " + POLLER_PREFIX + "* automation");
-    return;
+    return {};
   }
   let ledger;
   try {
@@ -1005,9 +1020,10 @@ function dispatch(list, active, skip) {
     // duplicate everything the ledger already acknowledged.
     log(err.message + "; skipping pass");
     reportFailure("read runner ledger", err);
-    return;
+    return {};
   }
   const processed = ledger.processed || {};
+  const ackCursor = Number.isSafeInteger(ledger.ackCursor) && ledger.ackCursor >= 0 ? ledger.ackCursor : 0;
 
   const fallback = api("get", "/api/model/default");
   const model = fallback && fallback.data
@@ -1020,6 +1036,12 @@ function dispatch(list, active, skip) {
   for (const poller of pollers) {
   if (started >= MAX_START) break;
   const state = poller.state || {};
+  // One poller with a corrupt state must not stop the other pollers: its
+  // queue is left untouched and reported, the rest keep draining.
+  if (state.pending !== undefined && !Array.isArray(state.pending)) {
+    reportFailure("read poller queue", "pending is not an array", poller.name);
+    continue;
+  }
   const pending = state.pending || [];
   for (const entry of pending) {
     if (started >= MAX_START) break;
@@ -1123,7 +1145,107 @@ function dispatch(list, active, skip) {
   }
   }
 
-  if (changed) writeLedgerAtomic(LEDGER, { processed });
+  reportQueuePressure(pollers, processed);
+  const { ack, cursor } = collectAcks(pollers, processed, ackCursor);
+  // The ledger is durable before the acknowledgement is published: a crash in
+  // between loses only the ACK, which the next pass rebuilds from the ledger.
+  if (changed || cursor !== ackCursor) writeLedgerAtomic(LEDGER, { processed, ackCursor: cursor });
+  return ack;
+}
+
+// ---- queue acknowledgement ------------------------------------------------
+// The runner is the only writer of the delivery ledger, so it is the only
+// source of queue acknowledgements: after the ledger is durable it publishes,
+// on stdout, the stamp of every queued entry it already delivered. A poller
+// reads this automation's last output and drops exactly those entries from its
+// pending queue; an entry is never dropped on a delivery guess.
+//
+// The automation output is capped at 32 KiB, so a large acknowledgement set is
+// published in rotating slices: the cursor is kept in the ledger and advances
+// past the published slice, so every poller is served across runs and no
+// poller starves.
+const ACK_VERSION = 1;
+const ACK_BUDGET_BYTES = 30000;
+
+// UTF-8 byte length of a string, the unit the automation output limit uses.
+// The shell automation sandbox does not guarantee Buffer or TextEncoder (the
+// poller counts code points for the same reason), so count them directly.
+function utf8Length(text) {
+  let bytes = 0;
+  for (const char of String(text)) {
+    const code = char.codePointAt(0);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
+
+// The acknowledgement map for one pass: every pending entry whose exact stamp
+// the ledger records as delivered, as a rotating slice that fits the budget.
+// The order is stable (poller name, then queue order) so the rotation is fair.
+function collectAcks(pollers, processed, cursor) {
+  const all = [];
+  const ordered = pollers.slice().sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  for (const poller of ordered) {
+    const name = String(poller.name || "");
+    const pending = poller.state && Array.isArray(poller.state.pending) ? poller.state.pending : [];
+    for (const entry of pending) {
+      if (!entry || typeof entry.key !== "string" || !entry.key) continue;
+      if (typeof entry.stamp !== "string" || !entry.stamp) continue;
+      if (processed[name + "|" + entry.key] !== entry.stamp) continue;
+      all.push({ poller: name, key: entry.key, stamp: entry.stamp });
+    }
+  }
+  const ack = {};
+  if (all.length === 0) return { ack, cursor: 0 };
+  const start = cursor % all.length;
+  let emitted = 0;
+  for (let offset = 0; offset < all.length; offset += 1) {
+    const item = all[(start + offset) % all.length];
+    ack[item.poller] = ack[item.poller] || {};
+    ack[item.poller][item.key] = item.stamp;
+    // Always publish at least one entry: one entry larger than the budget must
+    // not wedge the rotation.
+    if (emitted > 0 && utf8Length(JSON.stringify({ version: ACK_VERSION, ack })) > ACK_BUDGET_BYTES) {
+      delete ack[item.poller][item.key];
+      if (Object.keys(ack[item.poller]).length === 0) delete ack[item.poller];
+      break;
+    }
+    emitted += 1;
+  }
+  return { ack, cursor: (start + emitted) % all.length };
+}
+
+// The machine protocol of this automation: one JSON line on stdout, written
+// last. Everything else the pass says goes to the container journal or stderr,
+// so a consumer reads the last JSON line without parsing diagnostics.
+function publishAcks(ack) {
+  // console.log is the automation's stdout in the runtime (the sandbox exposes
+  // no process object), and it stays the only thing written there.
+  console.log(JSON.stringify({ version: ACK_VERSION, ack }));
+}
+
+// Report a poller queue that is close to its admission budget. The message
+// names the level and the oldest already delivered entry: both are stable
+// between passes, so the reporter deduplicates instead of waking the system
+// session every minute. The changing numbers live in the context only.
+function reportQueuePressure(pollers, processed) {
+  for (const poller of pollers) {
+    const state = poller.state || {};
+    const pending = Array.isArray(state.pending) ? state.pending : [];
+    if (pending.length === 0) continue;
+    const budget = Number(state.queueBudget) > 0 ? Number(state.queueBudget) : DEFAULT_QUEUE_BUDGET_BYTES;
+    const bytes = utf8Length(JSON.stringify(pending));
+    const ratio = bytes / budget;
+    if (ratio < QUEUE_WARNING_RATIO) continue;
+    const level = ratio >= QUEUE_CRITICAL_RATIO ? "critical" : "warning";
+    const delivered = pending.filter((entry) => entry && entry.stamp && processed[poller.name + "|" + entry.key] === entry.stamp);
+    const oldest = delivered.length > 0 ? delivered[0].key : "none";
+    reportFailure(
+      "queue pressure (" + level + ")",
+      new Error(poller.name + " queue is above its " + level + " level; oldest delivered entry: " + oldest),
+      "entries=" + pending.length + " bytes=" + bytes + "/" + budget + " delivered=" + delivered.length
+    );
+  }
 }
 
 main();
