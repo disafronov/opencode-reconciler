@@ -1,7 +1,7 @@
 # opencode-reconciler
 
 Automation for an [OpenCode](https://opencode.ai) integration worker: one
-reconciler service and the three native automations it keeps registered, all
+reconciler service and the two native automations it keeps registered, all
 developed and tested here. The reconciler is published as a standalone Docker
 image, `ghcr.io/disafronov/opencode-reconciler`, so a deployment only mounts
 configuration and consumes the image.
@@ -15,10 +15,9 @@ automation payloads, managed externally through the OpenCode CLI/API.
 |---|---|---|
 | Reconciler | 60 seconds (`RECONCILE_INTERVAL`) | Converges the system session and automation definitions. |
 | GitHub poller | 5 minutes | Detects GitHub activity and queues work. |
-| Runner | 1 minute | Delivers queued work, provisions worktrees and performs cleanup. |
-| Nudger | 10 minutes | Nudges recently stopped ticket sessions without a detected result or conclusion. |
+| Runner | 1 minute | Delivers queued work, recovers unfinished sessions and manages worktrees. |
 
-The reconciler runs in its own service. The other three loops use native
+The reconciler runs in its own service. The other two loops use native
 OpenCode automations, registered by the reconciler from the payloads in
 [`dispatch/`](dispatch/README.md). That directory documents the session
 identity, failure reporting, queue and delivery guarantees.
@@ -30,8 +29,7 @@ identity, failure reporting, queue and delivery guarantees.
 | `dispatch/reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
 | `dispatch/*.automation.json` | Generated automation payloads (build artifacts, not committed; generated into the image and by the test targets). |
 | `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
-| `runner/` | Source of the queue runner (`code.js`) and its final-response contract (`instructions.txt`). |
-| `nudger/` | Source of the session nudger (`code.js`) and its recovery texts. |
+| `runner/` | Source of the queue runner (`code.js`) and its execution and recovery templates. |
 | `lib/` | Shared automation helpers (logging, API, ledger). |
 | `build-payload.js` | Generates the payloads in `dispatch/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |

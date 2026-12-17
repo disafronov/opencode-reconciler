@@ -35,7 +35,7 @@ function convergedSession(overrides) {
 // Runs one reconciler pass against a mock OpenCode API.
 // `respond(request)` returns {status, body} for a recorded request of the
 // shape {method, path, body}; the resolved value lists the requests in order.
-function run(respond, env) {
+function run(respond, env, files = {}) {
   return new Promise((resolve, reject) => {
     const requests = [];
     const server = http.createServer((req, res) => {
@@ -55,6 +55,7 @@ function run(respond, env) {
     });
     server.listen(0, "127.0.0.1", () => {
       const dispatchDir = fs.mkdtempSync(path.join(os.tmpdir(), "reconciler-test-"));
+      for (const [name, content] of Object.entries(files)) fs.writeFileSync(path.join(dispatchDir, name), content);
       // An explicit environment: inherited values must not leak into a test.
       const childEnv = Object.assign(
         {
@@ -196,3 +197,39 @@ test("makes no writes when the session is already converged", async () => {
   const writes = requests.filter((request) => request.method !== "GET");
   assert.deepEqual(writes, []);
 });
+
+const automationPath = "/api/experimental/automation";
+const legacy = {
+  name: "nudger", id: "legacy", sessionID: "ses_system",
+  action: { type: "shell", command: "node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nNUDGER_EOF" }
+};
+const upgradeFiles = {
+  "runner.automation.json": fs.readFileSync(path.join(__dirname, "../dispatch/runner.automation.json")),
+  // A stale artifact must not re-register the retired job.
+  "nudger.automation.json": JSON.stringify(legacy)
+};
+
+for (const mode of ["rejected", "paused", "active"]) {
+  test("legacy retirement with " + mode + " replacement Runner", async () => {
+    const session = convergedSession();
+    const entries = [
+      legacy,
+      { ...legacy, id: "foreign", sessionID: "ses_other" },
+      { ...legacy, id: "custom", action: { type: "shell", command: "echo unrelated" } }
+    ];
+    const { requests } = await run(request => {
+      if (request.path === "/api/session/ses_system") return { body: { data: session } };
+      if (request.path === "/api/model/default") return { body: { data: session.model } };
+      if (request.path === automationPath && request.method === "GET") return { body: { data: entries } };
+      if (request.path === automationPath && request.method === "POST") {
+        if (mode === "rejected") return { status: 403 };
+        entries.push({ ...request.body, id: "new", status: mode });
+        return { body: { data: entries.at(-1) } };
+      }
+      return { status: 204 };
+    }, {}, upgradeFiles);
+    assert.deepEqual(requests.filter(r => r.method === "POST").map(r => r.body.name), ["runner"]);
+    assert.deepEqual(requests.filter(r => r.method === "DELETE").map(r => r.path),
+      mode === "active" ? [automationPath + "/legacy"] : []);
+  });
+}

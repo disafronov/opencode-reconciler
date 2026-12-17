@@ -188,12 +188,6 @@ const RUNNER_ENV = {
   WORKTREE_LOCK_NAME: "worktree-lock"
 };
 
-const NUDGER_ENV = {
-  OPENCODE_SERVER: "http://server",
-  SYSTEM_SESSION_ID: "ses_system",
-  DISPATCH_STATE_DIR: "/state"
-};
-
 function reportPrompts(calls) {
   return calls.filter((call) => call.method === "post" && call.endpoint === "/api/session/ses_system/prompt");
 }
@@ -491,7 +485,12 @@ function nudgerApi(overrides = {}, state = {}) {
   ];
   const defaults = {
     "get /api/session/active": () => ({ data: {} }),
-    "get /api/session?limit=100&order=asc": () => ({ data: [session], cursor: { next: null } }),
+    "get /api/session?limit=100": () => ({
+      data: [{ id: "ses_system", location: { directory: "/srv" } }, { ...session, location: { directory: "/srv/test" } }],
+      cursor: { next: null }
+    }),
+    "get /api/session": () => ({ data: [] }),
+    "get /api/experimental/automation": () => ({ data: [] }),
     ["get " + NUDGER_ENDPOINT]: () => ({ data: session }),
     ["get " + NUDGER_ENDPOINT + "/inbox"]: () => ({ data: [] }),
     ["get " + NUDGER_ENDPOINT + "/message?limit=100&order=desc"]: () => ({ data: messages, cursor: { next: null } }),
@@ -505,7 +504,7 @@ function nudgerApi(overrides = {}, state = {}) {
   };
 }
 function runNudger(files, handler, env = {}) {
-  return runShell(shellScript("nudger.automation.json", "NUDGER_EOF"), {...NUDGER_ENV, ...env}, files, handler);
+  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), {...RUNNER_ENV, ...env}, files, handler);
 }
 function recoveryCalls(calls) {
   return calls.filter(c => c.method === "post" && c.endpoint === NUDGER_ENDPOINT + "/prompt");
@@ -725,4 +724,28 @@ test("poller delivers every queued report instead of dropping the oldest", async
   assert.equal(new Set(prompts).size, 25, "every report is delivered exactly once");
   const extra = await runPoller(tools, state);
   assert.equal(extra.result.send, undefined);
+});
+
+test("Runner keeps dispatch progress when recovery state is corrupt", () => {
+  const files = new Map([["/state/nudger.json", "broken"]]);
+  const result = runNudger(files, nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [
+      { name: "poller-gitlab", state: { pending: [{ key: "team/app#3", stamp: "S", dispatch: false }] } }
+    ] }),
+    "get /api/model/default": () => ({ data: null })
+  }));
+  assert.equal(JSON.parse(files.get("/state/runner.json")).processed["poller-gitlab|team/app#3"], "S");
+  assert.equal(files.get("/state/nudger.json"), "broken");
+  assert.match(reportPrompts(result.calls)[0].payload.text, /ledger corrupt/);
+});
+
+test("Runner defers recovery while the generated predecessor is still registered", () => {
+  const result = runNudger(new Map(), nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [{
+      name: "nudger", sessionID: "ses_system",
+      action: { type: "shell", command: "node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nNUDGER_EOF" }
+    }] })
+  }));
+  assert.deepEqual(recoveryCalls(result.calls), []);
+  assert.deepEqual(reportPrompts(result.calls), []);
 });

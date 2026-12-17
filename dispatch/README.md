@@ -1,6 +1,6 @@
 # Integration dispatch
 
-Desired-state bundle for the integration worker: one system session and three
+Desired-state bundle for the integration worker: one system session and two
 native OpenCode automations, managed externally through the OpenCode CLI/API.
 No dispatcher plugin is required.
 
@@ -10,10 +10,9 @@ No dispatcher plugin is required.
 |---|---|---|
 | Reconciler | 60 seconds (`RECONCILE_INTERVAL`; same default in `reconciler.js`) | Converges the system session and automation definitions. |
 | GitHub poller | 5 minutes | Detects GitHub activity and queues work. |
-| Runner | 1 minute | Delivers queued work, provisions worktrees and performs cleanup. |
-| Nudger | 10 minutes | Recovers and verifies dispatcher-owned sessions. |
+| Runner | 1 minute | Delivers queued work, recovers unfinished sessions and manages worktrees. |
 
-The reconciler runs in a separate Compose service. The other three loops use
+The reconciler runs in a separate Compose service. The other two loops use
 native OpenCode automations.
 
 Each reconciliation pass:
@@ -32,8 +31,11 @@ Each reconciliation pass:
      state (or the existing bootstrap seed) forward;
    - resumes it when not active.
 
-The bundle defines the desired automations; the reconciler does not prune
-automations whose payload files have been removed.
+On upgrade, the reconciler retires the generated standalone `nudger` on the
+system session only after the combined Runner is active. Runner leaves recovery
+to the old job until it disappears. Existing recovery ledgers and prompt IDs
+remain valid. `NUDGER_INTERVAL` is obsolete. Other removed payloads do not
+cause automatic deletion.
 
 ## System session
 
@@ -66,8 +68,8 @@ context and an instruction to investigate and fix or report. There is no
 central collector and no cross-automation reporting. Expected conditions (lock
 contention, backoff retries, normal skips) are only logged.
 
-Runner and Nudger post each notification through the OpenCode API and keep
-undelivered reports pending in their ledger (`runner-reports.json`,
+Runner posts each notification through the OpenCode API and keeps
+undelivered reports pending in separate dispatch and recovery ledgers (`runner-reports.json`,
 `nudger-reports.json` in `$DISPATCH_STATE_DIR`). A pending report is retried on
 later passes, even healthy ones, and moves to the delivered fingerprints only
 after the delivery succeeded; identical failures are deduplicated.
@@ -87,8 +89,7 @@ is retried instead of being marked as reported.
 |---|---|
 | `reconciler.js` | One reconciliation pass (supports `--dry-run`). |
 | `poller-github.automation.json` | GitHub work poller: turns activity into the queue and processes notifications when that backend is available. |
-| `runner.automation.json` | Queue delivery, session and worktree lifecycle. |
-| `nudger.automation.json` | Detects and nudges potentially unfinished sessions. |
+| `runner.automation.json` | Queue delivery, recovery, session and worktree lifecycle. |
 
 The payloads are generated from the sources at the repository root
 (`make payload`); they are build artifacts and are not committed. The
@@ -175,7 +176,7 @@ context, and source-specific reporting. GitHub policy (including PR closing
 keywords) lives in `poller/github/instructions.txt`. Runner owns generic execution
 and isolation; its execution instructions live in `runner/instructions.txt`.
 The two texts are embedded at build time. The initial work prompt explicitly forbids unsolicited completion markers.
-Only Nudger's separate verification prompt
+Only Runner's separate verification prompt
 requests `[DISPATCH:COMPLETED]` after the agent checks the current assignment
 and actual results.
 
@@ -247,7 +248,7 @@ reported to the system session; pending work remains retryable.
 ## Updating a poller
 
 The automation payloads are build artifacts: edit the source
-(`poller/`, `runner/`, `nudger/` or `lib/`) and run
+(`poller/`, `runner/` or `lib/`) and run
 `make payload` to regenerate them locally. The JSON is never committed; the
 Docker build generates it in a builder stage. The reconciler picks the
 change up on its next pass and reseeds the automation from its live state.
@@ -269,7 +270,8 @@ has unpushed commits or has live processes inside it is kept - processes are
 never killed - and removal uses `git worktree remove` without `--force`, so git
 itself refuses a worktree that changed after the check.
 
-The nudger does not clean worktrees. It inspects all pages of dispatcher-owned
+Runner checks for recovery on every pass, even without a poller. It skips sessions
+removed or dispatched in the same pass. It inspects all pages of dispatcher-owned
 sessions, ignores active and archived sessions, and accepts only a successful
 execution whose final assistant text is exactly `[DISPATCH:COMPLETED]`. A turn
 the user interrupted deliberately is preserved: the interrupt settles the turn
@@ -284,7 +286,7 @@ IDs and metadata. `NUDGER_MAX_RECOVERY_PROMPTS` defaults
 to 3; set it in the reconciler environment (`.reconciler.env`), with 0 disabling
 extra prompts. Exhaustion is persisted per assignment in `nudger.json` and
 reported once to the system session; new assignments get a fresh budget.
-Text templates live in `nudger/` and are embedded only during payload generation.
+Text templates live in `runner/` and are embedded only during payload generation.
 
 The reconciler talks to the server over plain HTTP with Basic auth (user
 `opencode`), so it needs the OpenCode server password when the server enables

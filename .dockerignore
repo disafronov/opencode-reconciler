@@ -3,7 +3,6 @@
 *
 !build-payload.js
 !lib/
-!nudger/
 !poller/
 !runner/
 !dispatch/
