@@ -63,7 +63,7 @@ const payload = {
   },
   action: {
     type: "code",
-    code: bundle([], code),
+    code: bundle(["queue"], code),
   },
 };
 
@@ -75,7 +75,7 @@ fs.rmSync(path.join(out, "nudger.automation.json"), { force: true });
 const source = embedInstructions(path.join(here, "runner", "code.js"), "runner")
   .replace(/\/\* RUNNER_TEXT:(recovery|exhausted) \*\/ null/g, (_, name) =>
     JSON.stringify(fs.readFileSync(path.join(here, "runner", name + ".txt"), "utf8").trimEnd()));
-const runner = bundle(["log", "api", "ledger"], source);
+const runner = bundle(["log", "api", "ledger", "queue"], source);
 const runnerPayload = {
   name: "runner",
   trigger: {
