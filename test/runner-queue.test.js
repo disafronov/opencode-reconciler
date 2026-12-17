@@ -692,6 +692,23 @@ test("queue pressure is reported once per level, not every pass", (t) => {
   assert.match(consolePrompts(critical)[0].payload.text, /queue pressure \(critical\)/);
 });
 
+test("the poller's last output synchronizes the pressure report", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { text: "x".repeat(900) });
+  const bytes = Buffer.byteLength(JSON.stringify([entry]), "utf8");
+  // No queueBudget in the state: the budget comes from the poller's protocol
+  // document, and its failed last pass is carried into the report context.
+  const status = JSON.stringify({ version: 1, ok: false, queueBudget: Math.ceil(bytes / 0.85) });
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: [entry] }, lastOutput: "noise\n" + status }]
+  }), { ledger: { processed: { [LEDGER_KEY]: STAMP } } });
+  const consolePrompts = prompts(result).filter((call) => call.endpoint === "/api/session/ses_system/prompt");
+  assert.equal(consolePrompts.length, 1);
+  assert.match(consolePrompts[0].payload.text, /queue pressure \(warning\)/);
+  assert.match(consolePrompts[0].payload.text, /lastPass=failed/);
+});
+
 test("runner identifies sessions by source and item, not the display title", (t) => {
   const box=sandbox();
   t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));

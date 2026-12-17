@@ -124,9 +124,15 @@ being silently replaced.
 
 ### Queue acknowledgement
 
-The runner is the only writer of the delivery ledger, so it is also the only
-source of acknowledgements. After the ledger is durable it publishes, as the
-last JSON line of its automation output:
+Both automations keep their own state and exchange the other's automation
+output to synchronize it. Each publishes one JSON protocol line as its last
+output line. The runtime wraps the output itself (an exit code for a shell
+automation, the delivery target for a code automation) and diagnostics may
+follow, so a consumer always reads the last valid JSON line, never the whole
+string.
+
+The runner is the only writer of the delivery ledger, so it publishes the
+acknowledgements:
 
 ```json
 { "version": 1, "ack": { "poller-github": { "<owner>/<repo>#<n>": "<stamp>" } } }
@@ -137,15 +143,27 @@ ledger records as delivered are acknowledged. Each poller reads the runner's
 last output at the start of its next run and drops exactly the acknowledged
 entries; a missing runner, an unavailable automation namespace, a truncated or
 stale acknowledgement all keep the queue - an entry is never dropped without
-an exact key and stamp match. Diagnostics stay out of the machine protocol.
+an exact key and stamp match.
+
+The poller publishes the status of its pass:
+
+```json
+{ "version": 1, "at": "<ISO time>", "ok": true, "stopped": false, "incomplete": false,
+  "pending": 3, "queueBudget": 20000, "pruned": 2, "error": null }
+```
+
+The runner reads it for the queue budget and the health of the poller's last
+pass (a failed pass is noted in the pressure report context); the poller's
+state stays authoritative for the queue itself.
 
 The automation output is capped (32 KiB), so a large acknowledgement set is
 published in rotating slices (30 000-byte budget): the rotation cursor is kept
 in the runner ledger, so every poller is served across runs and none starves.
-The poller publishes its admission budget as `state.queueBudget`; the runner
-reports queue pressure to the system session at 80% (warning) and 90%
-(critical) of it, deduplicated by level and the oldest delivered entry so a
-changing queue size does not wake the session every minute.
+The poller publishes its admission budget as `state.queueBudget` (and in its
+status); the runner reports queue pressure to the system session at 80%
+(warning) and 90% (critical) of it, deduplicated by level and the oldest
+delivered entry so a changing queue size does not wake the session every
+minute.
 
 The same bounded retention that keeps notification-origin work also keeps any
 queued work the current pass did not inspect - for example search-origin work

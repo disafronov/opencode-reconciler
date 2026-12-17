@@ -369,11 +369,31 @@ function runnerOutput(ack) {
 
 const QUIET = { notifications: [], dismiss: [] };
 
+// Run one poll while capturing what it writes to the console: its last line is
+// the machine-readable status the runner reads.
+async function pollWithOutput(fixture, state) {
+  const lines = [];
+  const saved = { log: console.log, error: console.error };
+  console.log = (...parts) => lines.push(parts.join(" "));
+  console.error = (...parts) => lines.push(parts.join(" "));
+  try {
+    return { result: await poll(fixture, state), lines };
+  } finally {
+    console.log = saved.log;
+    console.error = saved.error;
+  }
+}
+
 test("a delivered queue entry is pruned by the runner acknowledgement", async () => {
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const result = await poll({
     ...QUIET,
-    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-github": { [entry.key]: entry.stamp } }) }]
+    automations: [{
+      name: "runner",
+      // The runtime wraps the output and diagnostics follow the protocol line:
+      // the last valid JSON line is the acknowledgement.
+      lastOutput: "Prompted ses_test\nnoise\n" + runnerOutput({ "poller-github": { [entry.key]: entry.stamp } }) + "\ntrailing diagnostic"
+    }]
   }, {
     pending: [entry],
     seen: { "o/r#9": { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" } }
@@ -428,6 +448,26 @@ test("a missing, corrupt or unavailable acknowledgement keeps the queue", async 
 test("the queue budget is published for the runner pressure report", async () => {
   const result = await poll(QUIET, null);
   assert.equal(result.state.queueBudget, 20000);
+});
+
+test("the poller publishes a valid JSON status as its last output line", async () => {
+  const { result, lines } = await pollWithOutput(QUIET, null);
+  const status = JSON.parse(lines[lines.length - 1]);
+  assert.equal(status.version, 1);
+  assert.equal(status.ok, true);
+  assert.equal(status.stopped, false);
+  assert.equal(status.incomplete, false);
+  assert.equal(status.pending, 0);
+  assert.equal(status.queueBudget, 20000);
+  assert.equal(status.error, null);
+  assert.ok(result.state, "the status does not replace the returned state");
+});
+
+test("the poller status reports a failed pass with its error", async () => {
+  const { lines } = await pollWithOutput({ searchError: true }, null);
+  const status = JSON.parse(lines[lines.length - 1]);
+  assert.equal(status.ok, false);
+  assert.match(status.error, /search failed/);
 });
 
 
