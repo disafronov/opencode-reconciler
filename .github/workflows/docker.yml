@@ -10,23 +10,25 @@ name: "Docker"
     tags:
       - "v*"
 
-env:
-  # Use docker.io for Docker Hub if empty
-  REGISTRY: ghcr.io
-  # github.repository as <account>/<repo>
-  IMAGE_NAME: ${{ github.repository }}
+concurrency:
+  group: docker-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  docker:
-    name: "Docker"
+  validate:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-      # Required for cosign signing
-      id-token: write
-
+    permissions: {}
+    outputs:
+      aliases: ${{ steps.aliases.outputs.tags }}
+      pr-head-short-sha: ${{ steps.pr-head.outputs.sha }}
     steps:
+      - name: Shorten PR head SHA
+        id: pr-head
+        if: github.event_name == 'pull_request'
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: echo "sha=${SHA:0:7}" >> "$GITHUB_OUTPUT"
       - name: Validate release tag
         if: github.event_name == 'push'
         shell: bash
@@ -38,84 +40,132 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+      - name: Select floating tags
+        id: aliases
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
 
-      # Workaround: https://github.com/docker/build-push-action/issues/461
-      - name: Setup Docker buildx
-        uses: docker/setup-buildx-action@v4
+          pr = os.environ["PR"]
+          tag = os.environ["TAG"]
+          aliases = []
+          if pr:
+              aliases = [f"pr-{pr}"]
+          elif "-" not in tag:
+              major, minor, _ = map(int, tag[1:].split("."))
+              aliases = ["latest"]
+              if major:
+                  aliases.append(str(major))
+              if major or minor:
+                  aliases.append(f"{major}.{minor}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tags={json.dumps(aliases)}", file=output)
+          PY
 
-      # Login against a Docker registry
-      # https://github.com/docker/login-action
-      - name: Log into registry ${{ env.REGISTRY }}
-        uses: docker/login-action@v4.8.0
-        with:
-          registry: ${{ env.REGISTRY }}
+  docker:
+    name: Docker
+    needs: validate
+    uses: docker/github-builder/.github/workflows/build.yml@v1
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    with:
+      output: image
+      push: true
+      platforms: linux/amd64,linux/arm64
+      cache: true
+      cache-mode: max
+      set-meta-labels: true
+      meta-labels: |
+        ${{ github.event.pull_request.head.sha && format('image.pr.head.sha={0}', github.event.pull_request.head.sha) || '' }}
+      meta-images: ghcr.io/${{ github.repository }}
+      meta-flavor: |
+        latest=false
+      meta-tags: |
+        type=ref,event=pr,suffix=-${{ needs.validate.outputs.pr-head-short-sha }}
+        type=ref,event=pr,suffix=-${{ github.run_number }}.${{ github.run_attempt }}
+        type=semver,pattern={{version}}
+    secrets:
+      registry-auths: |
+        - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Extract metadata (tags, labels) for Docker
-      # https://github.com/docker/metadata-action
-      - name: Extract Docker metadata
-        id: meta
-        uses: docker/metadata-action@v6
+  reconcile:
+    name: Reconcile ${{ matrix.tag }}
+    needs: [validate, docker]
+    if: needs.validate.outputs.aliases != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.validate.outputs.aliases) }}
+    concurrency:
+      group: docker-reconcile-${{ matrix.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Install regctl
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 \
+            --output "$RUNNER_TEMP/regctl"
+          echo "5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4  $RUNNER_TEMP/regctl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/regctl"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Login to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reconcile floating tag
+        shell: bash
         env:
-          DOCKER_METADATA_PR_HEAD_SHA: "true"
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=ref,event=pr
-            type=ref,event=pr,suffix=-{{sha}}
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') && !startsWith(github.ref, 'refs/tags/v0.0.') }}
-            type=semver,pattern={{major}},enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') && !startsWith(github.ref, 'refs/tags/v0.') }}
-          flavor: |
-            latest=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref, '-rc.') }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          ALIAS: ${{ matrix.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
 
-      # Cache dependencies
-      # https://github.com/actions/cache
-      - name: Cache Docker layers
-        uses: actions/cache@v6
-        with:
-          path: /tmp/.buildx-cache
-          key: ${{ runner.os }}-multi-buildx-${{ github.event.pull_request.head.sha || github.sha }}
-          restore-keys: |
-            ${{ runner.os }}-multi-buildx
+          image = os.environ["IMAGE"].lower()
+          alias = os.environ["ALIAS"]
 
-      # Build and push Docker image with Buildx
-      # https://github.com/docker/build-push-action
-      - name: Build and push Docker image
-        id: build-and-push
-        uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: |
-            type=local,src=/tmp/.buildx-cache
-            type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
-          # Note the mode=max here
-          # More: https://github.com/moby/buildkit#--export-cache-options
-          # And: https://github.com/docker/buildx#--cache-tonametypetypekeyvalue
-          cache-to: |
-            type=local,mode=max,dest=/tmp/.buildx-cache,reset=true
-            type=inline
+          def regctl(*args):
+              return subprocess.check_output(["regctl", *args], text=True).strip()
 
-      # * SIGNING ##############################################################
+          tags = set(regctl("tag", "ls", image).splitlines())
+          candidates = []
+          for tag in tags:
+              if alias.startswith("pr-"):
+                  match = re.fullmatch(re.escape(alias) + r"-([0-9]+)\.([0-9]+)", tag)
+              else:
+                  match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+                  if alias != "latest" and not tag.startswith(alias + "."):
+                      continue
+              if match:
+                  candidates.append((tuple(map(int, match.groups())), tag))
 
-      # Install Cosign for all published images (PR, RC, and stable).
-      # https://github.com/sigstore/cosign-installer
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v3
-
-      # Sign the multi-platform image digest once, regardless of tag count.
-      # https://github.com/sigstore/cosign
-      - name: Sign the published Docker image
-        env:
-          IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          DIGEST: ${{ steps.build-and-push.outputs.digest }}
-        run: cosign sign --yes "${IMAGE}@${DIGEST}"
+          if not candidates:
+              raise RuntimeError(f"No version tags found for {alias}")
+          _, source = max(candidates)
+          digest = regctl("image", "digest", f"{image}:{source}")
+          target = f"{image}:{alias}"
+          if alias in tags and regctl("image", "digest", target) == digest:
+              print(f"{target} already points to {digest}")
+          else:
+              regctl("image", "copy", f"{image}@{digest}", target)
+              if regctl("image", "digest", target) != digest:
+                  raise RuntimeError(f"Digest mismatch for {target}")
+              print(f"{target} -> {source} ({digest})")
+          PY
