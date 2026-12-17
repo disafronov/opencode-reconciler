@@ -1,0 +1,55 @@
+// Regression tests for the payload build: text-template embedding and its
+// fail-fast validation.
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const test = require("node:test");
+
+const { embedTexts } = require("../build-payload.js");
+
+// A program file plus the templates next to it, in a throwaway directory.
+function program(t, source, templates) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "build-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [name, content] of Object.entries(templates || {})) {
+    fs.writeFileSync(path.join(dir, name), content);
+  }
+  const file = path.join(dir, "program.js");
+  fs.writeFileSync(file, source);
+  return file;
+}
+
+test("a text template becomes a string and a json template an object", (t) => {
+  const file = program(t,
+    "const A = /* RUNNER_TEXT:instructions */ null;\nconst B = /* RUNNER_TEXT:sources */ null;\n",
+    { "instructions.txt": "line one\nline two\n", "sources.json": JSON.stringify({ ci: "x" }) });
+  const code = embedTexts(file, "runner", ["instructions", "sources"]);
+  assert.match(code, /const A = "line one\\nline two";/);
+  assert.match(code, /const B = \{"ci":"x"\};/);
+});
+
+test("a missing required marker fails the build", (t) => {
+  const file = program(t, "const A = 1;\n", { "instructions.txt": "x" });
+  assert.throws(() => embedTexts(file, "runner", ["instructions"]),
+    /expected exactly one instructions marker, found 0/);
+});
+
+test("a duplicated required marker fails the build", (t) => {
+  const file = program(t, "const A = /* RUNNER_TEXT:instructions */ null;\nconst B = /* RUNNER_TEXT:instructions */ null;\n",
+    { "instructions.txt": "x" });
+  assert.throws(() => embedTexts(file, "runner", ["instructions"]),
+    /expected exactly one instructions marker, found 2/);
+});
+
+test("a marker without a template fails the build", (t) => {
+  const file = program(t, "const A = /* RUNNER_TEXT:missing */ null;\n", {});
+  assert.throws(() => embedTexts(file, "runner", []), /no text template named missing/);
+});
+
+test("an empty template fails the build", (t) => {
+  const file = program(t, "const A = /* RUNNER_TEXT:instructions */ null;\n", { "instructions.txt": "  \n" });
+  assert.throws(() => embedTexts(file, "runner", ["instructions"]), /instructions\.txt must not be empty/);
+});

@@ -8,21 +8,19 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const here = __dirname;
-// The assembled payloads are shipped in the runtime image next to the
-// reconciler.
-const out = path.join(here, "dist");
-// A fresh bundle every time: a stale payload from an older layout must not
-// survive in dist/.
-fs.rmSync(out, { recursive: true, force: true });
-fs.mkdirSync(out, { recursive: true });
+
 // Text templates are embedded at build time: a /* <MARKER>_TEXT:<name> */ null
 // marker becomes the JSON literal of <name>.txt (a string) or <name>.json (an
-// object) from the component directory. The artifact is self-contained, so
+// object) from the component directory. A required template must appear exactly
+// once, so a marker lost or duplicated by an edit fails the build instead of
+// shipping a program with a null constant. The artifact is self-contained:
 // nothing is read at runtime.
-function embedTexts(file, marker) {
+function embedTexts(file, marker, required) {
   const source = fs.readFileSync(file, "utf8");
   const directory = path.dirname(file);
-  return source.replace(new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:([a-z]+) \\*/ null", "g"), (match, name) => {
+  const seen = {};
+  const embedded = source.replace(new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:([a-z]+) \\*/ null", "g"), (match, name) => {
+    seen[name] = (seen[name] || 0) + 1;
     for (const extension of [".txt", ".json"]) {
       const template = path.join(directory, name + extension);
       if (!fs.existsSync(template)) continue;
@@ -32,8 +30,11 @@ function embedTexts(file, marker) {
     }
     throw new Error(marker + ": no text template named " + name);
   });
+  for (const name of required || []) {
+    if (seen[name] !== 1) throw new Error(marker + ": expected exactly one " + name + " marker, found " + (seen[name] || 0));
+  }
+  return embedded;
 }
-const code = embedTexts(path.join(here, "poller", "github", "code.js"), "poller");
 
 // The deployed automation is a build artifact: a header that says so, then the
 // shared library parts it uses, then the component program itself. There are
@@ -66,37 +67,51 @@ function bundle(libs, program) {
   return HEADER + "\n" + stripComments(body);
 }
 
-const payload = {
-  name: "poller-github",
-  sessionID: process.env.POLLER_SESSION_ID || "ses_github_assigned_work_poller",
-  trigger: {
-    type: "every",
-    every: "{{POLLER_INTERVAL:5 minutes}}",
-  },
-  action: {
-    type: "code",
-    code: bundle(["queue"], code),
-  },
-};
+// The complete deployment bundle.
+function build() {
+  // The assembled payloads are shipped in the runtime image next to the
+  // reconciler.
+  const out = path.join(here, "dist");
+  // A fresh bundle every time: a stale payload from an older layout must not
+  // survive in dist/.
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.mkdirSync(out, { recursive: true });
 
-fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
-console.log("poller-github.automation.json written");
+  const code = embedTexts(path.join(here, "poller", "github", "code.js"), "poller", ["instructions"]);
+  const payload = {
+    name: "poller-github",
+    sessionID: process.env.POLLER_SESSION_ID || "ses_github_assigned_work_poller",
+    trigger: {
+      type: "every",
+      every: "{{POLLER_INTERVAL:5 minutes}}",
+    },
+    action: {
+      type: "code",
+      code: bundle(["queue"], code),
+    },
+  };
 
-// A local rebuild must not leave the previous deployment's trigger behind:
-// dist/ is recreated at the start of the build.
-const source = embedTexts(path.join(here, "runner", "code.js"), "runner");
-const runner = bundle(["log", "api", "ledger", "queue"], source);
-const runnerPayload = {
-  name: "runner",
-  trigger: {
-    type: "every",
-    every: "{{RUNNER_INTERVAL:1 minute}}",
-  },
-  action: {
-    type: "shell",
-    command: "node <<'RUNNER_EOF'\n" + runner + "RUNNER_EOF",
-  },
-};
+  fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
+  console.log("poller-github.automation.json written");
 
-fs.writeFileSync(path.join(out, "runner.automation.json"), JSON.stringify(runnerPayload, null, 2) + "\n");
-console.log("runner.automation.json written");
+  const source = embedTexts(path.join(here, "runner", "code.js"), "runner", ["instructions", "recovery", "exhausted", "sources"]);
+  const runner = bundle(["log", "api", "ledger", "queue"], source);
+  const runnerPayload = {
+    name: "runner",
+    trigger: {
+      type: "every",
+      every: "{{RUNNER_INTERVAL:1 minute}}",
+    },
+    action: {
+      type: "shell",
+      command: "node <<'RUNNER_EOF'\n" + runner + "RUNNER_EOF",
+    },
+  };
+
+  fs.writeFileSync(path.join(out, "runner.automation.json"), JSON.stringify(runnerPayload, null, 2) + "\n");
+  console.log("runner.automation.json written");
+}
+
+if (require.main === module) build();
+
+module.exports = { embedTexts, stripComments, bundle, build };
