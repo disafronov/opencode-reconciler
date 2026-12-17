@@ -122,6 +122,31 @@ on the next pass (the API has no idempotency key). A missing ledger is a fresh
 start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
 being silently replaced.
 
+### Queue acknowledgement
+
+The runner is the only writer of the delivery ledger, so it is also the only
+source of acknowledgements. After the ledger is durable it publishes, as the
+last JSON line of its automation output:
+
+```json
+{ "version": 1, "ack": { "poller-github": { "<owner>/<repo>#<n>": "<stamp>" } } }
+```
+
+Only entries that are still present in a poller queue and whose exact stamp the
+ledger records as delivered are acknowledged. Each poller reads the runner's
+last output at the start of its next run and drops exactly the acknowledged
+entries; a missing runner, an unavailable automation namespace, a truncated or
+stale acknowledgement all keep the queue - an entry is never dropped without
+an exact key and stamp match. Diagnostics stay out of the machine protocol.
+
+The automation output is capped (32 KiB), so a large acknowledgement set is
+published in rotating slices (30 000-byte budget): the rotation cursor is kept
+in the runner ledger, so every poller is served across runs and none starves.
+The poller publishes its admission budget as `state.queueBudget`; the runner
+reports queue pressure to the system session at 80% (warning) and 90%
+(critical) of it, deduplicated by level and the oldest delivered entry so a
+changing queue size does not wake the session every minute.
+
 The same bounded retention that keeps notification-origin work also keeps any
 queued work the current pass did not inspect - for example search-origin work
 during a notification-only pass.

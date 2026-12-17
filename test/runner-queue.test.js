@@ -181,7 +181,7 @@ function run(box, payload, options) {
   }
   fs.writeFileSync(box.fixture, JSON.stringify(payload));
   fs.writeFileSync(box.calls, "");
-  const result = spawnSync("bash", ["-c", isolate(PAYLOAD.action.command, box)], {
+  const result = spawnSync("bash", ["-c", isolate(opts.command || PAYLOAD.action.command, box)], {
     encoding: "utf8",
     env: Object.assign({}, process.env, {
       PATH: box.bin + ":" + process.env.PATH,
@@ -218,6 +218,21 @@ function workPosts(result) {
 
 function workPrompts(result) {
   return prompts(result).filter((call) => call.endpoint.indexOf("/api/session/ses_system/") === -1);
+}
+
+// The machine protocol the runner publishes for the pollers: the last JSON
+// line on stdout (diagnostics may precede it).
+function ackOf(result) {
+  const lines = String(result.stdout || "").split("\n").filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    try {
+      const value = JSON.parse(lines[index]);
+      if (value && value.version === 1 && value.ack && typeof value.ack === "object") return value.ack;
+    } catch (err) {
+      // A diagnostic line, not the protocol.
+    }
+  }
+  return null;
 }
 
 test("a pending entry is delivered even when seen describes a newer bot event", (t) => {
@@ -563,6 +578,118 @@ test("runner waits for producer migration without acknowledging legacy queue ent
   assert.equal(workPosts(result).length,0);
   assert.equal(result.ledgerText,null);
   assert.match(result.stdout,/waiting for producer queue contract v2/);
+});
+
+// ---- queue acknowledgement ------------------------------------------------
+
+test("the runner publishes an acknowledgement for a delivered entry", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const result = run(box, fixture(box));
+  assert.deepEqual(ackOf(result), { "poller-github": { [entry.key]: entry.stamp } });
+});
+
+test("an already delivered entry is acknowledged without a second prompt", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const result = run(box, fixture(box), { ledger: { processed: { [LEDGER_KEY]: STAMP } } });
+  assert.equal(workPrompts(result).length, 0, "nothing is delivered again");
+  assert.deepEqual(ackOf(result), { "poller-github": { [entry.key]: entry.stamp } });
+});
+
+test("a changed stamp is not acknowledged before it is delivered", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const result = run(box, fixture(box, { active: { [workerId(entry)]: true } }), {
+    ledger: { processed: { [LEDGER_KEY]: "2026-12-14T07:00:00.000Z" } }
+  });
+  assert.deepEqual(ackOf(result), {}, "an old stamp never acknowledges the new activity");
+});
+
+test("acknowledgements are scoped to their poller even for the same key", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const other = item(box, { stamp: "2026-12-14T09:00:00.000Z" });
+  const result = run(box, fixture(box, {
+    automations: [
+      { name: "poller-github", state: { pending: [entry] } },
+      { name: "poller-gitlab", state: { pending: [other] } }
+    ],
+    active: { [workerId(entry)]: true, [workerId(other, "poller-gitlab")]: true }
+  }), { ledger: { processed: { [LEDGER_KEY]: STAMP } } });
+  assert.deepEqual(ackOf(result), { "poller-github": { [entry.key]: STAMP } });
+});
+
+test("no acknowledgement is published when the delivery ledger cannot be committed", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const fault = path.join(box.dir, "ledger-fault.js");
+  fs.writeFileSync(fault, LEDGER_FAULT);
+  const crashed = run(box, fixture(box), { env: { NODE_OPTIONS: "--require " + fault } });
+  assert.notEqual(crashed.status, 0);
+  assert.equal(ackOf(crashed), null, "the ACK waits for the durable ledger");
+});
+
+test("a large acknowledgement set rotates across runs instead of starving a poller", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entries = Array.from({ length: 6 }, (_, index) =>
+    item(box, { key: "acme/demo#" + (index + 1), number: index + 1, stamp: "2026-12-14T08:0" + index + ":00.000Z" }));
+  const pollers = [
+    { name: "poller-github", state: { pending: entries.slice(0, 3) } },
+    { name: "poller-gitlab", state: { pending: entries.slice(3) } }
+  ];
+  const processed = {};
+  for (const poller of pollers) for (const entry of poller.state.pending) processed[poller.name + "|" + entry.key] = entry.stamp;
+  // Inject a budget far below the complete set: every run publishes a slice.
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "runner.automation.json"), "utf8"));
+  const command = raw.action.command.replace("const ACK_BUDGET_BYTES = 30000;", "const ACK_BUDGET_BYTES = 120;");
+  const payload = { automations: pollers, active: {}, sessions: [systemSession()], model: { id: "test-model", providerID: "test" } };
+  const delivered = {};
+  let ledger = { processed };
+  for (let pass = 0; pass < 10; pass += 1) {
+    const result = run(box, payload, { ledger, command });
+    ledger = JSON.parse(result.ledgerText);
+    for (const [poller, acks] of Object.entries(ackOf(result) || {})) {
+      delivered[poller] = { ...(delivered[poller] || {}), ...acks };
+    }
+    if (Object.keys(delivered["poller-github"] || {}).length === 3 &&
+        Object.keys(delivered["poller-gitlab"] || {}).length === 3) break;
+  }
+  assert.deepEqual(delivered, {
+    "poller-github": Object.fromEntries(entries.slice(0, 3).map((entry) => [entry.key, entry.stamp])),
+    "poller-gitlab": Object.fromEntries(entries.slice(3).map((entry) => [entry.key, entry.stamp]))
+  }, "every poller's acknowledgements are eventually published");
+});
+
+test("queue pressure is reported once per level, not every pass", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { text: "x".repeat(900) });
+  const bytes = Buffer.byteLength(JSON.stringify([entry]), "utf8");
+  const state = (budget) => ({ pending: [entry], queueBudget: budget });
+  const payload = (budget) => ({
+    automations: [{ name: "poller-github", state: state(budget) }],
+    active: {},
+    sessions: [systemSession()],
+    model: { id: "test-model", providerID: "test" }
+  });
+  const ledger = { processed: { [LEDGER_KEY]: STAMP } };
+  const consolePrompts = (result) => prompts(result).filter((call) => call.endpoint === "/api/session/ses_system/prompt");
+
+  const warning = run(box, payload(Math.ceil(bytes / 0.85)), { ledger });
+  assert.equal(consolePrompts(warning).length, 1);
+  assert.match(consolePrompts(warning)[0].payload.text, /queue pressure \(warning\)/);
+  const again = run(box, payload(Math.ceil(bytes / 0.85)), { ledger });
+  assert.equal(consolePrompts(again).length, 0, "the same pressure is not reported twice");
+
+  const critical = run(box, payload(Math.ceil(bytes / 0.95)), { ledger });
+  assert.equal(consolePrompts(critical).length, 1, "a worse level is a new report");
+  assert.match(consolePrompts(critical)[0].payload.text, /queue pressure \(critical\)/);
 });
 
 test("runner identifies sessions by source and item, not the display title", (t) => {

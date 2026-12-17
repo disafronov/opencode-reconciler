@@ -113,6 +113,18 @@ function toolsFor(fixture) {
     };
   }
   const toolset = { github };
+  // The automation namespace lets the poller read the runner's last output.
+  // A fixture without it runs the poller exactly as a deployment that does
+  // not expose it.
+  if (fixture.automations !== undefined) {
+    toolset.automation = {
+      list: async () => {
+        (fixture.calls = fixture.calls || []).push({ tool: "automation_list", request: {} });
+        if (fixture.automationListError) throw new Error(fixture.automationListError);
+        return { now: "2026-12-17T00:00:00Z", automations: fixture.automations };
+      }
+    };
+  }
   return toolset;
 }
 
@@ -345,6 +357,67 @@ test("search-queued work survives a notification-only pass", async () => {
   const second = await poll(fixture, first.state);
   assert.equal(second.state.pending.length, 1);
   assert.equal(second.state.pending[0].key, "o/r#72");
+});
+
+// ---- queue acknowledgement ------------------------------------------------
+
+// The runner's machine protocol as its automation record carries it: one JSON
+// line naming, per poller, the stamp of every delivered queue entry.
+function runnerOutput(ack) {
+  return JSON.stringify({ version: 1, ack });
+}
+
+const QUIET = { notifications: [], dismiss: [] };
+
+test("a delivered queue entry is pruned by the runner acknowledgement", async () => {
+  const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
+  const result = await poll({
+    ...QUIET,
+    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-github": { [entry.key]: entry.stamp } }) }]
+  }, {
+    pending: [entry],
+    seen: { "o/r#9": { u: "2026-12-11T10:00:00Z", c: 0, e: "2026-12-11T10:00:00Z|human" } }
+  });
+  assert.deepEqual(result.state.pending, [], "the acknowledged entry leaves the queue");
+  assert.ok(result.state.seen["o/r#9"], "the seen cache is untouched");
+});
+
+test("an acknowledgement for an older stamp keeps the newer entry", async () => {
+  const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
+  const result = await poll({
+    ...QUIET,
+    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-github": { [entry.key]: "2026-12-11T09:00:00Z" } }) }]
+  }, { pending: [entry] });
+  assert.equal(result.state.pending.length, 1, "a stale acknowledgement never drops the entry");
+});
+
+test("an acknowledgement for another poller keeps the entry", async () => {
+  const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
+  const result = await poll({
+    ...QUIET,
+    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-gitlab": { [entry.key]: entry.stamp } }) }]
+  }, { pending: [entry] });
+  assert.equal(result.state.pending.length, 1);
+});
+
+test("a missing, corrupt or unavailable acknowledgement keeps the queue", async () => {
+  const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
+  const state = () => ({ pending: [entry] });
+  // No runner automation at all.
+  assert.equal((await poll({ ...QUIET, automations: [] }, state())).state.pending.length, 1);
+  // A runner that never ran.
+  assert.equal((await poll({ ...QUIET, automations: [{ name: "runner" }] }, state())).state.pending.length, 1);
+  // A truncated or foreign output.
+  assert.equal((await poll({ ...QUIET, automations: [{ name: "runner", lastOutput: "{\"version\":1,\"ack\":" }] }, state())).state.pending.length, 1);
+  // The namespace itself is unavailable (the default in every other test).
+  assert.equal((await poll(QUIET, state())).state.pending.length, 1);
+  // The listing fails.
+  assert.equal((await poll({ ...QUIET, automations: [], automationListError: "boom" }, state())).state.pending.length, 1);
+});
+
+test("the queue budget is published for the runner pressure report", async () => {
+  const result = await poll(QUIET, null);
+  assert.equal(result.state.queueBudget, 20000);
 });
 
 
