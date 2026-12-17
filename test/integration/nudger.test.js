@@ -1,4 +1,4 @@
-// Black-box integration tests for the Nudger automation against a real
+// Black-box integration tests for Runner recovery against a real
 // OpenCode server and CLI. Only the external model provider is mocked.
 "use strict";
 
@@ -18,7 +18,7 @@ const {
   ownedSessionID,
   readLedger,
   recoveryMessages,
-  runNudger,
+  runRunner,
   sandbox,
   sessionInfo,
   startServer,
@@ -58,10 +58,11 @@ test("a final reply that is exactly the marker needs no recovery", { timeout: 12
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: MARKER }));
 
   const { session } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0);
   assert.deepEqual(await inbox(server, session.id), []);
@@ -74,10 +75,11 @@ test("ordinary text triggers exactly one verification prompt", { timeout: 120000
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "I changed some files but I am not done." }));
 
   const { session, task } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
 
   const recovery = recoveryMessages(await messages(server, session.id));
@@ -95,10 +97,11 @@ test("a marker with extra text is not accepted as completion", { timeout: 120000
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: MARKER + " but there is more to do" }));
 
   const { session } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
@@ -109,13 +112,14 @@ test("a successful verification stops further prompts", { timeout: 120000 }, asy
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   // First the assignment answer, then the answer to the first recovery.
   mock.script((body, index) => ({ text: index === 0 ? "still working" : MARKER }));
 
   const { session } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
-  runNudger(box, server);
+  runRunner(box, server);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
@@ -126,21 +130,21 @@ test("exhaustion is persisted and reported to the system session exactly once", 
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
-  mock.script(() => ({ text: "never finished" }));
   await createSystemSession(server);
+  mock.script(() => ({ text: "never finished" }));
 
   const { session } = await ownedSession(server);
-  runNudger(box, server, { maxRecoveryPrompts: 1 });
+  runRunner(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, session.id);
-  runNudger(box, server, { maxRecoveryPrompts: 1 });
+  runRunner(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, "ses_system");
-  runNudger(box, server, { maxRecoveryPrompts: 1 });
+  runRunner(box, server, { maxRecoveryPrompts: 1 });
 
   const record = readLedger(box).sessions[session.id];
   assert.equal(record.status, "exhausted");
   assert.equal(record.recoveryPrompts, 1);
   const reports = (await messages(server, "ses_system")).filter(
-    (message) => message.type === "user" && /nudger automation failure: recovery exhausted/.test(message.text || ""),
+    (message) => message.type === "user" && /runner recovery automation failure: recovery exhausted/.test(message.text || ""),
   );
   assert.equal(reports.length, 1, "the same exhaustion is reported once");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
@@ -151,13 +155,13 @@ test("a new assignment resets an exhausted budget", { timeout: 180000 }, async (
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
-  mock.script(() => ({ text: "never finished" }));
   await createSystemSession(server);
+  mock.script(() => ({ text: "never finished" }));
 
   const { session } = await ownedSession(server);
-  runNudger(box, server, { maxRecoveryPrompts: 1 });
+  runRunner(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, session.id);
-  runNudger(box, server, { maxRecoveryPrompts: 1 });
+  runRunner(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, "ses_system");
   assert.equal(readLedger(box).sessions[session.id].status, "exhausted");
 
@@ -167,7 +171,7 @@ test("a new assignment resets an exhausted budget", { timeout: 180000 }, async (
   assert.equal(next.status, 200);
   await drain(server, session.id);
 
-  runNudger(box, server, { maxRecoveryPrompts: 1 });
+  runRunner(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, session.id);
 
   const record = readLedger(box).sessions[session.id];
@@ -181,6 +185,7 @@ test("a pending inbox item is woken natively without a new prompt", { timeout: 1
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "done with the pending task" }));
 
   const session = await createSession(server, { id: ownedSessionID("pr", 7), title: "queued ticket" });
@@ -195,7 +200,7 @@ test("a pending inbox item is woken natively without a new prompt", { timeout: 1
   const pendingID = admitted.json.data.id;
   assert.equal((await inbox(server, session.id)).length, 1);
 
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
 
   assert.deepEqual(await inbox(server, session.id), []);
@@ -209,6 +214,7 @@ test("a pending steer item is left to its own delivery instead of a rejected pat
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "done with the steered task" }));
 
   const session = await createSession(server, { id: ownedSessionID("pr", 8), title: "steered ticket" });
@@ -224,7 +230,7 @@ test("a pending steer item is left to its own delivery instead of a rejected pat
   const pendingID = admitted.json.data.id;
   assert.equal((await inbox(server, session.id))[0].delivery, "steer");
 
-  runNudger(box, server);
+  runRunner(box, server);
 
   assert.equal(readLedger(box, "nudger-reports.json"), null, "the rejected patch is not reported as a failure");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "no prompt is added while input is pending");
@@ -237,12 +243,13 @@ test("the recovery attempt count persists across invocations", { timeout: 120000
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "still not finished" }));
 
   const { session, task } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
 
   const ids = recoveryMessages(await messages(server, session.id)).map((message) => message.id).sort();
@@ -258,6 +265,7 @@ test("a deliberate user interrupt is preserved when no interrupt reason is retai
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
 
   mock.script(() => ({ text: "a normal reply" }));
   const { session } = await ownedSession(server);
@@ -286,7 +294,7 @@ test("a deliberate user interrupt is preserved when no interrupt reason is retai
   }, "the interrupted execution to settle");
 
   const before = mock.chatRequests().length;
-  runNudger(box, server);
+  runRunner(box, server);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "a deliberate stop is not overridden");
   assert.equal(readLedger(box), null, "a deliberate stop creates no recovery record");
   assert.equal(mock.chatRequests().length, before, "no recovery prompt runs");
@@ -297,10 +305,11 @@ test("the ledger and the attempt count survive a server crash and restart", { ti
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "still not finished" }));
 
   const { session } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 
@@ -310,7 +319,7 @@ test("the ledger and the attempt count survive a server crash and restart", { ti
   assert.equal((await sessionInfo(server, session.id)).id, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 2);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 2);
@@ -321,6 +330,7 @@ test("a turn killed mid-execution is recovered after the restart", { timeout: 18
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "slow reply", delayMs: 8000 }));
 
   const session = await createSession(server, { id: ownedSessionID("issue", 5), title: "crashed ticket" });
@@ -336,7 +346,7 @@ test("a turn killed mid-execution is recovered after the restart", { timeout: 18
 
   mock.script(() => ({ text: "recovered" }));
   const since = Date.now();
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id, { since });
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
@@ -347,6 +357,7 @@ test("a provider stream that fails after the marker text is not a completion", {
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   // The stream carries the exact marker and then dies: a failed execution,
   // not a successful one.
   mock.script(() => ({ text: MARKER, abort: true }));
@@ -357,7 +368,7 @@ test("a provider stream that fails after the marker text is not a completion", {
   assert.equal((await sessionInfo(server, session.id)).outcome, "failed");
 
   mock.script(() => ({ text: "recovered" }));
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
@@ -367,6 +378,7 @@ test("an admitted recovery prompt is reconciled after an ambiguous failure", { t
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "still not finished" }));
 
   const { session, task } = await ownedSession(server);
@@ -387,7 +399,7 @@ test("an admitted recovery prompt is reconciled after an ambiguous failure", { t
   });
   assert.equal(admitted.status, 200);
 
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
 
   const list = await messages(server, session.id);
@@ -404,16 +416,16 @@ test("the session inventory is read across pages", { timeout: 180000 }, async (t
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "still not finished" }));
 
-  // More than one page (the Nudger reads 100 per page, oldest first): the
-  // owned session is created last, so it lives on the second page.
+  // Runner reads the newest page first. Put the ticket behind 100 newer sessions.
+  const { session } = await ownedSession(server);
   for (let index = 0; index < 100; index++) {
     const created = await server.call("POST", "/api/session", { id: "ses_filler_" + String(index).padStart(3, "0") });
     assert.equal(created.status, 200);
   }
-  const { session } = await ownedSession(server);
-  runNudger(box, server);
+  runRunner(box, server);
   await drain(server, session.id);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
@@ -423,6 +435,7 @@ test("the durable session log speaks SSE and retains no execution events", { tim
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
   const server = await startServer(t, box);
+  await createSystemSession(server);
   mock.script(() => ({ text: "a reply" }));
 
   const { session } = await ownedSession(server);

@@ -401,6 +401,8 @@ test("runner moves an inactive session from the shared checkout into a dedicated
   assert.equal(moves.length, 1, "the inactive session is relocated");
   assert.ok(moves[0].payload.directory.startsWith(box.worktrees + "/dispatch-issue-28-"));
   assert.equal(workPrompts(result).length, 1, "the recovered session receives its work");
+  assert.ok(!result.calls.some(call => call.endpoint.endsWith("/inbox")),
+    "recovery leaves the just-dispatched session alone until the next pass");
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 

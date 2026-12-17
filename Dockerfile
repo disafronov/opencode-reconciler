@@ -15,7 +15,6 @@ WORKDIR /build
 # text templates, and the shared helpers.
 COPY build-payload.js ./
 COPY lib ./lib
-COPY nudger ./nudger
 COPY poller ./poller
 COPY runner ./runner
 

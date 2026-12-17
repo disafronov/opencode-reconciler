@@ -343,30 +343,6 @@ function renderParameters(source, parameters) {
   });
 }
 
-// Run the real Nudger shell automation, extracted from the generated payload,
-// with its deployment parameters pointed at the sandbox. This is exactly what
-// the OpenCode runtime executes.
-function runNudger(box, server, options = {}) {
-  const command = loadCommand("nudger.automation.json");
-  const rendered = renderParameters(command, {
-    OPENCODE_SERVER: server.base,
-    DISPATCH_STATE_DIR: box.state,
-    SYSTEM_SESSION_ID: options.systemSessionID || "ses_system",
-    ...(options.maxRecoveryPrompts === undefined
-      ? {}
-      : { NUDGER_MAX_RECOVERY_PROMPTS: String(options.maxRecoveryPrompts) }),
-  })
-    // The payload logs to the container journal (pid 1). In the sandbox that
-    // is this test process, so keep the logs instead of failing on writes.
-    .replaceAll("/proc/1/fd/1", "/proc/self/fd/1")
-    .replaceAll("/proc/1/fd/2", "/proc/self/fd/2");
-  return execFileSync("sh", ["-c", rendered], {
-    cwd: box.workspace,
-    env: box.env,
-    encoding: "utf8",
-  });
-}
-
 // Run the real Runner shell automation, extracted from the generated payload,
 // with its deployment parameters pointed at the sandbox. This is exactly what
 // the OpenCode runtime executes.
@@ -378,6 +354,9 @@ function runRunner(box, server, options = {}) {
     OPENCODE_SERVER: server.base,
     DISPATCH_STATE_DIR: box.state,
     DISPATCH_WORKTREE_ROOT: worktrees,
+    ...(options.maxRecoveryPrompts === undefined
+      ? {}
+      : { NUDGER_MAX_RECOVERY_PROMPTS: String(options.maxRecoveryPrompts) }),
     DISPATCH_WORKSPACE_ROOT: box.workspace,
     SYSTEM_SESSION_ID: options.systemSessionID || "ses_system",
     RUNNER_LOCK_NAME: "opencode-runner-" + path.basename(box.root),
@@ -538,7 +517,6 @@ module.exports = {
   recoveryMessages,
   renderParameters,
   runAutomationNow,
-  runNudger,
   runRunner,
   sandbox,
   sessionInfo,

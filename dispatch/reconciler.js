@@ -198,7 +198,7 @@ function actionMatches(current, desired) {
 function payloadFiles() {
   return fs
     .readdirSync(DISPATCH_DIR)
-    .filter((name) => name === "automation.json" || name.endsWith(".automation.json"))
+    .filter((name) => name !== "nudger.automation.json" && (name === "automation.json" || name.endsWith(".automation.json")))
     .sort();
 }
 
@@ -215,6 +215,26 @@ async function ensureAutomation(file) {
 
   const list = (await api("get", "/api/experimental/automation")) || {};
   const automations = list.data || [];
+  await convergeAutomation(file, desired, automations);
+
+  // Only retire the generated legacy job after observing the combined Runner
+  // active on our session. A rejected upgrade leaves recovery available.
+  if (desired.name !== "runner" || desired.action.type !== "shell" ||
+      !desired.action.command.includes("function recoverSessions(")) return;
+  const legacy = automations.filter(entry => entry.name === "nudger" &&
+    entry.sessionID === SYSTEM_SESSION_ID && entry.action?.type === "shell" &&
+    entry.action.command?.startsWith("node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode"));
+  if (!legacy.length) return;
+  const current = await api("get", "/api/experimental/automation");
+  if (!current.data.some(entry => entry.name === desired.name && entry.sessionID === SYSTEM_SESSION_ID &&
+      entry.status === "active" && actionMatches(entry.action, desired.action))) return;
+  for (const entry of legacy) {
+    log("retiring standalone nudger " + entry.id);
+    await api("delete", "/api/experimental/automation/" + entry.id);
+  }
+}
+
+async function convergeAutomation(file, desired, automations) {
   const same = automations.filter((entry) => entry.name === desired.name);
   if (same.length === 0) {
     log(file + ": automation missing; creating " + desired.name);
@@ -225,7 +245,7 @@ async function ensureAutomation(file) {
   // Exactly one automation per name: prefer the one that already has the
   // desired code on our session, then any on our session.
   const keep =
-    same.find((entry) => entry.action.code === desired.action.code && entry.sessionID === SYSTEM_SESSION_ID) ||
+    same.find((entry) => actionMatches(entry.action, desired.action) && entry.sessionID === SYSTEM_SESSION_ID) ||
     same.find((entry) => entry.sessionID === SYSTEM_SESSION_ID) ||
     same[0];
   for (const extra of same) {

@@ -1,5 +1,5 @@
 // Regenerate the automation payloads from the component sources in poller/,
-// runner/ and nudger/.
+// runner/.
 //
 // The OpenCode automation API takes the whole code action as one JSON string,
 // so the payload is generated here instead of being escaped by hand in shell.
@@ -70,33 +70,12 @@ const payload = {
 fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
 console.log("poller-github.automation.json written");
 
-// Maintenance roles run as model-free shell automations: their programs are
-// embedded in the command, so they need no file at runtime. One role per
-// automation: the nudger only nudges, the cleaner only cleans.
-function shellPayload(name, source, interval, heredoc, libs) {
-  let body = fs.readFileSync(path.join(here, source), "utf8");
-  if (name === "nudger") {
-    body = body.replace(/\/\* NUDGER_TEXT:(recovery|exhausted) \*\/ null/g, (_, name) =>
-      JSON.stringify(fs.readFileSync(path.join(here, "nudger", name + ".txt"), "utf8").trimEnd()));
-  }
-  const program = bundle(libs || [], body);
-  return {
-    name,
-    trigger: { type: "every", every: interval },
-    action: { type: "shell", command: "node <<'" + heredoc + "'\n" + program + heredoc },
-  };
-}
-
-const maintenance = [
-  ["nudger.automation.json", shellPayload("nudger", "nudger/code.js", "{{NUDGER_INTERVAL:10 minutes}}", "NUDGER_EOF", ["log", "api", "ledger"])],
-];
-for (const [file, payload] of maintenance) {
-  fs.writeFileSync(path.join(out, file), JSON.stringify(payload, null, 2) + "\n");
-  console.log(file + " written");
-}
-
-// The runner drains the poller queue: a model-free shell automation.
-const runner = bundle(["log", "api", "ledger"], embedInstructions(path.join(here, "runner", "code.js"), "runner"));
+// A local rebuild must not leave the previous deployment's trigger behind.
+fs.rmSync(path.join(out, "nudger.automation.json"), { force: true });
+const source = embedInstructions(path.join(here, "runner", "code.js"), "runner")
+  .replace(/\/\* RUNNER_TEXT:(recovery|exhausted) \*\/ null/g, (_, name) =>
+    JSON.stringify(fs.readFileSync(path.join(here, "runner", name + ".txt"), "utf8").trimEnd()));
+const runner = bundle(["log", "api", "ledger"], source);
 const runnerPayload = {
   name: "runner",
   trigger: {
