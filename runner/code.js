@@ -741,12 +741,13 @@ function entryPolicy(entry, state) {
   return { policy: "", error: "the policy version " + entry.policyId + " is missing from the poller state" };
 }
 
-// What triggered the queued entry, normalized to a known source. A CI failure
-// is recognized by its kind: the entry's event is the latest PR activity, not
-// the failing run.
+// What triggered the queued entry, normalized to a known source. CI failures
+// and review requests are recognized by their kind: those entries' events
+// describe the latest PR activity, not the trigger.
 function sourceOf(entry) {
   const kind = String((entry && entry.kind) || "");
   if (/^CI\b/.test(kind)) return "ci";
+  if (/review requested/i.test(kind)) return "review_requested";
   const source = entry && entry.event && typeof entry.event.source === "string" ? entry.event.source : "";
   return Object.prototype.hasOwnProperty.call(SOURCE_INSTRUCTIONS, source) ? source : "";
 }
