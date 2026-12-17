@@ -1,9 +1,8 @@
-# Keep the build context minimal: the runtime bundle, plus the sources the
-# payload builder stage generates the automation payloads from.
+# Keep the build context minimal: only the sources the bundle stage assembles
+# dist/ from.
 *
 !build-payload.js
+!reconciler.js
 !lib/
 !poller/
 !runner/
-!dispatch/
-!dispatch/reconciler.js

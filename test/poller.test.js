@@ -1,6 +1,6 @@
 // Tests for the GitHub poller queue.
 //
-// The poller in dispatch/poller-github.automation.json is the deployed code
+// The poller in dist/poller-github.automation.json is the deployed code
 // automation. The tests run it exactly as the OpenCode runtime does - as an
 // async function with `tools`, `args` and `state` - against a fake GitHub API
 // and assert on the state it returns. No network is touched.
@@ -13,7 +13,7 @@ const test = require("node:test");
 
 const ROOT = path.resolve(__dirname, "..");
 const { renderDefaults } = require("./helpers");
-const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
 PAYLOAD.action.code = renderDefaults(PAYLOAD.action.code);
 // The automation body uses top-level await and return, like a module. Wrap it
 // in an async function with the runtime's globals.
@@ -133,7 +133,7 @@ async function poll(fixture, state) {
 }
 
 test("the poller uses the configured GitHub MCP server name", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const code = renderDefaults(raw.action.code.replaceAll("{{POLLER_GITHUB_MCP_SERVER:github}}", "custom-github"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const fixture = { assigned: [item(1)] };
@@ -482,7 +482,7 @@ test("poller work limits can be overridden in the deployed payload", async () =>
 
 
 test("empty notification search fallback is opt-in and only applies to an empty first page", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const enabled = new AsyncFunction("tools", "args", "state", renderDefaults(raw.action.code.replace("{{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}}", "1")));
   const fixture = () => ({ notifications: [], dismiss: [], assigned: [item(71)] });
   const disabled = await poll(fixture(), null);
@@ -778,7 +778,7 @@ test("a deferred last thread still retries the notification window", async () =>
 });
 
 test("the run budget can be overridden in the deployed payload", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   // Zero is below the reconciler's minimum and exists only to make the
   // substitution observable: every budget check fails deterministically.
   const code = renderDefaults(raw.action.code.replace("{{POLLER_RUN_BUDGET_MS:15000}}", "0"));
@@ -847,7 +847,7 @@ test("GitHub task policy contains closing keywords but no generic execution or w
   assert.doesNotMatch(result.state.policy,/worktree|DISPATCH:COMPLETED|Execution contract:/);
 });
 test("every MCP tool reference in the deployed GitHub poller is static", () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const code = renderDefaults(raw.action.code);
   // The automation API resolves tool references statically: a literal bracket
   // access like tools["github"].x is accepted, a dynamic one like tools[name].x
@@ -1062,7 +1062,7 @@ test("a long failure backlog is handed off without being dropped", async () => {
 });
 
 test("the output budget never trades undelivered work for a smaller state", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const base = {
     policy: "GitHub task instructions:\n" + "p".repeat(1200),
     pending: [queuedEntry(1), queuedEntry(2)],
@@ -1085,7 +1085,17 @@ test("the output budget never trades undelivered work for a smaller state", asyn
     const run = new AsyncFunction("tools", "args", "state", code);
     const state = JSON.parse(JSON.stringify(base));
     const before = JSON.stringify(state);
-    const result = await run(toolsFor({ notifications: [], dismiss: [] }), null, state);
+    const lines = [];
+    const saved = { log: console.log, error: console.error };
+    console.log = (...parts) => lines.push(parts.join(" "));
+    console.error = (...parts) => lines.push(parts.join(" "));
+    let result;
+    try {
+      result = await run(toolsFor({ notifications: [], dismiss: [] }), null, state);
+    } finally {
+      console.log = saved.log;
+      console.error = saved.error;
+    }
     const bytes = outputBytes(result);
     // The invariant is unconditional: the runtime never receives an oversized
     // value. When the state cannot be represented, the automation stops and
@@ -1112,7 +1122,7 @@ test("the output budget never trades undelivered work for a smaller state", asyn
 });
 
 test("a replacement that would grow the queue past its budget is deferred", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const oldEntry = queuedEntry(1, { title: "old" });
   const queueBytes = Buffer.byteLength(JSON.stringify([oldEntry]), "utf8");
   const code = renderDefaults(raw.action.code.replace(
@@ -1130,7 +1140,7 @@ test("a replacement that would grow the queue past its budget is deferred", asyn
 });
 
 test("a queued v3 entry keeps the policy it was queued under across a policy update", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const original = renderDefaults(raw.action.code);
   const first = await new AsyncFunction("tools", "args", "state", original)(
     toolsFor({ assigned: [item(1)], comments: { 1: [HUMAN] } }),
@@ -1154,7 +1164,7 @@ test("a queued v3 entry keeps the policy it was queued under across a policy upd
 });
 
 test("review-request epochs survive output-budget pressure", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 3000;"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const seen = {};
@@ -1224,7 +1234,7 @@ test("a persisted invitation state is migrated away without losing queued or tra
 });
 
 test("a notification acknowledgement lost to pressure is re-derived, never falsely marked read", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 2500;"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const thread = {
@@ -1257,7 +1267,7 @@ test("a notification acknowledgement lost to pressure is re-derived, never false
 });
 
 test("a discovery candidate trimmed by the budget is rediscovered instead of lost", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const code = renderDefaults(raw.action.code.replace("const DISCOVERED_BUDGET_BYTES = 3000;", "const DISCOVERED_BUDGET_BYTES = 0;"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const fixture = () => ({

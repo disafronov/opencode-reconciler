@@ -49,7 +49,7 @@ Design decisions:
   configured as an ordinary `@ai-sdk/openai-compatible` provider in
   `opencode.json`.
 - **The deployed payload is the test subject.** The shell command is extracted
-  from `dispatch/runner.automation.json` exactly like the runtime would run it,
+  from `dist/runner.automation.json` exactly like the runtime would run it,
   with `{{NAME}}` parameters rendered for the sandbox. Its `opencode --server
   ... api ...` calls therefore exercise the real CLI and API.
 - **Assertions on real state.** Tests read the server's session messages,

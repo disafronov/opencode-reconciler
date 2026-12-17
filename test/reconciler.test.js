@@ -15,7 +15,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
-const RECONCILER = path.join(__dirname, "..", "dispatch", "reconciler.js");
+const RECONCILER = path.join(__dirname, "..", "reconciler.js");
 const DEFAULT_TITLE = "System (DO NOT TOUCH)";
 
 // A session that already matches the built-in desired state.
@@ -35,7 +35,9 @@ function convergedSession(overrides) {
 // Runs one reconciler pass against a mock OpenCode API.
 // `respond(request)` returns {status, body} for a recorded request of the
 // shape {method, path, body}; the resolved value lists the requests in order.
-function run(respond, env, files = {}) {
+// `argv(directory)` builds the child's arguments; by default the payload
+// directory is passed through DISPATCH_DIR only.
+function run(respond, env, files = {}, argv = () => ["--once"]) {
   return new Promise((resolve, reject) => {
     const requests = [];
     const server = http.createServer((req, res) => {
@@ -69,7 +71,7 @@ function run(respond, env, files = {}) {
         },
         env
       );
-      const child = spawn(process.execPath, [RECONCILER, "--once"], {
+      const child = spawn(process.execPath, [RECONCILER, ...argv(dispatchDir)], {
         env: childEnv,
         stdio: ["ignore", "pipe", "pipe"]
       });
@@ -85,6 +87,29 @@ function run(respond, env, files = {}) {
     });
   });
 }
+
+test("the payload directory is taken from the positional argument", async () => {
+  // The Docker CMD passes /srv: the argument wins over the environment.
+  const { requests } = await run(
+    (request) => {
+      if (request.method === "GET" && request.path === "/api/session/ses_system") {
+        return { body: { data: convergedSession() } };
+      }
+      if (request.method === "GET" && request.path === "/api/model/default") {
+        return { body: { data: convergedSession().model } };
+      }
+      if (request.method === "GET" && request.path === "/api/experimental/automation") {
+        return { body: { data: [] } };
+      }
+      return { status: 204 };
+    },
+    { DISPATCH_DIR: "/nonexistent" },
+    { "runner.automation.json": fs.readFileSync(path.join(__dirname, "../dist/runner.automation.json")) },
+    (directory) => [directory, "--once"]
+  );
+  const create = requests.find((request) => request.method === "POST" && request.path === "/api/experimental/automation");
+  assert.ok(create, "the automation is read from the argument directory, not the environment");
+});
 
 test("creates the system session with the built-in defaults", async () => {
   const { requests } = await run((request) => {
@@ -204,7 +229,7 @@ const legacy = {
   action: { type: "shell", command: "node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nNUDGER_EOF" }
 };
 const upgradeFiles = {
-  "runner.automation.json": fs.readFileSync(path.join(__dirname, "../dispatch/runner.automation.json")),
+  "runner.automation.json": fs.readFileSync(path.join(__dirname, "../dist/runner.automation.json")),
   // A stale artifact must not re-register the retired job.
   "nudger.automation.json": JSON.stringify(legacy)
 };

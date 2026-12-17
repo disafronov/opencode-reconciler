@@ -1,6 +1,6 @@
 // Tests for the runner queue handling.
 //
-// The payload in dispatch/runner.automation.json is the deployed artifact, so
+// The payload in dist/runner.automation.json is the deployed artifact, so
 // the tests run its exact shell command against a test double of the
 // `opencode` CLI and a temporary state directory. No server, network or real
 // home directory is touched.
@@ -15,7 +15,7 @@ const path = require("node:path");
 const test = require("node:test");
 
 const ROOT = path.resolve(__dirname, "..");
-const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "runner.automation.json"), "utf8"));
+const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "runner.automation.json"), "utf8"));
 const { isolate } = require("./helpers");
 
 // Minimal stand-in for the opencode CLI: it answers the endpoints the runner
@@ -646,7 +646,7 @@ test("a large acknowledgement set rotates across runs instead of starving a poll
   const processed = {};
   for (const poller of pollers) for (const entry of poller.state.pending) processed[poller.name + "|" + entry.key] = entry.stamp;
   // Inject a budget far below the complete set: every run publishes a slice.
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "runner.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "runner.automation.json"), "utf8"));
   const command = raw.action.command.replace("const ACK_BUDGET_BYTES = 30000;", "const ACK_BUDGET_BYTES = 120;");
   const payload = { automations: pollers, active: {}, sessions: [systemSession()], model: { id: "test-model", providerID: "test" } };
   const delivered = {};

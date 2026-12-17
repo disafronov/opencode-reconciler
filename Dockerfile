@@ -1,13 +1,12 @@
 # The reconciler is a plain Node program: it talks HTTP to the OpenCode API
-# and needs no OpenCode runtime, so the runtime image carries only Node and
-# the runtime bundle.
+# and needs no OpenCode runtime, so the runtime image carries Node, the
+# reconciler and the assembled payloads.
 #
-# The automation payloads are build artifacts: they are generated from the
-# sources in a builder stage, so the repository never carries the
-# distribution itself.
+# The payloads are build artifacts: they are assembled from the sources in a
+# builder stage, so the repository never carries the distribution itself.
 
-# Builder stage: generate the automation payloads from their sources.
-FROM node:26.14-alpine3.25 AS payloads
+# Builder stage: assemble dist/ from the sources.
+FROM node:26.14-alpine3.25 AS bundle
 
 WORKDIR /build
 
@@ -18,9 +17,11 @@ COPY lib ./lib
 COPY poller ./poller
 COPY runner ./runner
 
-RUN mkdir dispatch && node build-payload.js
+RUN node build-payload.js
 
-# Runtime stage: only the reconciler and the generated payloads.
+# Runtime stage: everything needed to run the reconciler - Node and the
+# reconciler itself in /app - plus the automation payloads in /srv, the
+# workspace root the reconciler also uses as its default session directory.
 FROM node:26.14-alpine3.25
 
 LABEL org.opencontainers.image.title="opencode-reconciler" \
@@ -28,13 +29,17 @@ LABEL org.opencontainers.image.title="opencode-reconciler" \
       org.opencontainers.image.source="https://github.com/disafronov/opencode-reconciler" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-WORKDIR /dispatch
+WORKDIR /app
 
-# The runtime bundle: the reconciler and the payloads generated above.
-# Tests, generators and sources stay out of the image.
-COPY dispatch/reconciler.js /dispatch/
-COPY --from=payloads /build/dispatch/*.automation.json /dispatch/
+# The reconciler lives separately from the automations it manages; dist/
+# carries only the automation payloads into /srv. Tests, generators and the
+# automation sources stay out of the image.
+COPY reconciler.js /app/
+COPY --from=bundle /build/dist/ /srv/
 
 USER node
 
-ENTRYPOINT ["node", "/dispatch/reconciler.js"]
+# The reconciler reads its payloads from the directory given as the argument:
+# /srv holds the automations, never the reconciler itself.
+ENTRYPOINT ["node", "/app/reconciler.js"]
+CMD ["/srv"]

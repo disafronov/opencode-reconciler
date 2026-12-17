@@ -25,10 +25,10 @@ test("upgrade replaces Runner, retires the managed Nudger and converges", { time
     });
   }
 
-  const dispatch = path.resolve(__dirname, "../../dispatch");
+  const root = path.resolve(__dirname, "../..");
   const file = "runner.automation.json";
-  fs.copyFileSync(path.join(dispatch, file), path.join(box.root, file));
-  const reconcile = () => execFileSync(process.execPath, [path.join(dispatch, "reconciler.js"), "--once"], {
+  fs.copyFileSync(path.join(root, "dist", file), path.join(box.root, file));
+  const reconcile = () => execFileSync(process.execPath, [path.join(root, "reconciler.js"), "--once"], {
     env: {
       ...box.env, OPENCODE_SERVER: server.base, DISPATCH_DIR: box.root,
       DISPATCH_STATE_DIR: box.state, DISPATCH_WORKSPACE_ROOT: box.workspace,

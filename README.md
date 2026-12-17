@@ -18,20 +18,20 @@ automation payloads, managed externally through the OpenCode CLI/API.
 | Runner | 1 minute | Delivers queued work, recovers unfinished sessions and manages worktrees. |
 
 The reconciler runs in its own service. The other two loops use native
-OpenCode automations, registered by the reconciler from the payloads in
-[`dispatch/`](dispatch/README.md). That directory documents the session
-identity, failure reporting, queue and delivery guarantees.
+OpenCode automations, registered by the reconciler from the payloads it finds
+next to itself in `/srv` (the bundle in `dist/`). [`dispatch/README.md`](dispatch/README.md)
+documents the session identity, failure reporting, queue and delivery guarantees.
 
 ## Layout
 
 | Path | Purpose |
 |---|---|
-| `dispatch/reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
-| `dispatch/*.automation.json` | Generated automation payloads (build artifacts, not committed; generated into the image and by the test targets). |
+| `reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
+| `dist/` | The assembled automation payloads (build artifact, not committed; `reconciler.js` is deployed as it is). |
 | `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
 | `runner/` | Source of the queue runner (`code.js`) and its execution and recovery templates. |
-| `lib/` | Shared automation helpers (logging, API, ledger). |
-| `build-payload.js` | Generates the payloads in `dispatch/` from the sources. |
+| `lib/` | Shared automation helpers (logging, API, ledger, queue protocol). |
+| `build-payload.js` | Assembles `dist/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |
 | `test/` | Regression tests for the payloads and the reconciler. |
 | `test/integration/` | Black-box tests against a real OpenCode server and CLI (see its [README](test/integration/README.md)). |
@@ -41,12 +41,12 @@ identity, failure reporting, queue and delivery guarantees.
 ```sh
 make test          # the poller harness and every node --test suite
 make test-integration  # black-box tests against a real OpenCode 2.5.0 on PATH
-make payload       # regenerate dispatch/*.automation.json after editing a source
+make dist          # assemble dist/ after editing a source
 ```
 
-The payloads are build artifacts: edit the source and regenerate, never the
-JSON by hand. They are not committed: the Docker build generates them in a
-builder stage, and the test targets regenerate them before running.
+The payloads in `dist/` are build artifacts: edit the source and rebuild, never
+the JSON by hand. They are not committed: the Docker build assembles them in a
+builder stage, and the test targets rebuild them before running.
 
 ## Docker image
 
@@ -59,9 +59,10 @@ docker run --rm \
   opencode-reconciler
 ```
 
-The image is built in two stages: a builder generates the automation payloads
-from the sources, and the runtime stage carries only `reconciler.js` and those
-payloads on top of Node; it runs as the unprivileged `node` user. The
+The image is built in two stages: a builder assembles the automation payloads
+in `dist/` from the sources, and the runtime stage installs the reconciler
+separately in `/app` and the payloads in `/srv`, with the reconciler as its
+entrypoint, on top of Node; it runs as the unprivileged `node` user. The
 [`Docker`](.github/workflows/docker.yml) workflow publishes it to GHCR on pull
 requests and release tags.
 

@@ -54,7 +54,7 @@ net.Server.prototype.listen = function (...args) {
 
 // The runner source as deployed: the shell action is a RUNNER_EOF heredoc.
 function runnerSource() {
-  const payload = JSON.parse(fs.readFileSync(path.join(HERE, "dispatch", "runner.automation.json"), "utf8"));
+  const payload = JSON.parse(fs.readFileSync(path.join(HERE, "dist", "runner.automation.json"), "utf8"));
   const match = /<<'RUNNER_EOF'\n([\s\S]*)\nRUNNER_EOF/.exec(payload.action.command);
   assert.ok(match, "runner.automation.json holds a RUNNER_EOF heredoc");
   return match[1];

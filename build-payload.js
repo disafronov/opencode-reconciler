@@ -1,5 +1,5 @@
-// Regenerate the automation payloads from the component sources in poller/,
-// runner/.
+// Assemble the deployment bundle in dist/ from the component sources in
+// poller/, runner/ and the shared lib/.
 //
 // The OpenCode automation API takes the whole code action as one JSON string,
 // so the payload is generated here instead of being escaped by hand in shell.
@@ -8,8 +8,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const here = __dirname;
-// The generated payloads are the deployment bundle shipped in the image.
-const out = path.join(here, "dispatch");
+// The assembled payloads are shipped in the runtime image next to the
+// reconciler.
+const out = path.join(here, "dist");
+// A fresh bundle every time: a stale payload from an older layout must not
+// survive in dist/.
+fs.rmSync(out, { recursive: true, force: true });
+fs.mkdirSync(out, { recursive: true });
 function embedInstructions(file, marker) {
   const source = fs.readFileSync(file, "utf8");
   const pattern = new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:instructions \\*/ null", "g");
@@ -70,8 +75,8 @@ const payload = {
 fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
 console.log("poller-github.automation.json written");
 
-// A local rebuild must not leave the previous deployment's trigger behind.
-fs.rmSync(path.join(out, "nudger.automation.json"), { force: true });
+// A local rebuild must not leave the previous deployment's trigger behind:
+// dist/ is recreated at the start of the build.
 const source = embedInstructions(path.join(here, "runner", "code.js"), "runner")
   .replace(/\/\* RUNNER_TEXT:(recovery|exhausted) \*\/ null/g, (_, name) =>
     JSON.stringify(fs.readFileSync(path.join(here, "runner", name + ".txt"), "utf8").trimEnd()));
