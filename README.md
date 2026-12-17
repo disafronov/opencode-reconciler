@@ -19,7 +19,7 @@ automation payloads, managed externally through the OpenCode CLI/API.
 
 The reconciler runs in its own service. The other two loops use native
 OpenCode automations, registered by the reconciler from the payloads it finds
-next to itself in `/srv` (the bundle in `dist/`). [`dispatch/README.md`](dispatch/README.md)
+next to itself in `/srv` (the bundle in `dist/`). [`docs/dispatch.md`](docs/dispatch.md)
 documents the session identity, failure reporting, queue and delivery guarantees.
 
 ## Layout
@@ -69,7 +69,7 @@ requests and release tags.
 The reconciler needs `OPENCODE_PASSWORD` plus the identity parameters
 (`BOT_LOGIN`, `BOT_EMAIL`, `MAINTAINER_LOGIN`); `SYSTEM_SESSION_*` and
 `DISPATCH_*` variables have defaults and are documented in
-[`dispatch/README.md`](dispatch/README.md).
+[`docs/dispatch.md`](docs/dispatch.md).
 
 ## Release
 
