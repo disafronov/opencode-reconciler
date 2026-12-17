@@ -1056,8 +1056,8 @@ test("a replacement that would grow the queue past its budget is deferred", asyn
   const oldEntry = queuedEntry(1, { title: "old" });
   const queueBytes = Buffer.byteLength(JSON.stringify([oldEntry]), "utf8");
   const code = renderDefaults(raw.action.code.replace(
-    "const PENDING_BUDGET_BYTES = 20000;",
-    "const PENDING_BUDGET_BYTES = " + (queueBytes + 50) + ";"
+    "const QUEUE_BUDGET_BYTES = 20000;",
+    "const QUEUE_BUDGET_BYTES = " + (queueBytes + 50) + ";"
   ));
   const run = new AsyncFunction("tools", "args", "state", code);
   // A much longer title for the same ticket: the replacement would not fit.

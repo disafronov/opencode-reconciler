@@ -48,29 +48,12 @@ const failures = [];
 const OUTPUT_BUDGET_BYTES = 32000;
 // Per-section caps applied while the state is built and again by fitOutput.
 // Work-bearing sections are never discarded to fit: pending entries are
-// admission-controlled, and queued failure reports are handed off instead.
-const PENDING_BUDGET_BYTES = 20000;
+// admission-controlled (PollerQueue, lib/queue.js), and queued failure reports
+// are handed off instead.
 const SEEN_BUDGET_BYTES = 6000;
 const DISCOVERED_BUDGET_BYTES = 3000;
 const REPORTED_BUDGET_BYTES = 2500;
 const NOTIFICATION_BUDGET_BYTES = 4000;
-
-// UTF-8 byte length of a string, the unit the runtime measures. The sandbox
-// provides no Buffer or TextEncoder guarantee, so count code points directly.
-function utf8Length(text) {
-  let bytes = 0;
-  for (const char of String(text)) {
-    const code = char.codePointAt(0);
-    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
-  }
-  return bytes;
-}
-
-// Serialized size of any state section.
-function jsonBytes(value) {
-  const text = JSON.stringify(value);
-  return text === undefined ? 0 : utf8Length(text);
-}
 
 // How much of the run budget is left, and whether anything may still start.
 function remainingBudgetMs() {
@@ -634,47 +617,20 @@ delete previous.invitationsError;
 
 // ---- queue acknowledgement ------------------------------------------------
 // The runner is the only writer of the delivery ledger, so its last output is
-// the acknowledgement source: a JSON line naming, per poller, the stamp of
-// every queued entry it already delivered. Dropping exactly those entries
-// keeps the admission budget for undelivered work. A missing runner, an
-// unreadable namespace, a truncated or stale output all keep the queue: an
-// entry is never dropped without an exact key and stamp match.
-const ACK_VERSION = 1;
-async function readRunnerAcks() {
-  try {
-    const listing = await tools.automation.list();
-    const automations = listing && Array.isArray(listing.automations) ? listing.automations : [];
-    const runner = automations.find((entry) => entry && entry.name === "runner");
-    if (!runner || typeof runner.lastOutput !== "string") return null;
-    const lines = runner.lastOutput.split("\n").reverse();
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const value = JSON.parse(line);
-        if (value && value.version === ACK_VERSION && value.ack && typeof value.ack === "object" && !Array.isArray(value.ack)) {
-          return value.ack;
-        }
-      } catch (err) {
-        // A diagnostic line before the protocol, not the protocol itself.
-      }
-    }
-  } catch (err) {
-    console.error("runner acknowledgement unavailable: " + (err && err.message ? err.message : err));
-  }
-  return null;
+// the acknowledgement source. The queue contract (lib/queue.js) validates it
+// and prunes exactly the delivered entries; a missing runner, an unreadable
+// namespace, or a truncated or stale output keeps the queue.
+let runnerOutput = null;
+try {
+  const listing = await tools.automation.list();
+  const automations = listing && Array.isArray(listing.automations) ? listing.automations : [];
+  const runner = automations.find((entry) => entry && entry.name === "runner");
+  if (runner && typeof runner.lastOutput === "string") runnerOutput = runner.lastOutput;
+} catch (err) {
+  console.error("runner acknowledgement unavailable: " + (err && err.message ? err.message : err));
 }
-const runnerAcks = await readRunnerAcks();
-const ownAcks = runnerAcks && runnerAcks[AUTOMATION] && typeof runnerAcks[AUTOMATION] === "object"
-  ? runnerAcks[AUTOMATION]
-  : null;
-if (ownAcks) {
-  const kept = previous.pending.filter((entry) =>
-    !entry || typeof entry.key !== "string" || typeof ownAcks[entry.key] !== "string" || ownAcks[entry.key] !== entry.stamp);
-  if (kept.length !== previous.pending.length) {
-    console.log("pruned " + (previous.pending.length - kept.length) + " acknowledged queue entr(ies)");
-    previous.pending = kept;
-  }
-}
+const queue = new PollerQueue(AUTOMATION, previous, runnerOutput);
+if (queue.pruned > 0) console.log("pruned " + queue.pruned + " acknowledged queue entr(ies)");
 
 // The policy texts a v3 queue still needs: the current one is state.policy,
 // older versions are kept per referenced entry until that entry leaves the
@@ -750,30 +706,6 @@ const searchFallback = notificationThreads === null || emptyNotificationFallback
 if (emptyNotificationFallback) console.log("notification inbox empty; falling back to search");
 
 const seen = {};
-const pendingByKey = {};
-for (const entry of previous.pending || []) pendingByKey[entry.key] = entry;
-
-// Serialized size of the queue, array wrapper included: the admission check
-// must protect the actual state the runtime will persist, not a sum of entries.
-function pendingQueueBytes() {
-  return jsonBytes(Object.values(pendingByKey));
-}
-
-// Backpressure for the queue: an entry is admitted only while the serialized
-// queue stays inside its share of the output budget - a new key and the growth
-// of a replacement alike. The caller defers the item entirely when it is not
-// admitted - the old pending entry and its stamps are preserved, with no seen
-// stamp, queue entry or notification acknowledgement for the new event - so it
-// is retried after the runner has drained something.
-function admitPending(key, entry) {
-  const replaced = pendingByKey[key];
-  const current = pendingQueueBytes();
-  const bytes = jsonBytes(entry);
-  const next = replaced
-    ? current - jsonBytes(replaced) + bytes
-    : current + bytes + (Object.keys(pendingByKey).length > 0 ? 1 : 0);
-  return next <= PENDING_BUDGET_BYTES;
-}
 
 // Tracked items (assigned, authored, or mentioning the bot): queue them for
 // new human activity. When updated_at changes but the latest visible event did
@@ -846,20 +778,19 @@ async function trackItem(item, kind) {
       : "/srv/github.com/" + repo,
     // When this work was queued: a pass that did not inspect it keeps it for a
     // bounded time so a slow runner can still deliver it.
-    queuedAt: (pendingByKey[key] && pendingByKey[key].queuedAt) || new Date().toISOString(),
+    queuedAt: (queue.get(key) && queue.get(key).queuedAt) || new Date().toISOString(),
     contractVersion: CONTRACT_VERSION,
     ticketType: item.pull_request ? "pr" : "issue",
     // The policy version this task was queued under; it is never rewritten.
     policyId: CURRENT_POLICY_ID
   };
   entry.text = itemText(entry);
-  if (!admitPending(key, entry)) {
+  if (!queue.enqueue(entry)) {
     console.log("queue full; deferring " + key);
     runIncomplete = true;
     return "deferred";
   }
   seen[key] = { ...stamp, e: eventKey };
-  pendingByKey[key] = entry;
   console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
   return "queued";
 }
@@ -975,7 +906,7 @@ if (error) {
     policies: policyState(previous.pending),
     // The admission budget is published so the runner reports queue pressure
     // against the real number instead of a copy.
-    queueBudget: PENDING_BUDGET_BYTES,
+    queueBudget: queue.budget,
     lastError: clip(error, 400),
     reported: report.reported,
     pendingReports: report.pendingReports
@@ -1079,21 +1010,20 @@ for (const item of reviews) {
     author: item.user && item.user.login ? item.user.login : "",
     dispatch: true,
     directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0 ? "/srv" : "/srv/github.com/" + repo,
-    queuedAt: (pendingByKey[key] && pendingByKey[key].queuedAt) || new Date().toISOString(),
+    queuedAt: (queue.get(key) && queue.get(key).queuedAt) || new Date().toISOString(),
     contractVersion: CONTRACT_VERSION,
     ticketType: item.pull_request ? "pr" : "issue",
     // The policy version this task was queued under; it is never rewritten.
     policyId: CURRENT_POLICY_ID
   };
   entry.text = itemText(entry);
-  if (!admitPending(key, entry)) {
+  if (!queue.enqueue(entry)) {
     // Not queued: the epoch must not record this request as handled, or the
     // next pass would skip it forever.
     delete reviewEpoch[key];
     runIncomplete = true;
     continue;
   }
-  pendingByKey[key] = entry;
 }
 
 // ---- notifications --------------------------------------------------------
@@ -1273,7 +1203,7 @@ function notificationKind(reason, pull) {
           sweepIncomplete = true;
           continue;
         }
-        if (ciKey && pendingByKey[ciKey]) {
+        if (ciKey && queue.get(ciKey)) {
           if (!notificationAck[threadId]) notificationAck[threadId] = { key: ciKey, stamp: threadStamp, attempts: 0 };
         } else {
           // Nothing to dispatch (no failed run or no open PR): clear it.
@@ -1348,12 +1278,12 @@ function notificationKind(reason, pull) {
         await markThreadRead(threadId, threadStamp);
         continue;
       }
-      if (pendingByKey[key]) {
+      if (queue.get(key)) {
         // Queued by this notification alone (no search result tracks the
         // item yet): keep it across polls until the runner delivers it.
         if (!searchTracked) {
-          pendingByKey[key].notification = true;
-          pendingByKey[key].queuedAt = pendingByKey[key].queuedAt || new Date().toISOString();
+          queue.get(key).notification = true;
+          queue.get(key).queuedAt = queue.get(key).queuedAt || new Date().toISOString();
         }
         // Durable once this run's state is persisted; marked read next run.
         if (!notificationAck[threadId]) {
@@ -1405,9 +1335,8 @@ for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
 // The queue holds everything still tracked; the runner drains it by stamp. A
 // run cut short by the budget did not inspect everything, so it never prunes
 // an entry it simply did not reach.
-const pending = Object.keys(pendingByKey)
-  .filter((key) => allowed[key] || retained[key] || (runIncomplete && previousByKey[key]))
-  .map((key) => pendingByKey[key]);
+queue.retain((entry, key) => Boolean(allowed[key] || retained[key] || (runIncomplete && previousByKey[key])));
+const pending = queue.all();
 
 // Mark newly queued items with an eyes reaction so the maintainer can see
 // that the bot picked them up. Best effort: a failed call never blocks.
@@ -1479,7 +1408,7 @@ return fitOutput({
   policies: policyState(pending),
   // The admission budget is published so the runner reports queue pressure
   // against the real number instead of a copy.
-  queueBudget: PENDING_BUDGET_BYTES,
+  queueBudget: queue.budget,
   seen,
   reviewEpoch,
   pending,
