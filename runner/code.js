@@ -55,6 +55,8 @@ const MAX_START = 3;
 const QUEUE_WARNING_RATIO = 0.8;
 const QUEUE_CRITICAL_RATIO = 0.9;
 const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
+// Extra guidance per event source, on top of the common execution contract.
+const SOURCE_INSTRUCTIONS = /* RUNNER_TEXT:sources */ null;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
 // Two kernel-owned locks, both Linux abstract-namespace sockets: bind() is
@@ -739,11 +741,24 @@ function entryPolicy(entry, state) {
   return { policy: "", error: "the policy version " + entry.policyId + " is missing from the poller state" };
 }
 
-// Compose the task prompt: the poller's ticket text, then the source policy
-// for a v3 entry, then the execution contract.
+// What triggered the queued entry, normalized to a known source. A CI failure
+// is recognized by its kind: the entry's event is the latest PR activity, not
+// the failing run.
+function sourceOf(entry) {
+  const kind = String((entry && entry.kind) || "");
+  if (/^CI\b/.test(kind)) return "ci";
+  const source = entry && entry.event && typeof entry.event.source === "string" ? entry.event.source : "";
+  return Object.prototype.hasOwnProperty.call(SOURCE_INSTRUCTIONS, source) ? source : "";
+}
+
+// Compose the task prompt: the poller's ticket text, the source policy for a
+// v3 entry, the guidance for this event source, then the common execution
+// contract (the global rules stay last).
 function taskPrompt(entry, policy) {
   const sourcePolicy = entry.contractVersion === 3 && policy ? "\n\n" + policy : "";
-  return entry.text + sourcePolicy + "\n\n" + EXECUTION_INSTRUCTIONS;
+  const source = sourceOf(entry);
+  const sourceText = source ? "\n\n" + SOURCE_INSTRUCTIONS[source] : "";
+  return entry.text + sourcePolicy + sourceText + "\n\n" + EXECUTION_INSTRUCTIONS;
 }
 
 function deliver(sessionID, entry, policy) {

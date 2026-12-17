@@ -1,0 +1,7 @@
+{
+  "ci": "The trigger is a failed CI run. Read the failing run's logs, find the root cause, fix it and verify the check passes. Do not just rerun the workflow.",
+  "comment": "The trigger is a human comment. Read the whole thread and the current state of the item before acting. Answer the actual question or do exactly the requested work, then reply in the same thread with the verified result.",
+  "commit": "The trigger is a new commit. Re-read the discussion and the current diff first: verify what already changed and continue from there instead of repeating finished work.",
+  "review": "The trigger is a submitted review. Read every review body and its threads. Address each requested change or explain concretely why it does not apply, and verify the fix before claiming it.",
+  "review_comment": "The trigger is a review thread comment. Address the thread's point, reply in that thread, and resolve it only after the change is verified."
+}

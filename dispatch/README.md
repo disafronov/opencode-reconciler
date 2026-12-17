@@ -219,8 +219,9 @@ but it never corrupts state, and short reads keep progressing.
 Pollers own external-system event interpretation, assignment policy, task
 context, and source-specific reporting. GitHub policy (including PR closing
 keywords) lives in `poller/github/instructions.txt`. Runner owns generic execution
-and isolation; its execution instructions live in `runner/instructions.txt`.
-The two texts are embedded at build time. The initial work prompt explicitly forbids unsolicited completion markers.
+and isolation; its common execution contract lives in `runner/instructions.txt`
+and the per-event-source guidance in `runner/sources.json`. The texts are
+embedded at build time. The initial work prompt explicitly forbids unsolicited completion markers.
 Only Runner's separate verification prompt
 requests `[DISPATCH:COMPLETED]` after the agent checks the current assignment
 and actual results.

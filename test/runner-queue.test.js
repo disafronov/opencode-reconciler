@@ -245,8 +245,48 @@ test("a pending entry is delivered even when seen describes a newer bot event", 
   const result = run(box, fixture(box));
   assert.equal(result.status, 0, result.stderr);
   assert.equal(workPrompts(result).length, 1, "the queued human activity is delivered");
-  assert.ok(workPrompts(result)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
+  assert.ok(workPrompts(result)[0].payload.text.startsWith(entry.text));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
+});
+
+test("the delivered prompt carries the instruction of the event source", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { event: { at: STAMP, author: "disafronov", source: "review_comment", id: 556 } });
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: [entry] } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const text = workPrompts(result)[0].payload.text;
+  // The guidance for the event source precedes the common execution contract.
+  assert.match(text, /review thread comment/);
+  assert.ok(text.indexOf("review thread comment") < text.indexOf("Execution contract:"));
+});
+
+test("a CI failure is instructed by its kind, not by the latest PR activity", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { kind: "CI failed" });
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: [entry] } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const text = workPrompts(result)[0].payload.text;
+  assert.match(text, /failed CI run/);
+  assert.doesNotMatch(text, /The trigger is a human comment/);
+});
+
+test("an entry without a known source keeps only the common contract", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { event: null });
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: [entry] } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const text = workPrompts(result)[0].payload.text;
+  assert.doesNotMatch(text, /The trigger is/);
+  assert.match(text, /Execution contract:/);
 });
 
 test("a follow-up during active work stays pending until a worker receives it", (t) => {
@@ -274,7 +314,7 @@ test("a follow-up during active work stays pending until a worker receives it", 
   const next = run(box, fixture(box));
   const created = posts(next).filter((call) => call.endpoint === "/api/session");
   assert.equal(created.length, 1);
-  assert.ok(prompts(next)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
+  assert.ok(prompts(next)[0].payload.text.startsWith(entry.text));
   assert.equal(JSON.parse(next.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -290,7 +330,7 @@ test("a failed delivery is retried and never acknowledged", (t) => {
 
   // The next pass delivers the same activity.
   const retried = run(box, fixture(box));
-  assert.ok(prompts(retried)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
+  assert.ok(prompts(retried)[0].payload.text.startsWith(entry.text));
   assert.equal(JSON.parse(retried.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -381,7 +421,7 @@ test("a crash between the accepted prompt and the ledger commit re-delivers", (t
   // Delivery is at-least-once: the next pass sends the same activity again.
   const retried = run(box, fixture(box));
   assert.equal(prompts(retried).length, 1, "the activity is re-delivered");
-  assert.ok(prompts(retried)[0].payload.text.startsWith(entry.text + "\n\nExecution contract:"));
+  assert.ok(prompts(retried)[0].payload.text.startsWith(entry.text));
   assert.equal(JSON.parse(retried.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
@@ -746,6 +786,7 @@ test("runner keeps different sources' worktrees and prompts isolated", (t) => {
   assert.equal(creates.length,2);
   assert.notEqual(creates[0].payload.location.directory,creates[1].payload.location.directory);
   assert.equal(workPrompts(result).length,2);
-  assert.match(workPrompts(result)[1].payload.text,/^GitLab task\n\nExecution contract:/);
+  assert.match(workPrompts(result)[1].payload.text,/^GitLab task\n\n/);
+  assert.match(workPrompts(result)[1].payload.text,/Execution contract:/);
   assert.doesNotMatch(workPrompts(result)[1].payload.text,/Closes #N|GitHub task instructions/);
 });
