@@ -6,7 +6,7 @@
 // git repository and a fake OpenCode CLI, and asserts on the filesystem and
 // the payload output. Nothing here talks to a real server.
 //
-// The safety rules under test (dispatch/README.md, "Session and worktree
+// The safety rules under test (docs/dispatch.md, "Session and worktree
 // lifecycle"): a complete paginated inventory with strict cursor and entry
 // validation, fail-closed inventory handling, canonical ownership
 // revalidation right before a removal, preservation of dirty, unpushed and
