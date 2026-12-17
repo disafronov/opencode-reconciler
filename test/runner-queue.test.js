@@ -286,6 +286,9 @@ test("a review request is instructed to review, not to implement", (t) => {
   assert.equal(result.status, 0, result.stderr);
   const text = workPrompts(result)[0].payload.text;
   assert.match(text, /review, not an implementation/);
+  // The findings must be submitted as a review, not as a plain comment.
+  assert.match(text, /formal pull request review/);
+  assert.match(text, /instead of a plain comment/);
   assert.match(text, /Execution contract:/);
 });
 
