@@ -709,6 +709,21 @@ test("the poller's last output synchronizes the pressure report", (t) => {
   assert.match(consolePrompts[0].payload.text, /lastPass=failed/);
 });
 
+test("the poller's status reports a deliberate stop separately from a failure", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { text: "x".repeat(900) });
+  const bytes = Buffer.byteLength(JSON.stringify([entry]), "utf8");
+  const status = JSON.stringify({ version: 1, ok: true, stopped: true, queueBudget: Math.ceil(bytes / 0.85) });
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: [entry] }, lastOutput: status }]
+  }), { ledger: { processed: { [LEDGER_KEY]: STAMP } } });
+  const consolePrompts = prompts(result).filter((call) => call.endpoint === "/api/session/ses_system/prompt");
+  assert.equal(consolePrompts.length, 1);
+  assert.match(consolePrompts[0].payload.text, /lastPass=stopped/);
+  assert.doesNotMatch(consolePrompts[0].payload.text, /lastPass=failed/);
+});
+
 test("runner identifies sessions by source and item, not the display title", (t) => {
   const box=sandbox();
   t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));

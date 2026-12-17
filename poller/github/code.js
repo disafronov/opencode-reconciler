@@ -638,20 +638,15 @@ previous.pending = queue.all();
 
 // The machine-readable result of this pass, published as the last output line:
 // the runtime's own wrapper (a delivery target) and every diagnostic precede
-// it, and the runner reads the last valid JSON line. It reports whether the
-// pass completed and the queue figures, so the two automations synchronize
-// through each other's output without sharing storage.
+// it, and the runner reads the last valid JSON line. Only the state the runner
+// needs is published (lib/queue.js): the poller's own state stays authoritative
+// for the queue.
 function publishStatus(result, error) {
-  console.log(JSON.stringify({
-    version: PROTOCOL_VERSION,
-    at: new Date().toISOString(),
-    ok: !error && result.done !== true,
+  console.log(pollerStatusDocument({
+    // A deliberate stop is not a failed pass: ok describes the pass itself.
+    ok: !error,
     stopped: result.done === true,
-    incomplete: runIncomplete,
-    pending: queue.all().length,
-    queueBudget: queue.budget,
-    pruned: queue.pruned,
-    error: error ? clip(error, 400) : null
+    queueBudget: queue.budget
   }));
 }
 

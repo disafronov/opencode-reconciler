@@ -450,29 +450,25 @@ test("the queue budget is published for the runner pressure report", async () =>
   assert.equal(result.state.queueBudget, 20000);
 });
 
-test("the poller publishes a valid JSON status as its last output line", async () => {
+test("the poller publishes only the state the runner needs as its last output line", async () => {
   const { result, lines } = await pollWithOutput(QUIET, null);
   const status = JSON.parse(lines[lines.length - 1]);
-  assert.equal(status.version, 1);
-  assert.equal(status.ok, true);
-  assert.equal(status.stopped, false);
-  assert.equal(status.incomplete, false);
-  assert.equal(status.pending, 0);
-  assert.equal(status.queueBudget, 20000);
-  assert.equal(status.error, null);
+  // The exchange document is a minimal protocol, not a dump of the state:
+  // pass health, a deliberate stop and the admission budget.
+  assert.deepEqual(status, { version: 1, ok: true, stopped: false, queueBudget: 20000 });
   assert.ok(result.state, "the status does not replace the returned state");
 });
 
-test("the poller status reports a failed pass with its error", async () => {
+test("the poller status reports a failed pass", async () => {
   const { lines } = await pollWithOutput({ searchError: true }, null);
   const status = JSON.parse(lines[lines.length - 1]);
   assert.equal(status.ok, false);
-  assert.match(status.error, /search failed/);
+  assert.equal(status.stopped, false);
 });
 
 
 test("poller work limits can be overridden in the deployed payload", async () => {
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
   const overrides = { POLLER_NOTIFICATION_PAGE_SIZE: "2", POLLER_MAX_NOTIFICATION_PAGES: "2" };
   const code = renderDefaults(raw.action.code.replace(/\{\{(POLLER_[A-Z_]+):[^}]+\}\}/g, (match, name) => overrides[name] || match));
   const run = new AsyncFunction("tools", "args", "state", code);
@@ -1099,6 +1095,11 @@ test("the output budget never trades undelivered work for a smaller state", asyn
       assert.equal(result.done, true, "the automation stops explicitly");
       assert.match(result.send.prompt, /automation stopped/);
       assert.equal(JSON.stringify(state), before, "nothing is dropped or acknowledged");
+      // A deliberate stop is not a failed pass: the runner must not report it
+      // as one.
+      const status = JSON.parse(lines[lines.length - 1]);
+      assert.equal(status.stopped, true);
+      assert.equal(status.ok, true);
     } else {
       assert.equal(result.state.pending.length, base.pending.length, "the queue is intact");
       assert.equal(
