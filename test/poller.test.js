@@ -134,7 +134,7 @@ async function poll(fixture, state) {
 
 test("the poller uses the configured GitHub MCP server name", async () => {
   const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
-  const code = renderDefaults(raw.action.code.replace("{{POLLER_GITHUB_MCP_SERVER:github}}", "custom-github"));
+  const code = renderDefaults(raw.action.code.replaceAll("{{POLLER_GITHUB_MCP_SERVER:github}}", "custom-github"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const fixture = { assigned: [item(1)] };
   const result = await run({ "custom-github": toolsFor(fixture).github }, null, null);
@@ -849,6 +849,15 @@ test("GitHub task policy contains closing keywords but no generic execution or w
   assert.match(result.state.policy,/Closes owner\/repo#N/);
   assert.match(result.state.policy,/Refs #N/);
   assert.doesNotMatch(result.state.policy,/worktree|DISPATCH:COMPLETED|Execution contract:/);
+});
+test("every MCP tool reference in the deployed poller is static", () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code);
+  // The automation API resolves tool references statically: a literal bracket
+  // access like tools["github"].x is accepted, a dynamic one like tools[name].x
+  // is rejected with HTTP 400 and the automation is never replaced.
+  assert.doesNotMatch(code, /tools\[\s*[A-Za-z_$]/);
+  assert.match(code, /tools\["github"\]\./);
 });
 test("review request carries a deliverable v3 prompt",async()=>{
   const result=await poll({reviews:[item(82,{pr:true})]},null);

@@ -1,7 +1,8 @@
 // Deployment parameters: {{NAME}} (mandatory) and {{NAME:default}} (optional)
 // are substituted by the reconciler from its environment before the
-// automation is published.
-const GITHUB_MCP_SERVER = "{{POLLER_GITHUB_MCP_SERVER:github}}";
+// automation is published. The GitHub MCP server name is one of them and is
+// written as a static tool reference (tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].<tool>):
+// the automation API rejects dynamic bracket access like tools[name].<tool>.
 const BOT_LOGIN = "{{BOT_LOGIN}}";
 const BOT_EMAIL = "{{BOT_EMAIL}}";
 // The maintainer whose repositories are scanned for comment mentions.
@@ -445,7 +446,7 @@ async function latestActivity(item) {
 
   if (!hasBudget()) return WORK_DEFERRED;
   try {
-    const thread = await tools[GITHUB_MCP_SERVER].issue_read({
+    const thread = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
       owner,
       repo,
       issue_number: item.number,
@@ -463,7 +464,7 @@ async function latestActivity(item) {
   if (item.pull_request) {
     if (!hasBudget()) return WORK_DEFERRED;
     try {
-      const reviews = await tools[GITHUB_MCP_SERVER].pull_request_read({
+      const reviews = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
@@ -481,7 +482,7 @@ async function latestActivity(item) {
     try {
       // Inline review comments carry mentions too; a submitted review alone
       // does not reveal them.
-      const threads = await tools[GITHUB_MCP_SERVER].pull_request_read({
+      const threads = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
@@ -499,7 +500,7 @@ async function latestActivity(item) {
     }
     if (!hasBudget()) return WORK_DEFERRED;
     try {
-      const commits = await tools[GITHUB_MCP_SERVER].pull_request_read({
+      const commits = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
@@ -538,7 +539,7 @@ async function hasRecentMention(item, sinceIso) {
   const events = [];
   if (!hasBudget()) return WORK_DEFERRED;
   try {
-    const thread = await tools[GITHUB_MCP_SERVER].issue_read({
+    const thread = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
       owner,
       repo,
       issue_number: item.number,
@@ -555,7 +556,7 @@ async function hasRecentMention(item, sinceIso) {
   if (item.pull_request) {
     if (!hasBudget()) return WORK_DEFERRED;
     try {
-      const threads = await tools[GITHUB_MCP_SERVER].pull_request_read({
+      const threads = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
@@ -701,7 +702,7 @@ let notificationThreads = null;
         break;
       }
       const pageItems = notificationItems(
-        await tools[GITHUB_MCP_SERVER].list_notifications({ page, perPage: NOTIFICATION_PAGE_SIZE })
+        await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].list_notifications({ page, perPage: NOTIFICATION_PAGE_SIZE })
       );
       notificationThreads.push(...pageItems);
       if (pageItems.length < NOTIFICATION_PAGE_SIZE) {
@@ -893,7 +894,7 @@ async function searchItems(query) {
     runIncomplete = true;
     return null;
   }
-  const result = await tools[GITHUB_MCP_SERVER].search_issues({ query, fields, perPage: 100 });
+  const result = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({ query, fields, perPage: 100 });
   return result.items || [];
 }
 try {
@@ -957,7 +958,7 @@ if (searchFallback) {
         runIncomplete = true;
         break;
       }
-      const result = await tools[GITHUB_MCP_SERVER].search_issues({
+      const result = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({
         query: scope + " is:open updated:>=" + sinceIso + " sort:updated-desc",
         fields,
         perPage: MAX_SCAN
@@ -1125,7 +1126,7 @@ function notificationKind(reason, pull) {
       }
       try {
         // A 204/empty result is success; an MCP error envelope is not.
-        checkToolSuccess(await tools[GITHUB_MCP_SERVER].dismiss_notification({ threadID: threadId, state: "read" }));
+        checkToolSuccess(await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" }));
         ackedThisRun[threadId] = true;
         notificationSeen[threadId] = record.stamp || threadStamp || notificationSeen[threadId] || "";
         delete notificationAck[threadId];
@@ -1153,7 +1154,7 @@ function notificationKind(reason, pull) {
     async function markThreadRead(threadId, threadStamp) {
       if (ackedThisRun[threadId]) return true;
       try {
-        checkToolSuccess(await tools[GITHUB_MCP_SERVER].dismiss_notification({ threadID: threadId, state: "read" }));
+        checkToolSuccess(await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" }));
         notificationSeen[threadId] = threadStamp;
         return true;
       } catch (err) {
@@ -1192,7 +1193,7 @@ function notificationKind(reason, pull) {
         let ciDeferred = false;
         if (runId && /fail/i.test(String(subject.title || "")) && parts.length === 2) {
           try {
-            const runResult = await tools[GITHUB_MCP_SERVER].actions_get({
+            const runResult = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].actions_get({
               method: "get_workflow_run",
               owner: parts[0],
               repo: parts[1],
@@ -1206,7 +1207,7 @@ function notificationKind(reason, pull) {
               // the next run instead of dismissing it unprocessed.
               ciDeferred = true;
             } else if (branch) {
-              const openPrs = await tools[GITHUB_MCP_SERVER].list_pull_requests({ owner: parts[0], repo: parts[1], state: "open", perPage: 100 });
+              const openPrs = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].list_pull_requests({ owner: parts[0], repo: parts[1], state: "open", perPage: 100 });
               const pull = (openPrs || []).find((entry) => entry.head && entry.head.ref === branch);
               if (pull) {
                 ciKey = repoFull + "#" + pull.number;
@@ -1232,7 +1233,7 @@ function notificationKind(reason, pull) {
         } else {
           // Nothing to dispatch (no failed run or no open PR): clear it.
           try {
-            checkToolSuccess(await tools[GITHUB_MCP_SERVER].dismiss_notification({ threadID: threadId, state: "read" }));
+            checkToolSuccess(await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" }));
             notificationSeen[threadId] = threadStamp;
           } catch (err) {
             // Retried on the next run.
@@ -1255,7 +1256,7 @@ function notificationKind(reason, pull) {
       }
       let issue = null;
       try {
-        const read = await tools[GITHUB_MCP_SERVER].issue_read({
+        const read = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
           owner: target.owner,
           repo: target.repo,
           issue_number: target.number,
@@ -1384,7 +1385,7 @@ for (const entry of pending) {
   try {
     if (entry.commentId && entry.commentSource === "comment") {
       // React on the comment that caused the work, not only on the item.
-      await tools[GITHUB_MCP_SERVER].add_issue_comment({
+      await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
         owner: parts[0],
         repo: parts[1],
         issue_number: entry.number,
@@ -1392,14 +1393,14 @@ for (const entry of pending) {
         reaction: "eyes"
       });
     } else if (entry.commentId && entry.commentSource === "review_comment") {
-      await tools[GITHUB_MCP_SERVER].add_reply_to_pull_request_comment({
+      await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_reply_to_pull_request_comment({
         owner: parts[0],
         repo: parts[1],
         commentId: entry.commentId,
         reaction: "eyes"
       });
     } else {
-      await tools[GITHUB_MCP_SERVER].add_issue_comment({
+      await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
         owner: parts[0],
         repo: parts[1],
         issue_number: entry.number,
