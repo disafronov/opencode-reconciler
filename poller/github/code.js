@@ -635,6 +635,25 @@ if (queue.pruned > 0) console.log("pruned " + queue.pruned + " acknowledged queu
 // resurrect the acknowledged entries for one more run.
 previous.pending = queue.all();
 
+// The machine-readable result of this pass, published as the last output line:
+// the runtime's own wrapper (a delivery target) and every diagnostic precede
+// it, and the runner reads the last valid JSON line. It reports whether the
+// pass completed and the queue figures, so the two automations synchronize
+// through each other's output without sharing storage.
+function publishStatus(result, error) {
+  console.log(JSON.stringify({
+    version: PROTOCOL_VERSION,
+    at: new Date().toISOString(),
+    ok: !error && result.done !== true,
+    stopped: result.done === true,
+    incomplete: runIncomplete,
+    pending: queue.all().length,
+    queueBudget: queue.budget,
+    pruned: queue.pruned,
+    error: error ? clip(error, 400) : null
+  }));
+}
+
 // The policy texts a v3 queue still needs: the current one is state.policy,
 // older versions are kept per referenced entry until that entry leaves the
 // queue. Unreferenced versions are forgotten.
@@ -916,7 +935,9 @@ if (error) {
   };
   // The fitter hands off at least one queued failure and keeps the whole
   // returned value inside the runtime's output budget.
-  return fitOutput(failed);
+  const result = fitOutput(failed);
+  publishStatus(result, error);
+  return result;
 }
 
 // Incremental comment scan: read items updated since the last pass and look
@@ -1403,7 +1424,7 @@ if (runIncomplete) {
 // Hand off at least one queued failure per run and fit the whole result into
 // the runtime's output budget; undelivered work is never dropped to fit.
 const report = takeReport(previous);
-return fitOutput({
+const result = fitOutput({
   // The GitHub policy is stored once; v3 queue entries reference it and the
   // runner appends it at delivery. Older versions stay referenced by entries
   // queued before a policy update.
@@ -1426,3 +1447,5 @@ return fitOutput({
   reported: report.reported,
   pendingReports: report.pendingReports
 });
+publishStatus(result, null);
+return result;
