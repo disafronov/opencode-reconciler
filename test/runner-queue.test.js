@@ -276,6 +276,19 @@ test("a CI failure is instructed by its kind, not by the latest PR activity", (t
   assert.doesNotMatch(text, /The trigger is a human comment/);
 });
 
+test("a review request is instructed to review, not to implement", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box, { kind: "PR review requested", event: null });
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: [entry] } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const text = workPrompts(result)[0].payload.text;
+  assert.match(text, /review, not an implementation/);
+  assert.match(text, /Execution contract:/);
+});
+
 test("an entry without a known source keeps only the common contract", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
