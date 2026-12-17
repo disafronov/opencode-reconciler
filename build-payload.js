@@ -15,18 +15,25 @@ const out = path.join(here, "dist");
 // survive in dist/.
 fs.rmSync(out, { recursive: true, force: true });
 fs.mkdirSync(out, { recursive: true });
-function embedInstructions(file, marker) {
+// Text templates are embedded at build time: a /* <MARKER>_TEXT:<name> */ null
+// marker becomes the JSON literal of <name>.txt (a string) or <name>.json (an
+// object) from the component directory. The artifact is self-contained, so
+// nothing is read at runtime.
+function embedTexts(file, marker) {
   const source = fs.readFileSync(file, "utf8");
-  const pattern = new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:instructions \\*/ null", "g");
-  const matches = source.match(pattern) || [];
-  if (matches.length !== 1) {
-    throw new Error(marker + ": expected exactly one instructions marker, found " + matches.length);
-  }
-  const instructions = fs.readFileSync(path.join(path.dirname(file), "instructions.txt"), "utf8").trimEnd();
-  if (!instructions.trim()) throw new Error(marker + ": instructions must not be empty");
-  return source.replace(pattern, () => JSON.stringify(instructions));
+  const directory = path.dirname(file);
+  return source.replace(new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:([a-z]+) \\*/ null", "g"), (match, name) => {
+    for (const extension of [".txt", ".json"]) {
+      const template = path.join(directory, name + extension);
+      if (!fs.existsSync(template)) continue;
+      const content = fs.readFileSync(template, "utf8");
+      if (!content.trim()) throw new Error(marker + ": " + name + extension + " must not be empty");
+      return JSON.stringify(extension === ".json" ? JSON.parse(content) : content.trimEnd());
+    }
+    throw new Error(marker + ": no text template named " + name);
+  });
 }
-const code = embedInstructions(path.join(here, "poller", "github", "code.js"), "poller");
+const code = embedTexts(path.join(here, "poller", "github", "code.js"), "poller");
 
 // The deployed automation is a build artifact: a header that says so, then the
 // shared library parts it uses, then the component program itself. There are
@@ -77,9 +84,7 @@ console.log("poller-github.automation.json written");
 
 // A local rebuild must not leave the previous deployment's trigger behind:
 // dist/ is recreated at the start of the build.
-const source = embedInstructions(path.join(here, "runner", "code.js"), "runner")
-  .replace(/\/\* RUNNER_TEXT:(recovery|exhausted) \*\/ null/g, (_, name) =>
-    JSON.stringify(fs.readFileSync(path.join(here, "runner", name + ".txt"), "utf8").trimEnd()));
+const source = embedTexts(path.join(here, "runner", "code.js"), "runner");
 const runner = bundle(["log", "api", "ledger", "queue"], source);
 const runnerPayload = {
   name: "runner",
