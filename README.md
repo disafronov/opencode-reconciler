@@ -18,9 +18,26 @@ automation payloads, managed externally through the OpenCode CLI/API.
 | Runner | 1 minute | Delivers queued work, recovers unfinished sessions and manages worktrees. |
 
 The reconciler runs in its own service. The other two loops use native
-OpenCode automations, registered by the reconciler from the payloads it finds
-next to itself in `/srv` (the bundle in `dist/`). [`docs/dispatch.md`](docs/dispatch.md)
-documents the session identity, failure reporting, queue and delivery guarantees.
+OpenCode automations, registered by the reconciler from the payloads in `dist/`.
+
+Each reconciliation pass:
+
+1. Ensures the system session exists and converges its title, agent, model and
+   directory to the configured values. A session moved to another project is
+   moved back to `SYSTEM_SESSION_DIRECTORY` (`/srv` by default) with a `steer`
+   delivery: the move lands on the next safe step boundary, never
+   mid-execution.
+2. For each automation payload: creates it when missing; deletes duplicates
+   with the same name; replaces it when its action, trigger or anchor session
+   differs, creating the replacement before deleting the old automation and
+   carrying live state (or the existing bootstrap seed) forward; resumes it
+   when not active.
+
+On upgrade, the reconciler retires the generated standalone `nudger` on the
+system session only after the combined Runner is active. Runner leaves
+recovery to the old job until it disappears. Existing recovery ledgers and
+prompt IDs remain valid. `NUDGER_INTERVAL` is obsolete. Other removed payloads
+do not cause automatic deletion.
 
 ## Layout
 
@@ -29,7 +46,7 @@ documents the session identity, failure reporting, queue and delivery guarantees
 | `reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
 | `dist/` | The assembled automation payloads (build artifact, not committed; `reconciler.js` is deployed as it is). |
 | `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
-| `runner/` | Source of the queue runner (`code.js`) and its execution and recovery templates. |
+| `runner/` | Source of the queue runner (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`) and recovery templates. |
 | `lib/` | Shared automation helpers (logging, API, ledger, queue protocol). |
 | `build-payload.js` | Assembles `dist/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |
@@ -44,9 +61,15 @@ make test-integration  # black-box tests against a real OpenCode 2.5.0 on PATH
 make dist          # assemble dist/ after editing a source
 ```
 
-The payloads in `dist/` are build artifacts: edit the source and rebuild, never
-the JSON by hand. They are not committed: the Docker build assembles them in a
-builder stage, and the test targets rebuild them before running.
+The payloads in `dist/` are build artifacts: edit the source and rebuild,
+never the JSON by hand. They are not committed: the Docker build assembles
+them in a builder stage, and the test targets rebuild them before running. The
+reconciler picks a change up on its next pass and reseeds the automation from
+its live state.
+
+`make test` runs the poller scenario harness and the regression suite in
+`test/`: it extracts the automation code from the payloads, so it covers
+exactly what is deployed.
 
 ## Docker image
 
@@ -67,9 +90,300 @@ entrypoint, on top of Node; it runs as the unprivileged `node` user. The
 requests and release tags.
 
 The reconciler needs `OPENCODE_PASSWORD` plus the identity parameters
-(`BOT_LOGIN`, `BOT_EMAIL`, `MAINTAINER_LOGIN`); `SYSTEM_SESSION_*` and
-`DISPATCH_*` variables have defaults and are documented in
-[`docs/dispatch.md`](docs/dispatch.md).
+(`BOT_LOGIN`, `BOT_EMAIL`, `MAINTAINER_LOGIN`); everything else has a default.
+It talks to the server over plain HTTP with Basic auth (user `opencode`): in
+Compose the single password value lives in `.reconciler.env`, and the
+reconciler receives no other credential and needs no OpenCode runtime.
+
+## Deployment configuration
+
+Set these in the reconciler environment (`.reconciler.env`); recreate the
+reconciler to apply changed values.
+
+### System session
+
+The session is the execution context for the automations, so the reconciler
+owns its identity and keeps it marked as untouchable. All four values have a
+self-contained default and none is required:
+
+| Variable | Default |
+|---|---|
+| `SYSTEM_SESSION_ID` | `ses_system` |
+| `SYSTEM_SESSION_TITLE` | `System (DO NOT TOUCH)` |
+| `SYSTEM_SESSION_AGENT` | `build` |
+| `SYSTEM_SESSION_DIRECTORY` | `/srv` |
+
+The title is converged through `PATCH /api/session/{id}`; the agent, model and
+directory use their dedicated endpoints. After upgrading from the old
+dispatcher identity, the old `ses_dispatcher` session may remain in the
+workspace: it is neither migrated nor deleted. The reconciler manages only the
+system session.
+
+### Poller work limits
+
+| Variable | Default | Purpose |
+|---|---|---:|
+| `POLLER_GITHUB_MCP_SERVER` | `github` | Name of the GitHub MCP server used by the poller. |
+| `POLLER_NOTIFICATION_PAGE_SIZE` | 3 | Threads requested per notification page. |
+| `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
+| `POLLER_RUN_BUDGET_MS` | 15000 | Soft run budget in milliseconds (max 25000; the runtime hard-caps a pass at 30 seconds). |
+
+Optional search fallback: set `POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS=1` to run
+ordinary search polling when a successful notification listing starting at
+page 1 returns zero threads. The default is `0` (disabled). A nonempty listing
+never triggers this fallback, even if all threads are irrelevant; an empty
+later page only resets the cursor. Listing errors still trigger the existing
+search fallback regardless of this setting.
+
+Increasing these limits increases sequential MCP work and can reintroduce
+execution timeouts. A changed notification page size resets the pagination
+cursor.
+
+The limits bound the work, they cannot guarantee it fits the runtime's hard
+30 second cap on a code action (a timed-out run persists nothing). The poller
+therefore also enforces a soft run budget: once it is spent, the pass stops
+starting new work and returns its progress instead - inspected items are
+queued and acknowledged, the notification window is retried from its first
+page, the queue is not pruned, an unobserved review epoch or mention window is
+kept, and a thread is never acknowledged or marked read before its work is
+durable. An activity read is only started when the remaining budget can
+plausibly pay for all of its calls; it is then deferred whole, never
+classified from a partial view, and every skipped eyes reaction is remembered
+on its queue entry and retried. Discovery rotates across passes - the search
+channels resume where the previous pass stopped - so sustained latency cannot
+starve one channel forever.
+
+Residual limitation: a single MCP call has no timeout of its own and cannot be
+cancelled from Code Mode, so the hard cap can still kill a pass inside one
+call; that pass persists nothing and is simply repeated. A read whose calls
+cost more than the budget keeps being deferred while latency stays that high,
+but it never corrupts state, and short reads keep progressing.
+
+## Failure reporting
+
+The system session is the self-diagnosis console. Each automation reports its
+own genuine failures directly: one actionable notification per distinct
+failure, with the automation name, the failing operation, sanitized diagnostic
+context and an instruction to investigate and fix or report. There is no
+central collector and no cross-automation reporting. Expected conditions (lock
+contention, backoff retries, normal skips) are only logged.
+
+Runner posts each notification through the OpenCode API and keeps undelivered
+reports pending in separate dispatch and recovery ledgers
+(`runner-reports.json`, `nudger-reports.json` in `$DISPATCH_STATE_DIR`). A
+pending report is retried on later passes, even healthy ones, and moves to the
+delivered fingerprints only after the delivery succeeded; identical failures
+are deduplicated.
+
+The GitHub poller is a code automation: a run returns at most one `send`, so
+distinct failures are queued in the automation state and handed off one per
+run. Unsent entries are never evicted; only the delivered fingerprints are
+bounded. The runtime commits the state only after the handoff is durable: in
+`anomalyco/opencode` v2.5.0, `packages/core/src/automation.ts` passes the
+state-writing `complete` callback to `sessions.prompt`, so it runs only once
+the prompt is admitted. An undelivered notification therefore stays queued and
+is retried instead of being marked as reported.
+
+## Queue and delivery
+
+The poller queues one self-contained entry per activity: its own stamp, the
+event that caused it (identity and author) and an explicit dispatch intent.
+The runner never re-classifies a queued entry with the newer mutable `seen`
+cache - a newer bot event must not acknowledge older human work.
+
+The poller resolves actionable notifications through the same queue when the
+GitHub MCP exposes the notification tools. The phase is optional: without
+those tools it falls back to search polling, and a notification is marked read
+only after the run that queued its work persisted its state and only when the
+listing shows no newer activity in that thread. The notification window
+rotates so persistent unread noise cannot starve later threads. Tool results
+are validated: the unwrapped payload and the raw MCP result are both
+understood, and an `isError` envelope is an error, never an empty list or a
+success. Work queued from a notification alone stays in the queue for a
+bounded time (7 days) even after the thread was marked read and while the
+search does not see the item yet, so the runner can still deliver it.
+
+The runner keeps a ledger (`$DISPATCH_STATE_DIR/runner.json`, by default
+`/home/node/.local/state/runner.json`) mapping `<poller>|<item>` to the last
+delivered stamp. Delivery is **at-least-once**: the stamp is committed only
+after the prompt was accepted, so a crash in between re-delivers that activity
+on the next pass (the API has no idempotency key). A missing ledger is a fresh
+start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
+being silently replaced.
+
+The same bounded retention that keeps notification-origin work also keeps any
+queued work the current pass did not inspect - for example search-origin work
+during a notification-only pass.
+
+### Queue acknowledgement
+
+Both automations keep their own state and exchange the other's automation
+output to synchronize it. Each publishes one JSON protocol line as its last
+output line. The runtime wraps the output itself (an exit code for a shell
+automation, the delivery target for a code automation) and diagnostics may
+follow, so a consumer always reads the last valid JSON line, never the whole
+string.
+
+The runner is the only writer of the delivery ledger, so it publishes the
+acknowledgements:
+
+```json
+{ "version": 1, "ack": { "poller-github": { "<owner>/<repo>#<n>": "<stamp>" } } }
+```
+
+Only entries that are still present in a poller queue and whose exact stamp
+the ledger records as delivered are acknowledged. Each poller reads the
+runner's last output at the start of its next run and drops exactly the
+acknowledged entries; a missing runner, an unavailable automation namespace, a
+truncated or stale acknowledgement all keep the queue - an entry is never
+dropped without an exact key and stamp match.
+
+The poller publishes the status of its pass:
+
+```json
+{ "version": 1, "ok": true, "stopped": false, "queueBudget": 20000 }
+```
+
+It carries only what the runner needs from the poller: `ok` describes the pass
+itself (a deliberate stop is not a failure), `stopped` means the poller
+stopped itself, and `queueBudget` is its queue admission budget. The runner
+reads it for the budget and the health of the poller's last pass (a failed or
+stopped pass is noted in the pressure report context); the poller's state
+stays authoritative for the queue itself.
+
+The automation output is capped (32 KiB), so a large acknowledgement set is
+published in rotating slices (30 000-byte budget): the rotation cursor is kept
+in the runner ledger, so every poller is served across runs and none starves.
+The poller publishes its admission budget as `state.queueBudget` (and in its
+status); the runner reports queue pressure to the system session at 80%
+(warning) and 90% (critical) of it, deduplicated by level and the oldest
+delivered entry so a changing queue size does not wake the session every
+minute.
+
+### Queue contract versions
+
+Pollers own external-system event interpretation, assignment policy, task
+context, and source-specific reporting. GitHub policy (including PR closing
+keywords) lives in `poller/github/instructions.txt`. Runner owns generic
+execution and isolation; its common execution contract lives in
+`runner/instructions.txt` and the per-event-source guidance in
+`runner/sources.json`. The texts are embedded at build time. The initial work
+prompt explicitly forbids unsolicited completion markers. Only Runner's
+separate verification prompt requests `[DISPATCH:COMPLETED]` after the agent
+checks the current assignment and actual results.
+
+Contract v2 adds `contractVersion: 2` and `ticketType: "issue" | "pr"`. The
+existing key, stamp, event, repo, number, directory, title and text remain.
+GitHub Poller rebuilds v1 generated prompts in its retained queue (including
+old review entries without text), preserving all activity identity and
+delivery stamps, even on a search failure. Runner leaves unversioned work
+pending until its producer migrates it; no legacy policy parsing or
+acknowledgement occurs in Runner. Explicit no-dispatch entries keep their
+previous acknowledgement semantics. During rollout prefer replacing Runner
+before Poller, or pausing Runner while both payloads are replaced; the old
+Runner does not enforce v2.
+
+Contract v3 (`contractVersion: 3`) addresses the automation output limit: the
+repeated GitHub policy leaves every entry. `entry.text` is the ticket-specific
+prompt and `entry.policyId` names the policy version it was queued under;
+`state.policy` holds the current text and `state.policies` keeps an older
+version while a queued entry still references it, so a policy update never
+rewrites the prompt of already queued work. The Runner resolves the policy per
+entry and appends it, then its execution contract, at delivery; an explicit
+`policyId` that cannot be resolved is reported and the entry stays pending
+instead of silently using a different policy. The Poller migrates a v2 entry
+only when its text ends with exactly the current policy, preserving the key,
+stamp, event, reaction metadata and the prompt itself; an entry carrying a
+different policy stays v2 and is delivered unchanged. Replace the Runner
+(which accepts both v2 and v3) before deploying this Poller: an old Runner
+leaves v3 entries pending, so nothing is delivered twice or lost, and a new
+Runner still delivers v2.
+
+## Automation output budget
+
+OpenCode rejects a code automation whose returned value exceeds 32768 UTF-8
+bytes of JSON (the state wrapper, the queue and the optional failure handoff
+all count). The GitHub Poller therefore fits its complete result into 32000
+bytes:
+
+- the policy is stored once, not once per entry (v3);
+- carried discovery candidates keep only the fields `trackItem` reads back;
+- delivered-report fingerprints and the dedup/notification caches are bounded
+  (oldest activity first) and a failure backlog is handed off in combined
+  prompts instead of being dropped;
+- the queue applies backpressure: a pass that cannot persist a new entry
+  defers the item (no seen stamp, no queue entry, no notification
+  acknowledgement) and retries it after the Runner drained work.
+
+Undelivered queue entries and failure reports are never discarded to fit.
+When a legacy persisted state still exceeds the budget after every reduction,
+the Poller returns no state at all - the runtime keeps the previous one
+untouched, so nothing is dropped or acknowledged - and stops the automation
+(`done`) with a report to the system session. The Runner keeps draining the
+stopped automation's durable queue; once it fits, the operator recreates the
+automation with that live state as the bootstrap seed, and the Runner ledger
+prevents a second delivery of an already delivered stamp. The runtime never
+receives an oversized value.
+
+## Session and worktree lifecycle
+
+The runner owns both provisioning and cleanup. It uses Linux abstract-namespace
+socket locks to serialize passes and coordinate worktree operations. The
+kernel releases the locks when the holder exits; there is no stale-lock
+takeover.
+
+Runner uses the source-scoped deterministic session ID, not a display title,
+for active-session ownership. It validates a real linked worktree against the
+repository, managed roots and complete session inventory before delivery. An
+existing session keeps its verified legacy worktree. New worktrees use a
+source-scoped branch and directory derived from session identity. An existing
+session whose directory is not a dedicated worktree is recovered by moving it
+into one; an active session is never moved and recovers after it idles. A
+legacy worktree without its session is never discarded blindly: unfinished
+work (dirty files or unpushed commits) is adopted by the new session, live
+processes or unknown safety defer the item, and only a provably clean, fully
+pushed worktree is removed. The old directory is always left untouched, and a
+failed checkout/worktree validation never falls back to the shared checkout or
+acknowledges the activity. Failures are reported to the system session;
+pending work remains retryable.
+
+At the start of a pass, the runner lists sessions, cleans orphan worktrees
+under its managed roots and removes inactive dispatcher-owned ticket sessions
+older than seven days. Cleanup reads the complete cursor-paginated session
+inventory and fails closed on a failed or malformed page, an invalid cursor or
+a malformed session entry; a complete listing without the system session is
+treated the same way. Ownership is compared on canonical (`realpath`)
+directories and revalidated right before a removal. A worktree that is dirty,
+has unpushed commits or has live processes inside it is kept - processes are
+never killed - and removal uses `git worktree remove` without `--force`, so git
+itself refuses a worktree that changed after the check.
+
+Runner checks for recovery on every pass, even without a poller. It skips
+sessions removed or dispatched in the same pass. It inspects all pages of
+dispatcher-owned sessions, ignores active and archived sessions, and accepts
+only a successful execution whose final assistant text is exactly
+`[DISPATCH:COMPLETED]`. A turn the user interrupted deliberately is preserved:
+the interrupt settles the turn (outcome `interrupted`, idle newer than busy),
+which stays distinguishable from a crash or shutdown that leaves the execution
+unsettled - even though the stock server retains no durable execution events
+with the interrupt reason. It wakes an existing queued inbox item by changing
+its delivery to `steer` before adding a verification prompt, using the OpenCode
+HTTP API (no standalone resume endpoint is exposed); an item that already
+steers is left to its own delivery because the same-delivery update is
+rejected. Recovery prompts carry durable IDs and metadata.
+`NUDGER_MAX_RECOVERY_PROMPTS` defaults to 3; set it in the reconciler
+environment, with 0 disabling extra prompts. Exhaustion is persisted per
+assignment in `nudger.json` and reported once to the system session; new
+assignments get a fresh budget. Text templates live in `runner/` and are
+embedded only during payload generation.
+
+## Tool registration
+
+The GitHub poller registers its core tools by default. Set
+`DISPATCH_GITHUB_NOTIFICATIONS=1` when the GitHub MCP server exposes both
+`list_notifications` and `dismiss_notification`. Set this flag in the Compose
+project environment and recreate the reconciler. OpenCode validates all
+referenced tools when it registers an automation.
 
 ## Release
 
