@@ -382,6 +382,16 @@ test("a delivered queue entry is pruned by the runner acknowledgement", async ()
   assert.ok(result.state.seen["o/r#9"], "the seen cache is untouched");
 });
 
+test("a pruned entry is not resurrected by the poller error return", async () => {
+  const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
+  const result = await poll({
+    searchError: true,
+    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-github": { [entry.key]: entry.stamp } }) }]
+  }, { pending: [entry] });
+  assert.deepEqual(result.state.pending, [], "the early error return keeps the pruned queue");
+  assert.match(result.send.prompt, /poller-github automation failure/);
+});
+
 test("an acknowledgement for an older stamp keeps the newer entry", async () => {
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const result = await poll({

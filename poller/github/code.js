@@ -631,6 +631,9 @@ try {
 }
 const queue = new PollerQueue(AUTOMATION, previous, runnerOutput);
 if (queue.pruned > 0) console.log("pruned " + queue.pruned + " acknowledged queue entr(ies)");
+// The error return spreads `previous`: it must carry the pruned queue, not
+// resurrect the acknowledged entries for one more run.
+previous.pending = queue.all();
 
 // The policy texts a v3 queue still needs: the current one is state.policy,
 // older versions are kept per referenced entry until that entry leaves the
