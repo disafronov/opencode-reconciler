@@ -165,6 +165,61 @@ test("a pending human activity survives newer bot activity and stays self-contai
   assert.match(second.state.seen["o/r#1"].e, new RegExp("\\|" + BOT + "$"));
 });
 
+test("an answered entry leaves the queue after the grace window", async () => {
+  // The bot responded long after the queued human event, and the entry had
+  // far more than the grace window to reach the runner: keeping it would
+  // only occupy the admission budget.
+  const eventAt = "2026-12-11T10:00:00Z";
+  const botAt = "2026-12-11T12:00:00Z";
+  const entry = queuedEntry(1, {
+    stamp: eventAt,
+    event: { at: eventAt, author: "human", id: 101, source: "comment" },
+    queuedAt: eventAt
+  });
+  const fixture = {
+    assigned: [item(1, { updated: botAt, comments: 2 })],
+    comments: { 1: [HUMAN, { id: 202, created_at: botAt, user: { login: BOT } }] }
+  };
+  const previous = { pending: [entry], seen: { "o/r#1": { u: botAt, c: 2, e: botAt + "|" + BOT } } };
+  const pruned = await poll(fixture, previous);
+  assert.deepEqual(pruned.state.pending, [], "the bot event is newer than the queued event");
+  // The seen cache survives the prune: the item does not re-queue next pass.
+  const again = await poll(fixture, pruned.state);
+  assert.deepEqual(again.state.pending, []);
+});
+
+test("a bot event inside the grace window keeps the queued entry", async () => {
+  // Fresh work: the runner may not have delivered it yet, so a bot comment
+  // from a previous session must not acknowledge it.
+  const eventAt = new Date(Date.now() - 60 * 1000).toISOString();
+  const botAt = new Date().toISOString();
+  const entry = queuedEntry(1, {
+    stamp: eventAt,
+    event: { at: eventAt, author: "human", id: 101, source: "comment" },
+    queuedAt: eventAt
+  });
+  const result = await poll({
+    assigned: [item(1, { updated: botAt, comments: 2 })],
+    comments: { 1: [HUMAN, { id: 202, created_at: botAt, user: { login: BOT } }] }
+  }, { pending: [entry], seen: { "o/r#1": { u: botAt, c: 2, e: botAt + "|" + BOT } } });
+  assert.deepEqual(result.state.pending.map((queued) => queued.key), ["o/r#1"]);
+});
+
+test("a newer human event is never pruned as answered", async () => {
+  const eventAt = "2026-12-11T10:00:00Z";
+  const humanAt = "2026-12-11T12:00:00Z";
+  const entry = queuedEntry(1, {
+    stamp: eventAt,
+    event: { at: eventAt, author: "human", id: 101, source: "comment" },
+    queuedAt: eventAt
+  });
+  const result = await poll({
+    assigned: [item(1, { updated: humanAt, comments: 2 })],
+    comments: { 1: [HUMAN] }
+  }, { pending: [entry], seen: { "o/r#1": { u: humanAt, c: 2, e: humanAt + "|human" } } });
+  assert.deepEqual(result.state.pending.map((queued) => queued.key), ["o/r#1"]);
+});
+
 test("an invisible change after bot activity is queued with dispatch intent", async () => {
   // First sighting of the bot comment only seeds the seen cache.
   const seeded = await poll({

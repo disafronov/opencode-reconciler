@@ -38,6 +38,14 @@ const LEDGER = STATE_DIR + "/runner.json";
 // Sessions started per pass; the next pass continues the queue.
 const MAX_START = 3;
 const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
+// Queue pressure reporting: the poller prunes answered entries itself, but the
+// automation API has no state update, so the runner cannot clean the queue. A
+// queue close to its admission budget means new tickets will be deferred:
+// that is worth waking the system session for.
+const QUEUE_WARNING_RATIO = 0.8;
+const QUEUE_CRITICAL_RATIO = 0.9;
+// Mirrors the poller's admission budget when its state does not carry it.
+const PENDING_BUDGET_BYTES = 20000;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
 // Two kernel-owned locks, both Linux abstract-namespace sockets: bind() is
@@ -61,6 +69,18 @@ const AUTOMATION = "runner";
 const REPORT_FILE = STATE_DIR + "/runner-reports.json";
 const REPORT_LIMIT = 100;
 const failures = {};
+
+// UTF-8 byte length of a string. The automation sandbox does not guarantee
+// Buffer or TextEncoder (the poller counts code points for the same reason),
+// so the queue size is measured directly.
+function utf8Length(text) {
+  let bytes = 0;
+  for (const char of String(text)) {
+    const code = char.codePointAt(0);
+    bytes += code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+  }
+  return bytes;
+}
 
 // Remove credentials and collapse whitespace before a diagnostic leaves the
 // process. The report is read by an agent, never by a machine.
@@ -735,6 +755,31 @@ function deliver(sessionID, entry, policy) {
   return true;
 }
 
+// Report a poller queue that is close to its admission budget. Warning and
+// critical are separate reports and only the worst level per poller is sent.
+// The oldest delivered entry identifies the situation and stays stable between
+// passes, so the report is deduplicated instead of waking the system session
+// every minute; the changing numbers live in the context only.
+function reportQueuePressure(pollers, processed) {
+  for (const poller of pollers) {
+    const state = poller.state || {};
+    const pending = Array.isArray(state.pending) ? state.pending : [];
+    if (pending.length === 0) continue;
+    const budget = Number(state.queueBudget) > 0 ? Number(state.queueBudget) : PENDING_BUDGET_BYTES;
+    const bytes = utf8Length(JSON.stringify(pending));
+    const ratio = bytes / budget;
+    if (ratio < QUEUE_WARNING_RATIO) continue;
+    const level = ratio >= QUEUE_CRITICAL_RATIO ? "critical" : "warning";
+    const delivered = pending.filter((entry) => entry && entry.stamp && processed[poller.name + "|" + entry.key] === entry.stamp);
+    const oldest = delivered.length > 0 ? delivered[0].key : "none";
+    reportFailure(
+      "queue pressure (" + level + ")",
+      new Error(poller.name + " queue is above its " + level + " level; oldest delivered entry: " + oldest),
+      "entries=" + pending.length + " bytes=" + bytes + "/" + budget + " delivered=" + delivered.length
+    );
+  }
+}
+
 function pass() {
   // One session listing per pass for the stale-session cleanup and the item
   // checks; the worktree cleanup reads its own complete inventory. Entries
@@ -880,6 +925,7 @@ function pass() {
   }
 
   if (changed) writeLedgerAtomic(LEDGER, { processed });
+  reportQueuePressure(pollers, processed);
 }
 
 main();

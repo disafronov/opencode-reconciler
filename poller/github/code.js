@@ -1353,6 +1353,27 @@ for (const entry of previous.pending || []) {
   }
   if (nowMs - queuedAt < PENDING_TTL_MS) retained[entry.key] = true;
 }
+// An entry is answered once the bot's own event is newer than the event it was
+// queued for - but only after a grace window. The runner delivers within
+// minutes, so a fresh entry may simply not have been delivered yet, and a
+// previous session's comment must never acknowledge it. Both the event and the
+// queue time must be old, so a re-queued replacement gets its own window.
+// The seen cache is used only for this bounded acknowledgement: delivery still
+// decides the runner ledger.
+const PENDING_PRUNE_GRACE_MS = 15 * 60 * 1000;
+function answeredByBot(key, entry) {
+  if (!entry || !entry.event || !entry.event.at) return false;
+  const cached = seen[key];
+  if (!cached || typeof cached.e !== "string") return false;
+  const separator = cached.e.indexOf("|");
+  if (separator === -1 || cached.e.slice(separator + 1) !== BOT_LOGIN) return false;
+  const botAt = Date.parse(cached.e.slice(0, separator));
+  const eventAt = Date.parse(entry.event.at);
+  const queuedAt = Date.parse(entry.queuedAt || "");
+  if (!Number.isFinite(botAt) || !Number.isFinite(eventAt) || !Number.isFinite(queuedAt)) return false;
+  if (botAt <= eventAt) return false;
+  return nowMs - eventAt >= PENDING_PRUNE_GRACE_MS && nowMs - queuedAt >= PENDING_PRUNE_GRACE_MS;
+}
 const previousByKey = {};
 for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
 // The queue holds everything still tracked; the runner drains it by stamp. A
@@ -1360,6 +1381,9 @@ for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
 // an entry it simply did not reach.
 const pending = Object.keys(pendingByKey)
   .filter((key) => allowed[key] || retained[key] || (runIncomplete && previousByKey[key]))
+  // Work the bot already answered leaves the queue (see answeredByBot): the
+  // admission budget must serve undelivered work, not delivered history.
+  .filter((key) => !answeredByBot(key, pendingByKey[key]))
   .map((key) => pendingByKey[key]);
 
 // Mark newly queued items with an eyes reaction so the maintainer can see
@@ -1433,6 +1457,9 @@ return fitOutput({
   seen,
   reviewEpoch,
   pending,
+  // The admission budget is published once so downstream consumers (the
+  // runner's pressure report) do not duplicate the number.
+  queueBudget: PENDING_BUDGET_BYTES,
   lastError: null,
   lastPoll: nextPoll,
   // Where the round-robin discovery resumes on the next run, and the

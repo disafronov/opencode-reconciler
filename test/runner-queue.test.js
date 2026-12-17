@@ -588,3 +588,87 @@ test("runner keeps different sources' worktrees and prompts isolated", (t) => {
   assert.match(workPrompts(result)[1].payload.text,/^GitLab task\n\nExecution contract:/);
   assert.doesNotMatch(workPrompts(result)[1].payload.text,/Closes #N|GitHub task instructions/);
 });
+
+// A queued activity of a controlled size. dispatch:false keeps the pass free
+// of session work, so the test observes only the queue pressure report.
+function pressureEntry(box, number, textLength) {
+  return item(box, {
+    key: "acme/demo#" + number,
+    number,
+    title: "pressure " + number,
+    dispatch: false,
+    text: "x".repeat(textLength)
+  });
+}
+
+function queueBytes(entries) {
+  return Buffer.byteLength(JSON.stringify(entries), "utf8");
+}
+
+// The budget that puts this queue at the given ratio.
+function budgetFor(entries, ratio) {
+  return Math.ceil(queueBytes(entries) / ratio);
+}
+
+function systemPrompts(result) {
+  return prompts(result).filter((call) => call.endpoint.indexOf("/api/session/ses_system/") !== -1);
+}
+
+test("queue pressure at the warning level is reported to the system session", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const pending = [pressureEntry(box, 1, 700), pressureEntry(box, 2, 700)];
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending, queueBudget: budgetFor(pending, 0.85) } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const reports = systemPrompts(result);
+  assert.equal(reports.length, 1, "one aggregate report");
+  assert.match(reports[0].payload.text, /queue pressure \(warning\)/);
+  assert.doesNotMatch(reports[0].payload.text, /critical/);
+});
+
+test("queue pressure at the critical level is reported as critical", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const pending = [pressureEntry(box, 1, 700), pressureEntry(box, 2, 700)];
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending, queueBudget: budgetFor(pending, 0.95) } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const reports = systemPrompts(result);
+  assert.equal(reports.length, 1);
+  assert.match(reports[0].payload.text, /queue pressure \(critical\)/);
+});
+
+test("a queue well below the warning level is not reported", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const pending = [pressureEntry(box, 1, 100)];
+  const result = run(box, fixture(box, { automations: [{ name: "poller-github", state: { pending } }] }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(systemPrompts(result).length, 0);
+});
+
+test("the default admission budget is the poller's 20000 bytes", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  // Far past 90% of 20000 bytes without an explicit budget in the state.
+  const pending = Array.from({ length: 25 }, (_, index) => pressureEntry(box, index + 1, 800));
+  assert.ok(queueBytes(pending) > 18000, "the fixture is past the critical level");
+  const result = run(box, fixture(box, { automations: [{ name: "poller-github", state: { pending } }] }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(systemPrompts(result).length, 1);
+  assert.match(systemPrompts(result)[0].payload.text, /queue pressure \(critical\)/);
+});
+
+test("the same queue pressure is reported once, not every pass", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const pending = [pressureEntry(box, 1, 700), pressureEntry(box, 2, 700)];
+  const payload = fixture(box, {
+    automations: [{ name: "poller-github", state: { pending, queueBudget: budgetFor(pending, 0.85) } }]
+  });
+  assert.equal(systemPrompts(run(box, payload)).length, 1);
+  assert.equal(systemPrompts(run(box, payload)).length, 0, "the delivered report is deduplicated");
+});
