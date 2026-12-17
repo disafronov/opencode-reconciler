@@ -850,7 +850,7 @@ test("GitHub task policy contains closing keywords but no generic execution or w
   assert.match(result.state.policy,/Refs #N/);
   assert.doesNotMatch(result.state.policy,/worktree|DISPATCH:COMPLETED|Execution contract:/);
 });
-test("every MCP tool reference in the deployed poller is static", () => {
+test("every MCP tool reference in the deployed GitHub poller is static", () => {
   const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dispatch", "poller-github.automation.json"), "utf8"));
   const code = renderDefaults(raw.action.code);
   // The automation API resolves tool references statically: a literal bracket
