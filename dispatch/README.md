@@ -148,13 +148,15 @@ an exact key and stamp match.
 The poller publishes the status of its pass:
 
 ```json
-{ "version": 1, "at": "<ISO time>", "ok": true, "stopped": false, "incomplete": false,
-  "pending": 3, "queueBudget": 20000, "pruned": 2, "error": null }
+{ "version": 1, "ok": true, "stopped": false, "queueBudget": 20000 }
 ```
 
-The runner reads it for the queue budget and the health of the poller's last
-pass (a failed pass is noted in the pressure report context); the poller's
-state stays authoritative for the queue itself.
+It carries only what the runner needs from the poller: `ok` describes the pass
+itself (a deliberate stop is not a failure), `stopped` means the poller stopped
+itself, and `queueBudget` is its queue admission budget. The runner reads it for
+the budget and the health of the poller's last pass (a failed or stopped pass is
+noted in the pressure report context); the poller's state stays authoritative
+for the queue itself.
 
 The automation output is capped (32 KiB), so a large acknowledgement set is
 published in rotating slices (30 000-byte budget): the rotation cursor is kept
