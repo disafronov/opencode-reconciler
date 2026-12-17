@@ -6,7 +6,7 @@
 // after dispatch under the same pass lock, even with no pollers.
 //
 // Worktree lifecycle (orphan cleanup and provisioning) runs under one
-// kernel-owned worktree lock (see docs/dispatch.md): cleanup never observes
+// kernel-owned worktree lock (see README.md): cleanup never observes
 // a worktree without its session, and a pass never removes a worktree it is
 // about to provision.
 "use strict";
