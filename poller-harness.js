@@ -7,7 +7,7 @@ const TEST_PARAMETERS = {
   BOT_EMAIL: "367550453+disafronov-bot@users.noreply.github.com",
   MAINTAINER_LOGIN: "disafronov"
 };
-const source = JSON.parse(fs.readFileSync(__dirname + "/dispatch/poller-github.automation.json", "utf8")).action.code
+const source = JSON.parse(fs.readFileSync(__dirname + "/dist/poller-github.automation.json", "utf8")).action.code
   .replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) =>
     TEST_PARAMETERS[name] !== undefined ? TEST_PARAMETERS[name] : fallback !== undefined ? fallback : match
   );

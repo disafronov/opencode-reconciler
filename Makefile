@@ -1,17 +1,17 @@
-.PHONY: test test-suite test-integration harness payload
+.PHONY: test test-suite test-integration harness dist
 
-payload: ## Regenerate the automation payloads in dispatch/ from the sources
+dist: ## Assemble the deployment bundle in dist/ from the sources
 	node build-payload.js
 
-test: payload ## Run every test suite
+test: dist ## Run every test suite
 	node poller-harness.js
 	node --test test/*.test.js
 
-test-suite: payload ## Run the regression test suite only
+test-suite: dist ## Run the regression test suite only
 	node --test test/*.test.js
 
-test-integration: payload ## Run the black-box integration suite against a real OpenCode (v2.5.0 pinned in CI)
+test-integration: dist ## Run the black-box integration suite against a real OpenCode (v2.5.0 pinned in CI)
 	node --test test/integration/*.test.js
 
-harness: payload ## Run the poller scenario harness only
+harness: dist ## Run the poller scenario harness only
 	node poller-harness.js

@@ -23,7 +23,10 @@ const path = require("node:path");
 const SERVER = process.env.OPENCODE_SERVER || "http://127.0.0.1:4096";
 // Any user name works with Basic auth; the password is the server password.
 const AUTH = "Basic " + Buffer.from("opencode:" + (process.env.OPENCODE_PASSWORD || "")).toString("base64");
-const DISPATCH_DIR = process.env.DISPATCH_DIR || __dirname;
+// The automation payloads live in the first positional argument (the Docker
+// CMD passes /srv), then DISPATCH_DIR, then next to the reconciler itself.
+const ARG_DIRECTORY = process.argv.slice(2).find((arg) => !arg.startsWith("--"));
+const DISPATCH_DIR = ARG_DIRECTORY || process.env.DISPATCH_DIR || __dirname;
 // The system session is the automation execution context. Every value has a
 // self-contained default here; the reconciler env file may override any of
 // them, and none of them is required.
@@ -283,7 +286,7 @@ async function convergeAutomation(file, desired, automations) {
 }
 
 // A one-shot rebuild, invoked manually in the container:
-//   node /dispatch/reconciler.js --rebuild-session
+//   node /app/reconciler.js /srv --rebuild-session
 // The automations stay anchored to the same session id, so they survive it.
 const REBUILD_SESSION = process.argv.includes("--rebuild-session");
 

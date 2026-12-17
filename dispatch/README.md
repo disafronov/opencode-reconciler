@@ -91,8 +91,8 @@ is retried instead of being marked as reported.
 | `poller-github.automation.json` | GitHub work poller: turns activity into the queue and processes notifications when that backend is available. |
 | `runner.automation.json` | Queue delivery, recovery, session and worktree lifecycle. |
 
-The payloads are generated from the sources at the repository root
-(`make payload`); they are build artifacts and are not committed. The
+The bundle is assembled from the sources at the repository root
+(`make dist` into `dist/`); it is a build artifact and is not committed. The
 regression tests live in `test/`.
 
 ## Queue and delivery
@@ -294,8 +294,8 @@ reported to the system session; pending work remains retryable.
 
 The automation payloads are build artifacts: edit the source
 (`poller/`, `runner/` or `lib/`) and run
-`make payload` to regenerate them locally. The JSON is never committed; the
-Docker build generates it in a builder stage. The reconciler picks the
+`make dist` to assemble them locally. The JSON is never committed; the
+Docker build assembles it in a builder stage. The reconciler picks the
 change up on its next pass and reseeds the automation from its live state.
 
 ## Session and worktree lifecycle
@@ -342,8 +342,8 @@ OpenCode runtime.
 ## Test
 
 ```sh
-OPENCODE_SERVER=http://127.0.0.1:4096 node dispatch/reconciler.js --dry-run
-OPENCODE_SERVER=http://127.0.0.1:4096 node dispatch/reconciler.js --once
+OPENCODE_SERVER=http://127.0.0.1:4096 node reconciler.js dist --dry-run
+OPENCODE_SERVER=http://127.0.0.1:4096 node reconciler.js dist --once
 make test
 ```
 

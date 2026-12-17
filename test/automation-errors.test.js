@@ -14,9 +14,9 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-const DISPATCH = path.join(__dirname, "..", "dispatch");
+const DIST = path.join(__dirname, "..", "dist");
 
-// Render the deployment placeholders exactly like dispatch/reconciler.js.
+// Render the deployment placeholders exactly like reconciler.js.
 function render(text, env) {
   return text.replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) => {
     if (env[name] !== undefined && env[name] !== "") return env[name];
@@ -27,7 +27,7 @@ function render(text, env) {
 
 // The inner script of a shell automation: node <<'MARKER' ... MARKER.
 function shellScript(file, marker) {
-  const command = JSON.parse(fs.readFileSync(path.join(DISPATCH, file), "utf8")).action.command;
+  const command = JSON.parse(fs.readFileSync(path.join(DIST, file), "utf8")).action.command;
   const match = new RegExp("node <<'" + marker + "'\\n([\\s\\S]*)\\n" + marker + "$").exec(command);
   if (!match) throw new Error(file + ": no heredoc");
   return match[1];
@@ -35,7 +35,7 @@ function shellScript(file, marker) {
 
 // The code of a code automation.
 function codeScript(file) {
-  return JSON.parse(fs.readFileSync(path.join(DISPATCH, file), "utf8")).action.code;
+  return JSON.parse(fs.readFileSync(path.join(DIST, file), "utf8")).action.code;
 }
 
 // A tiny in-memory filesystem shared between runs, so a test can simulate

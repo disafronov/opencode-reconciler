@@ -15,11 +15,11 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 
-const DISPATCH_DIR = path.resolve(__dirname, "..", "dispatch");
+const DIST_DIR = path.resolve(__dirname, "..", "dist");
 
 // The exact shell command of an automation payload.
 function loadCommand(file) {
-  const payload = JSON.parse(fs.readFileSync(path.join(DISPATCH_DIR, file), "utf8"));
+  const payload = JSON.parse(fs.readFileSync(path.join(DIST_DIR, file), "utf8"));
   if (!payload.action || payload.action.type !== "shell" || typeof payload.action.command !== "string") {
     throw new Error(file + " is not a shell automation");
   }
