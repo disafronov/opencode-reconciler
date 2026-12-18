@@ -342,10 +342,12 @@ into one; an active session is never moved and recovers after it idles. A
 legacy worktree without its session is never discarded blindly: unfinished
 work (dirty files or unpushed commits) is adopted by the new session, live
 processes or unknown safety defer the item, and only a provably clean, fully
-pushed worktree is removed. The old directory is always left untouched, and a
-failed checkout/worktree validation never falls back to the shared checkout or
-acknowledges the activity. Failures are reported to the system session;
-pending work remains retryable.
+pushed worktree is removed. A legacy worktree owned by another session is
+neither adopted nor removed: it is left untouched and the ticket proceeds in
+its own source-scoped worktree. The old directory is always left untouched,
+and a failed checkout/worktree validation never falls back to the shared
+checkout or acknowledges the activity. Failures are reported to the system
+session; pending work remains retryable.
 
 At the start of a pass, the runner lists sessions, cleans orphan worktrees
 under its managed roots and removes inactive dispatcher-owned ticket sessions

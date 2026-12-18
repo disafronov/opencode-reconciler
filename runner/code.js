@@ -605,7 +605,12 @@ function validateWorktree(repo, directory, sessionID) {
   if (!inventory.ok) throw new Error("cannot verify worktree ownership: " + inventory.reason);
   if (inventory.sessions.some(other => other.id !== sessionID &&
       other.parentID !== sessionID && normalizeDirectory(other.location.directory) === canonical)) {
-    throw new Error("worktree is owned by another session");
+    const err = new Error("worktree is owned by another session");
+    // Callers tell this expected ownership conflict from a broken worktree:
+    // a legacy checkout of another session must be left alone instead of
+    // blocking this ticket's own source-scoped worktree.
+    err.code = "WORKTREE_OWNED";
+    throw err;
   }
   return canonical;
 }
@@ -623,28 +628,39 @@ function provisionWorktree(repo, entry, sessionID) {
     // session, and only a provably clean, fully pushed worktree is removed.
     const legacy = path.join(WORKTREE_ROOT, entry.repo.replace("/", "-") + "-issue" + entry.number);
     if (fs.existsSync(legacy)) {
-      // Validate before touching it: a worktree of another repository or one
-      // owned by another session is a precise blocker, not adoption material.
-      validateWorktree(repo, legacy, sessionID);
-      const reason = keepReason(legacy);
-      // Only work that cannot be recreated justifies adoption: dirty files and
-      // unpushed commits. keepReason returns before checking processes for
-      // those, so live processes are checked independently below.
-      const preservable = reason === "dirty" || reason.startsWith("unpushed commits");
-      if (preservable) {
-        const pids = worktreeProcesses(legacy);
-        if (pids === null) throw new Error("legacy worktree process list unreadable; deferring: " + legacy);
-        if (pids.length > 0) {
-          throw new Error("legacy worktree has live processes (" + pids.join(",") + "); deferring: " + legacy);
-        }
-        log("adopting legacy worktree (" + reason + "): " + legacy);
-        return validateWorktree(repo, legacy, sessionID);
+      // Validate before touching it: a worktree of another repository is a
+      // precise blocker. Another session's checkout is different: it is
+      // neither adoption material nor removable, and it must not block this
+      // ticket's own worktree, so it is left untouched.
+      let mine = true;
+      try {
+        validateWorktree(repo, legacy, sessionID);
+      } catch (err) {
+        if (!err || err.code !== "WORKTREE_OWNED") throw err;
+        mine = false;
+        log("legacy worktree is owned by another session; leaving it untouched: " + legacy);
       }
-      // A process, or an unreadable status/history/process list, is unknown
-      // safety: never start a new agent there.
-      if (reason) throw new Error("legacy worktree is not safe to adopt (" + reason + "); deferring: " + legacy);
-      execFileSync("git", ["-C", repo, "worktree", "remove", legacy], { encoding: "utf8" });
-      log("removed clean legacy worktree: " + legacy);
+      if (mine) {
+        const reason = keepReason(legacy);
+        // Only work that cannot be recreated justifies adoption: dirty files and
+        // unpushed commits. keepReason returns before checking processes for
+        // those, so live processes are checked independently below.
+        const preservable = reason === "dirty" || reason.startsWith("unpushed commits");
+        if (preservable) {
+          const pids = worktreeProcesses(legacy);
+          if (pids === null) throw new Error("legacy worktree process list unreadable; deferring: " + legacy);
+          if (pids.length > 0) {
+            throw new Error("legacy worktree has live processes (" + pids.join(",") + "); deferring: " + legacy);
+          }
+          log("adopting legacy worktree (" + reason + "): " + legacy);
+          return validateWorktree(repo, legacy, sessionID);
+        }
+        // A process, or an unreadable status/history/process list, is unknown
+        // safety: never start a new agent there.
+        if (reason) throw new Error("legacy worktree is not safe to adopt (" + reason + "); deferring: " + legacy);
+        execFileSync("git", ["-C", repo, "worktree", "remove", legacy], { encoding: "utf8" });
+        log("removed clean legacy worktree: " + legacy);
+      }
     }
     try {
       gitOutput(repo, ["worktree", "add", "-b", branch, worktree, baseRef(repo)]);

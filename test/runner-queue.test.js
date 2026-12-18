@@ -590,16 +590,41 @@ test("runner reuses a safe existing source-scoped worktree", (t) => {
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], STAMP);
 });
 
-test("runner never adopts a legacy worktree owned by another session", (t) => {
+test("runner leaves a legacy worktree owned by another session alone", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   const other = { id: "ses_other", title: "other", location: { directory: legacy }, time: { updated: Date.now() } };
   const result = run(box, fixture(box, { sessions: [systemSession(), other] }));
-  assert.equal(workPrompts(result).length, 0);
-  assert.equal(result.ledgerText, null);
-  assert.ok(prompts(result).some((call) => /owned by another session/.test(call.payload.text)));
+  assert.equal(result.status, 0, result.stderr);
+  const creates = posts(result).filter((call) => call.endpoint === "/api/session");
+  assert.equal(creates.length, 1);
+  assert.ok(creates[0].payload.location.directory.startsWith(box.worktrees + "/dispatch-issue-28-"),
+    "the new session gets its own source-scoped worktree");
+  assert.notEqual(creates[0].payload.location.directory, legacy);
+  assert.equal(workPrompts(result).length, 1, "the ticket is still delivered");
+  assert.ok(fs.existsSync(legacy), "the other session's worktree is untouched");
+  assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], STAMP);
+});
+
+test("runner relocates a session that shares its legacy worktree with another session", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
+  const entry = item(box);
+  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
+  const id = workerId(entry);
+  const other = { id: "ses_other", title: "other", location: { directory: legacy }, time: { updated: Date.now() } };
+  const mine = { id, title: entry.title, location: { directory: legacy }, time: { updated: Date.now() } };
+  const result = run(box, fixture(box, { sessions: [systemSession(), other, mine] }));
+  assert.equal(result.status, 0, result.stderr);
+  const moves = posts(result).filter((call) => call.endpoint.endsWith("/move"));
+  assert.equal(moves.length, 1, "the blocked session is relocated");
+  assert.ok(moves[0].payload.directory.startsWith(box.worktrees + "/dispatch-issue-28-"));
+  assert.equal(workPrompts(result).length, 1, "the relocated session receives its work");
+  assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
+  assert.ok(fs.existsSync(legacy), "the other session's worktree is untouched");
 });
 
 test("runner delivers to a verified existing legacy worktree", (t) => {
