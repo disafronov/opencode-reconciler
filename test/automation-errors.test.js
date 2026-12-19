@@ -185,8 +185,22 @@ const RUNNER_ENV = {
   DISPATCH_STATE_DIR: "/state",
   DISPATCH_WORKTREE_ROOT: "/worktrees",
   RUNNER_LOCK_NAME: "runner-lock",
-  WORKTREE_LOCK_NAME: "worktree-lock"
+  WORKTREE_LOCK_NAME: "worktree-lock",
+  // No retry delay in tests: the retry policy is exercised by call counts.
+  API_RETRY_DELAYS_MS: "0,0"
 };
+
+// The CLI fails this way while resolving the server connection, before the
+// request is sent, when a busy server misses its short health probe deadline.
+function unreachable(server = "http://server") {
+  return new Error("Command failed: opencode --server " + server + " api get /api/session Error: Could not reach server at " + server + ": The operation timed out.");
+}
+
+// The other resolve-stage failure: the health probe answered, but not healthily
+// (503 while the server is overloaded). The request is not sent either.
+function unhealthy(status = 503, server = "http://server") {
+  return new Error("Command failed: opencode --server " + server + " api get /api/session Error: Server at " + server + " did not provide a compatible V2 health response: UnexpectedStatus: " + status);
+}
 
 function reportPrompts(calls) {
   return calls.filter((call) => call.method === "post" && call.endpoint === "/api/session/ses_system/prompt");
@@ -325,6 +339,81 @@ test("runner deduplicates an unchanged failure across passes", () => {
 
   const second = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
   assert.equal(reportPrompts(second.calls).length, 0);
+});
+
+test("runner retries a call that never reached the server", () => {
+  const files = new Map();
+  let attempts = 0;
+  const api = runnerApi({
+    "get /api/session?limit=100": () => {
+      attempts += 1;
+      if (attempts < 3) throw unreachable();
+      return { data: [{ id: "ses_system", location: { directory: "/srv" } }], cursor: { next: null } };
+    }
+  });
+
+  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+
+  assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 3, "the unreachable call is retried until it succeeds");
+  assert.deepEqual(reportPrompts(calls), [], "a recovered call is not a failure");
+});
+
+test("runner stops retrying an unreachable server and reports the failure once", () => {
+  const files = new Map();
+  const api = runnerApi({
+    "get /api/session?limit=100": () => { throw unreachable(); }
+  });
+
+  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+
+  assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 3, "one call plus the configured retries");
+  assert.equal(reportPrompts(calls).length, 1, "the genuine failure is still reported");
+  assert.match(reportPrompts(calls)[0].payload.text, /read session inventory for cleanup/);
+});
+
+test("runner retries an unhealthy server health response", () => {
+  const files = new Map();
+  let attempts = 0;
+  const api = runnerApi({
+    "get /api/session?limit=100": () => {
+      attempts += 1;
+      if (attempts < 2) throw unhealthy();
+      return { data: [{ id: "ses_system", location: { directory: "/srv" } }], cursor: { next: null } };
+    }
+  });
+
+  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+
+  assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 2, "the 503 health response is retried until it succeeds");
+  assert.deepEqual(reportPrompts(calls), []);
+});
+
+test("runner does not retry a server error that answered", () => {
+  const files = new Map();
+  const api = runnerApi({
+    "get /api/session?limit=100": () => {
+      throw new Error("Command failed: opencode --server http://server api get /api/session?limit=100 HTTP 500 Internal Server Error");
+    }
+  });
+
+  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+
+  assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 1, "an error from the server is not a lost request");
+  assert.equal(reportPrompts(calls).length, 1);
+});
+
+test("runner refuses an invalid retry configuration instead of silently ignoring it", () => {
+  // A failed pass must not look successful: the error aborts it and is
+  // reported through the normal runner-pass failure path.
+  assert.throws(
+    () => runShell(
+      shellScript("runner.automation.json", "RUNNER_EOF"),
+      { ...RUNNER_ENV, API_RETRY_DELAYS_MS: "soon" },
+      new Map(),
+      runnerApi()
+    ),
+    /invalid API_RETRY_DELAYS_MS/
+  );
 });
 
 test("runner retries a report whose delivery failed before marking it notified", () => {

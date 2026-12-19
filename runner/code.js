@@ -850,7 +850,7 @@ function completion(messages, task) {
 
 function lastExecution(id) {
   // The CLI streams the durable log as SSE, not JSON. Read a finite snapshot.
-  const raw = execFileSync("opencode", ["--server", SERVER, "api", "get",
+  const raw = cliCommand(["--server", SERVER, "api", "get",
     "/api/experimental/session/" + id + "/log?follow=false"], {
     encoding: "utf8", timeout: 30000, maxBuffer: 32 * 1024 * 1024
   });

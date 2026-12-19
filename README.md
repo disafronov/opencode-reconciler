@@ -175,6 +175,12 @@ pending report is retried on later passes, even healthy ones, and moves to the
 delivered fingerprints only after the delivery succeeded; identical failures
 are deduplicated.
 
+A request that never reached the server is retried before it counts as a
+failure: the CLI fails while resolving the connection when a busy server misses
+its short health probe or answers it with 503, and `API_RETRY_DELAYS_MS`
+(default `2000,4000`) lists the waits in milliseconds between attempts. An
+answered error (for example an HTTP 500) is never retried.
+
 The GitHub poller is a code automation: a run returns at most one `send`, so
 distinct failures are queued in the automation state and handed off one per
 run. Unsent entries are never evicted; only the delivered fingerprints are
