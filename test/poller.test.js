@@ -889,10 +889,15 @@ function outputBytes(result) {
   return Buffer.byteLength(JSON.stringify(result), "utf8");
 }
 
+// Queued entries are pruned once their queuedAt is older than the poller's
+// pending TTL (7 days). A fixed date would make these tests fail on a later
+// day, so the shared stamp stays recent for the whole run.
+const QUEUED_STAMP = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+
 // A v3 queue entry, self-contained like the poller writes it.
 function queuedEntry(number, overrides) {
   const repo = "o/r";
-  const stamp = "2026-12-11T10:00:00Z";
+  const stamp = QUEUED_STAMP;
   return {
     key: repo + "#" + number,
     number,
