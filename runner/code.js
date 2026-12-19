@@ -795,13 +795,17 @@ function data(response, description, array) {
   return value;
 }
 
-function pages(endpoint) {
+function pages(endpoint, stop) {
   const items = [];
   const seen = new Set();
   let url = endpoint;
   while (true) {
     const response = api("get", url);
-    items.push(...data(response, "page " + endpoint, true));
+    const page = data(response, "page " + endpoint, true);
+    items.push(...page);
+    // A caller that only needs the newest part of a long history stops here:
+    // every further page would be one more API call for data it never reads.
+    if (stop && page.some(stop)) return items;
     if (!response.cursor || !Object.prototype.hasOwnProperty.call(response.cursor, "next")) {
       throw new Error("incomplete page " + endpoint);
     }
@@ -821,6 +825,13 @@ function owned(session) {
 
 function recoveryMessage(message) {
   return message.metadata?.nudgerRecovery === true;
+}
+
+// The newest user message that is real work, not a recovery prompt. It starts
+// the assignment's turn, so every recovery decision only reads messages from
+// it onward; the pagination stops there.
+function isTask(message) {
+  return Boolean(message) && message.type === "user" && !recoveryMessage(message);
 }
 
 function completion(messages, task) {
@@ -887,8 +898,10 @@ function recoverSessions(sessions, active, skip) {
       const current = data(api("get", endpoint), "session", false);
       if (!owned(current) || current.revert) continue;
       const inbox = data(api("get", endpoint + "/inbox"), "inbox", true);
-      const messages = pages(endpoint + "/message?limit=100&order=desc");
-      const task = messages.find(m => m.type === "user" && !recoveryMessage(m));
+      // Newest first, stopping at the newest task: the completion check, the
+      // idle marker and the pending-prompt reconciliation never look older.
+      const messages = pages(endpoint + "/message?limit=100&order=desc", isTask);
+      const task = messages.find(isTask);
       const pendingTask = inbox.find(m => m.type === "user" && !m.payload?.metadata?.nudgerRecovery);
       const taskId = pendingTask?.id || task?.id;
       if (!taskId) continue;

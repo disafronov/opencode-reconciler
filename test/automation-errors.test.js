@@ -646,6 +646,40 @@ test("nudger does not accept a stale marker preceding a newer prompt", () => {
   ];
   assert.equal(recoveryCalls(runNudger(new Map(),nudgerApi({}, {messages})).calls).length,1);
 });
+test("nudger stops reading message pages at the newest task", () => {
+  // A long session history must not cost one API call per page: nothing older
+  // than the newest task can change a recovery decision. The second page has no
+  // handler, so requesting it would fail the recovery and be reported.
+  const result = runNudger(new Map(), nudgerApi({
+    ["get " + NUDGER_ENDPOINT + "/message?limit=100&order=desc"]: () => ({
+      data: [
+        { id: "msg_idle", type: "idle", outcome: "succeeded" },
+        { id: "msg_answer", type: "assistant", time: { completed: 3 }, content: [{ type: "text", text: "still working" }] },
+        { id: "msg_task", type: "user", text: "do work" }
+      ],
+      cursor: { next: "page-2" }
+    }),
+    ["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })
+  }));
+  assert.equal(recoveryCalls(result.calls).length, 1, "the decision is made from the first page");
+  assert.equal(reportPrompts(result.calls).length, 0, "the older page is never requested");
+});
+test("nudger reads further pages while only recovery prompts are newer than the task", () => {
+  const seen = [];
+  const result = runNudger(new Map(), nudgerApi({
+    ["get " + NUDGER_ENDPOINT + "/message?limit=100&order=desc"]: () => ({
+      data: [{ id: "msg_recovery", type: "user", metadata: { nudgerRecovery: true } }],
+      cursor: { next: "page-2" }
+    }),
+    ["get " + NUDGER_ENDPOINT + "/message?cursor=page-2"]: () => {
+      seen.push("page-2");
+      return { data: [{ id: "msg_task", type: "user", text: "do work" }], cursor: { next: null } };
+    },
+    ["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })
+  }));
+  assert.deepEqual(seen, ["page-2"], "the task is on the second page");
+  assert.equal(recoveryCalls(result.calls).length, 1);
+});
 
 // ---------------------------------------------------------------------------
 // GitHub poller
