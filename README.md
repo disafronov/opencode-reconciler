@@ -361,9 +361,11 @@ never killed - and removal uses `git worktree remove` without `--force`, so git
 itself refuses a worktree that changed after the check.
 
 Runner checks for recovery on every pass, even without a poller. It skips
-sessions removed or dispatched in the same pass. It inspects all pages of
-dispatcher-owned sessions, ignores active and archived sessions, and accepts
-only a successful execution whose final assistant text is exactly
+sessions removed or dispatched in the same pass. It inspects dispatcher-owned
+sessions page by page, newest message first, and stops at the newest task
+message: nothing older can change a recovery decision, so a long history does
+not cost one API call per page. It ignores active and archived sessions, and
+accepts only a successful execution whose final assistant text is exactly
 `[DISPATCH:COMPLETED]`. A turn the user interrupted deliberately is preserved:
 the interrupt settles the turn (outcome `interrupted`, idle newer than busy),
 which stays distinguishable from a crash or shutdown that leaves the execution
