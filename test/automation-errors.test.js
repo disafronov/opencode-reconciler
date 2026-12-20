@@ -647,6 +647,18 @@ function recoveryCalls(calls) {
 function nudgerGit(state = {}) {
   return (args) => {
     if (args.includes("--is-inside-work-tree")) return state.repository === false ? "" : "true";
+    if (args.includes("--abbrev-ref")) {
+      const target = args[args.length - 1];
+      if (target === "@{u}") throw new Error("fatal: no upstream configured for branch");
+      if (target === "origin/HEAD") return state.remoteHead || "origin/main";
+      return state.branch || "dispatch-issue-1-deadbeef";
+    }
+    if (args.includes("cherry")) {
+      if (state.cherry !== undefined) return state.cherry;
+      // By default every unpushed commit is also absent upstream.
+      return Array.from({ length: state.unpushed || 0 }, (_, i) =>
+        "+ " + String(i).padStart(40, "0") + " commit " + i).join("\n");
+    }
     if (args.includes("rev-parse")) return state.branch || "dispatch-issue-1-deadbeef";
     if (args.includes("rev-list")) {
       if (state.unreadable) throw new Error("fatal: bad object HEAD");
@@ -724,6 +736,26 @@ test("nudger rejects a marker the worktree contradicts and names the evidence", 
   assert.match(recovery[0].payload.text, /Worktree \/worktrees\/t1 on branch dispatch-issue-1-deadbeef/);
   assert.match(recovery[0].payload.text, /Unpushed commits: 2/);
   assert.match(recovery[0].payload.text, /Dirty files: M notes.md, \?\? scratch.txt/);
+});
+test("nudger accepts a marker when the unpushed commits are already merged upstream", () => {
+  // A rebase merge rewrites commit ids: the work is delivered although the
+  // branch commits sit on no remote ref. The plain reachability count would
+  // contradict a finished session forever and exhaust its recovery budget.
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({unpushed: 4, cherry: ["-", "-", "-", "-"].join("\n")}));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+});
+test("nudger counts only the commits that are on no remote as unpushed", () => {
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({unpushed: 3, cherry: ["-", "-", "+"].join("\n")}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1, "one undelivered change still contradicts the marker");
+  assert.match(recovery[0].payload.text, /Unpushed commits: 1/);
 });
 test("nudger records a contradicted marker against the recovery budget", () => {
   const files = nudgerWorktreeFiles();
