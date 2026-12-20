@@ -20,7 +20,7 @@ PAYLOAD.action.code = renderDefaults(PAYLOAD.action.code);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const runPoller = new AsyncFunction("tools", "args", "state", PAYLOAD.action.code);
 
-const BOT = "disafronov-bot";
+const { BOT_LOGIN: BOT } = require("./identity.js");
 
 // The actual MCP tool result shape: a text block carrying JSON (verified
 // against the official GitHub MCP for notifications), or an isError envelope

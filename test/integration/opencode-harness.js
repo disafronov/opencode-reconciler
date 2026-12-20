@@ -19,7 +19,7 @@ const { loadCommand } = require("../helpers.js");
 
 // A throwaway credential for the loopback server. The real CLI reads it from
 // OPENCODE_PASSWORD, exactly like a deployment.
-const PASSWORD = "integration-test-password";
+const { OPENCODE_PASSWORD: PASSWORD } = require("../identity.js");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

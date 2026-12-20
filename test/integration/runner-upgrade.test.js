@@ -9,6 +9,7 @@ const test = require("node:test");
 const {
   createAutomation, createSession, listAutomations, sandbox, startServer
 } = require("./opencode-harness.js");
+const { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN } = require("../identity.js");
 
 test("upgrade replaces Runner, retires the managed Nudger and converges", { timeout: 90000 }, async t => {
   const box = sandbox(t);
@@ -33,7 +34,7 @@ test("upgrade replaces Runner, retires the managed Nudger and converges", { time
       ...box.env, OPENCODE_SERVER: server.base, DISPATCH_DIR: box.root,
       DISPATCH_STATE_DIR: box.state, DISPATCH_WORKSPACE_ROOT: box.workspace,
       DISPATCH_WORKTREE_ROOT: path.join(box.root, "worktrees"), SYSTEM_SESSION_DIRECTORY: box.workspace,
-      BOT_LOGIN: "test", BOT_EMAIL: "test@example.com", MAINTAINER_LOGIN: "test"
+      BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN
     }
   });
   reconcile();

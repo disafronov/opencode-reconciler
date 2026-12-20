@@ -1,12 +1,8 @@
 const fs = require("node:fs");
 
 // The payload sources carry deployment parameters as {{NAME}} or
-// {{NAME:default}}; the tests run with fixed sandbox values.
-const TEST_PARAMETERS = {
-  BOT_LOGIN: "disafronov-bot",
-  BOT_EMAIL: "367550453+disafronov-bot@users.noreply.github.com",
-  MAINTAINER_LOGIN: "disafronov"
-};
+// {{NAME:default}}; the harness runs with fixed sandbox values.
+const { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN, TEST_PARAMETERS } = require("./test/identity.js");
 const source = JSON.parse(fs.readFileSync(__dirname + "/dist/poller-github.automation.json", "utf8")).action.code
   .replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) =>
     TEST_PARAMETERS[name] !== undefined ? TEST_PARAMETERS[name] : fallback !== undefined ? fallback : match
@@ -15,7 +11,7 @@ const source = JSON.parse(fs.readFileSync(__dirname + "/dist/poller-github.autom
 // `args` carries the one-shot bootstrap seed, exactly like the automation runtime.
 const run = new Function("tools", "state", "args", "return (async () => {\n" + source + "\n})();");
 
-const BOT = "disafronov-bot";
+const BOT = BOT_LOGIN;
 
 // The actual MCP tool result shape: a text block carrying JSON (verified
 // against the official GitHub MCP for notifications), or an isError envelope
@@ -261,7 +257,7 @@ async function scenario(name, fixture, state, check) {
       assigned: [item(3, { pr: true })],
       comments: { 3: [{ created_at: "2026-12-11T10:00:00Z", user: { login: "human" } }] },
       commitsByPr: {
-        3: [{ author: { email: "367550453+disafronov-bot@users.noreply.github.com", date: "2026-12-11T10:20:00Z" } }]
+        3: [{ author: { email: BOT_EMAIL, date: "2026-12-11T10:20:00Z" } }]
       }
     },
     null,
@@ -399,7 +395,7 @@ async function scenario(name, fixture, state, check) {
   const commentFixture = {
     assigned: [item(18, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
     comments: {
-      18: [{ id: 555, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@disafronov-bot ping" }]
+      18: [{ id: 555, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@" + BOT + " ping" }]
     }
   };
   await scenario(
@@ -565,7 +561,7 @@ async function scenario(name, fixture, state, check) {
         html_url: "https://github.com/o/r/pull/51",
         updated_at: "2026-12-11T10:20:00Z",
         comments: 1,
-        user: { login: "disafronov" },
+        user: { login: MAINTAINER_LOGIN },
         head: { ref: "issue-51" }
       }
     ],
@@ -617,7 +613,7 @@ async function scenario(name, fixture, state, check) {
         {
           created_at: "2026-12-11T10:05:00Z",
           user: { login: "human" },
-          body: "@disafronov-bot please take this"
+          body: "@" + BOT + " please take this"
         }
       ]
     }
@@ -642,7 +638,7 @@ async function scenario(name, fixture, state, check) {
     {
       recentlyUpdated: [item(16, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
       comments: {
-        16: [{ created_at: "2026-12-11T09:45:00Z", user: { login: "human" }, body: "@disafronov-bot old" }]
+        16: [{ created_at: "2026-12-11T09:45:00Z", user: { login: "human" }, body: "@" + BOT + " old" }]
       }
     },
     { ...lastPollState, lastPoll: "2026-12-11T10:04:00Z" },
@@ -654,7 +650,7 @@ async function scenario(name, fixture, state, check) {
     {
       recentlyUpdated: [item(17, { updated: "2026-12-11T10:06:00Z", comments: 1 })],
       comments: {
-        17: [{ created_at: "2026-12-11T10:06:00Z", user: { login: BOT }, body: "cc @disafronov-bot" }]
+        17: [{ created_at: "2026-12-11T10:06:00Z", user: { login: BOT }, body: "cc @" + BOT }]
       }
     },
     lastPollState,
