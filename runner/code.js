@@ -898,6 +898,35 @@ function managedWorktree(directory) {
   return managed ? canonical : null;
 }
 
+// A commit can be delivered even when no remote ref reaches it: a rebase or
+// cherry-pick merge rewrites the ids while the change lands upstream. Count
+// only commits that are neither reachable nor patch-equivalent to a remote
+// commit, comparing against the branch upstream and the remote default branch.
+// An unusable upstream proves nothing and keeps the plain count.
+function undeliveredCommits(git, count) {
+  if (count === 0) return 0;
+  const upstreams = [];
+  for (const name of ["@{u}", "origin/HEAD"]) {
+    try {
+      const ref = git("rev-parse", "--abbrev-ref", name);
+      if (ref && !upstreams.includes(ref)) upstreams.push(ref);
+    } catch (err) {
+      // No such upstream: skip it.
+    }
+  }
+  let undelivered = count;
+  for (const upstream of upstreams) {
+    try {
+      const remaining = git("cherry", upstream, "HEAD").split("\n")
+        .filter(line => line.startsWith("+")).length;
+      if (remaining < undelivered) undelivered = remaining;
+    } catch (err) {
+      // An unusable upstream proves nothing.
+    }
+  }
+  return undelivered;
+}
+
 // Git evidence behind a completion marker. `state` is one of:
 //   "delivered"   - every commit of HEAD is reachable from a known remote ref;
 //   "undelivered" - at least one commit is reachable from no remote ref;
@@ -929,7 +958,7 @@ function worktreeEvidence(directory) {
       evidence.reason = "unexpected unpushed commit count " + JSON.stringify(count);
       return evidence;
     }
-    evidence.unpushed = Number(count);
+    evidence.unpushed = undeliveredCommits(git, Number(count));
     evidence.state = evidence.unpushed > 0 ? "undelivered" : "delivered";
   } catch (err) {
     evidence.reason = sanitize(err && err.message ? err.message : err);
