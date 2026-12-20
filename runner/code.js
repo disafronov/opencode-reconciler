@@ -585,7 +585,7 @@ function projectDirectory(entry, provision) {
 // A dedicated checkout must really be a linked worktree of this repository,
 // not just a directory with a plausible name. Never reuse another root
 // session's directory. Child sessions may share their own parent's checkout.
-function validateWorktree(repo, directory, sessionID) {
+function validateWorktree(repo, directory, sessionID, ownWorktree) {
   if (typeof directory !== "string" || !fs.existsSync(directory)) throw new Error("worktree directory missing");
   const canonical = fs.realpathSync(directory);
   if (canonical === repo || !WORKTREE_ROOTS.some(root =>
@@ -603,8 +603,14 @@ function validateWorktree(repo, directory, sessionID) {
   if (!registered.includes(canonical)) throw new Error("worktree is not registered with the repository");
   const inventory = readSessionInventory();
   if (!inventory.ok) throw new Error("cannot verify worktree ownership: " + inventory.reason);
+  // A session's own source-scoped worktree is its by construction: another root
+  // session sharing it (for example a plugin's auxiliary capture session) is a
+  // guest, not an owner. Any other shared directory still belongs to its other
+  // root session.
+  const own = ownWorktree ? normalizeDirectory(ownWorktree) : null;
   if (inventory.sessions.some(other => other.id !== sessionID &&
-      other.parentID !== sessionID && normalizeDirectory(other.location.directory) === canonical)) {
+      other.parentID !== sessionID && normalizeDirectory(other.location.directory) === canonical &&
+      canonical !== own)) {
     const err = new Error("worktree is owned by another session");
     // Callers tell this expected ownership conflict from a broken worktree:
     // a legacy checkout of another session must be left alone instead of
@@ -615,12 +621,19 @@ function validateWorktree(repo, directory, sessionID) {
   return canonical;
 }
 
+// The source-scoped worktree of an item: derived from the session identity, so
+// the runner knows which checkout belongs to a session before it looks at the
+// filesystem, and a guest sharing that checkout never looks like its owner.
+function sourceScopedWorktree(entry, sessionID) {
+  const token = crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
+  return path.join(WORKTREE_ROOT, "dispatch-" + entry.ticketType + "-" + entry.number + "-" + token);
+}
+
 function provisionWorktree(repo, entry, sessionID) {
   // Use a source-scoped session identity rather than repo basename + number.
   // Existing sessions keep their validated legacy worktree/branch unchanged.
-  const token = crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
-  const branch = "dispatch-" + entry.ticketType + "-" + entry.number + "-" + token;
-  const worktree = path.join(WORKTREE_ROOT, branch);
+  const worktree = sourceScopedWorktree(entry, sessionID);
+  const branch = path.basename(worktree);
   fs.mkdirSync(WORKTREE_ROOT, { recursive: true });
   if (!fs.existsSync(worktree)) {
     // A legacy worktree without its session holds work from an older dispatch.
@@ -685,7 +698,7 @@ function provisionWorktree(repo, entry, sessionID) {
       throw new Error("existing worktree has live processes (" + pids.join(",") + "); deferring: " + worktree);
     }
   }
-  return validateWorktree(repo, worktree, sessionID);
+  return validateWorktree(repo, worktree, sessionID, worktree);
 }
 
 // An existing session whose directory is not a dedicated worktree (for
@@ -1277,7 +1290,7 @@ function dispatch(list, active, skip) {
         }
         const repo = projectDirectory(entry, false);
         try {
-          validateWorktree(repo, existing.location?.directory, sessionID);
+          validateWorktree(repo, existing.location?.directory, sessionID, sourceScopedWorktree(entry, sessionID));
         } catch (err) {
           // Never move a session that is running; it recovers after it idles.
           if (Object.prototype.hasOwnProperty.call(active, sessionID)) {

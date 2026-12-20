@@ -342,7 +342,10 @@ Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the
 repository, managed roots and complete session inventory before delivery. An
 existing session keeps its verified legacy worktree. New worktrees use a
-source-scoped branch and directory derived from session identity. An existing
+source-scoped branch and directory derived from session identity. A session's
+own source-scoped worktree stays its own even when another root session (for
+example a plugin's auxiliary capture session) shares the directory; any other
+shared directory still belongs to its other root session. An existing
 session whose directory is not a dedicated worktree is recovered by moving it
 into one; an active session is never moved and recovers after it idles. A
 legacy worktree without its session is never discarded blindly: unfinished

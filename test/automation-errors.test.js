@@ -277,6 +277,48 @@ test("runner does not report a missing pending session", () => {
   assert.ok(calls.some((call) => call.method === "post" && call.endpoint.startsWith("/api/session/ses_github_") && call.endpoint.endsWith("/prompt")), "the work is delivered");
 });
 
+test("runner accepts its own source-scoped worktree shared with a guest session", () => {
+  const crypto = require("node:crypto");
+  const repo = "/srv/github.com/owner/repo";
+  // The deterministic session id and worktree the runner derives itself.
+  const sessionID = ("ses_github_owner_repo_issue_17_" +
+    crypto.createHash("sha1").update("poller-github|owner/repo|issue|17").digest("hex").slice(0, 8)).toLowerCase();
+  const worktree = "/worktrees/dispatch-issue-17-" +
+    crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
+  const files = new Map([["/srv", ""], ["/worktrees", ""], [repo, ""], [repo + "/.git", ""], [worktree, ""]]);
+  const api = runnerApi({
+    "get /api/session?limit=100": () => ({
+      data: [
+        { id: "ses_system", location: { directory: "/srv" } },
+        { id: sessionID, location: { directory: worktree } },
+        // A plugin's auxiliary session (for example memory capture) shares the
+        // worker's own checkout; it never owns it.
+        { id: "ses_d6dguest", title: "memoir:capture", location: { directory: worktree } }
+      ],
+      cursor: { next: null }
+    }),
+    ["get /api/session/" + sessionID]: () => ({ data: { id: sessionID, location: { directory: worktree } } }),
+    ["post /api/session/" + sessionID + "/prompt"]: () => null,
+    "get /api/experimental/automation": () => ({ data: [{ name: "poller-github", state: { pending: [{
+      stamp: "stamp-1", contractVersion: 2, ticketType: "issue", key: "owner/repo#17",
+      title: "owner/repo#17: fix it", text: "fix it", number: 17, repo: "owner/repo",
+      url: "https://github.com/owner/repo/issues/17", directory: repo
+    }] } }] })
+  });
+  const git = args => {
+    if (args[2] === "rev-parse" && args[3] === "--show-toplevel") return args[1];
+    if (args[2] === "rev-parse" && args[3] === "--path-format=absolute") return repo + "/.git";
+    if (args[2] === "worktree" && args[3] === "list") return "worktree " + repo + "\nworktree " + worktree + "\n";
+    throw new Error("unexpected git " + args.join(" "));
+  };
+
+  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api, git);
+
+  assert.deepEqual(reportPrompts(calls), [], "a guest session sharing the checkout is not a failure");
+  assert.ok(calls.some((call) => call.method === "post" && call.endpoint === "/api/session/" + sessionID + "/prompt"), "the work is delivered");
+  assert.ok(!calls.some((call) => call.method === "post" && call.endpoint === "/api/session"), "no new worktree is provisioned");
+});
+
 test("runner still reports a genuine pending session lookup failure", () => {
   const { calls } = runPendingRunner(() => {
     throw new Error("Command failed: opencode --server http://server api get /api/session/x HTTP 500 Internal Server Error");
