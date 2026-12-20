@@ -372,7 +372,12 @@ sessions page by page, newest message first, and stops at the newest task
 message: nothing older can change a recovery decision, so a long history does
 not cost one API call per page. It ignores active and archived sessions, and
 accepts only a successful execution whose final assistant text is exactly
-`[DISPATCH:COMPLETED]`. A turn the user interrupted deliberately is preserved:
+`[DISPATCH:COMPLETED]`. A marker is a self-report, so it is accepted only when
+the session's managed worktree holds no unpushed commits - proven undelivered
+work. Dirty files are weaker evidence and never block; they are named in the
+next recovery prompt together with the branch, the unpushed commit count and
+the last assistant reply, so a recovery request carries facts instead of
+another blind review. A turn the user interrupted deliberately is preserved:
 the interrupt settles the turn (outcome `interrupted`, idle newer than busy),
 which stays distinguishable from a crash or shutdown that leaves the execution
 unsettled - even though the stock server retains no durable execution events

@@ -848,6 +848,100 @@ function completion(messages, task) {
     !assistant.content.some(p => p.type === "tool");
 }
 
+// The text of an assistant message, independent of tool parts.
+function assistantText(assistant) {
+  if (!assistant || !Array.isArray(assistant.content)) return "";
+  return assistant.content.filter(p => p.type === "text").map(p => p.text || "").join("").trim();
+}
+
+// A dispatcher-owned session runs in one of the runner's worktree roots. Only
+// such a checkout carries work the runner is responsible for; a legacy shared
+// checkout (or a directory that escaped its root) is not inspected.
+function managedWorktree(directory) {
+  if (typeof directory !== "string" || !directory) return null;
+  let canonical;
+  try {
+    canonical = fs.realpathSync(directory);
+  } catch (err) {
+    return null;
+  }
+  const managed = WORKTREE_ROOTS.some(root => {
+    try {
+      return fs.existsSync(root) && strictlyInside(fs.realpathSync(root), canonical);
+    } catch (err) {
+      return false;
+    }
+  });
+  return managed ? canonical : null;
+}
+
+// Git evidence behind a completion marker: the branch, unpushed commits and
+// dirty files. null when the session has no managed worktree or the directory
+// is not a git checkout - the marker decision is then message-shape only, as
+// before. An unreadable state is returned as an error, never as a
+// contradiction: only proven undelivered work blocks a marker.
+function worktreeEvidence(session) {
+  const directory = managedWorktree(session.location && session.location.directory);
+  if (!directory) return null;
+  try {
+    const inside = execFileSync("git", ["-C", directory, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" }).trim();
+    if (inside !== "true") return null;
+  } catch (err) {
+    return null;
+  }
+  try {
+    const branch = execFileSync("git", ["-C", directory, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim() || "unknown";
+    const count = execFileSync("git", ["-C", directory, "rev-list", "--count", "HEAD", "--not", "--remotes"], { encoding: "utf8" }).trim();
+    const dirty = execFileSync("git", ["-C", directory, "status", "--porcelain"], { encoding: "utf8" })
+      .trim().split("\n").filter(Boolean);
+    // A malformed count is treated as unknown (0), not as a block.
+    const unpushed = /^\d+$/.test(count) ? Number(count) : 0;
+    return { directory, branch, unpushed, dirty };
+  } catch (err) {
+    return { directory, error: sanitize(err && err.message ? err.message : err) };
+  }
+}
+
+// Replace {name} placeholders of a runner text template. Unknown placeholders
+// stay visible instead of being silently dropped.
+function fillPlaceholders(template, values) {
+  return template.replace(/\{(\w+)\}/g, (match, key) =>
+    Object.prototype.hasOwnProperty.call(values, key) ? values[key] : match);
+}
+
+// The facts a recovery prompt names: what the session claimed, what the
+// worktree actually contains and whether the assignment asked for a pull
+// request. New facts persuade better than another blind review request.
+function recoveryEvidence(session, messages, task, contradicted) {
+  const reply = assistantText(messages.find(m => m.type === "assistant"));
+  const marker = contradicted
+    ? "emitted exactly, but the worktree contradicts it"
+    : reply.indexOf(MARKER) === -1
+      ? "not emitted"
+      : "present in the final reply but not accepted (it must stand alone, with no tool output)";
+  const lines = [
+    "- Execution outcome: " + (session.outcome || "unknown"),
+    "- Completion marker: " + marker,
+    "- Last assistant reply: " + (reply ? sanitize(reply).slice(0, 300) : "none")
+  ];
+  const evidence = worktreeEvidence(session);
+  if (!evidence) {
+    lines.push("- Worktree: no runner-managed git worktree to inspect");
+  } else if (evidence.error) {
+    lines.push("- Worktree " + evidence.directory + ": git state unreadable (" + evidence.error + ")");
+  } else {
+    lines.push("- Worktree " + evidence.directory + " on branch " + evidence.branch);
+    lines.push("- Unpushed commits: " + evidence.unpushed);
+    lines.push("- Dirty files: " + (evidence.dirty.length
+      ? evidence.dirty.slice(0, 20).join(", ") + (evidence.dirty.length > 20 ? " (+" + (evidence.dirty.length - 20) + " more)" : "")
+      : "none"));
+  }
+  if (task && typeof task.text === "string" && task.text) {
+    lines.push("- Assignment mentions a pull request: " + (/pull request/i.test(task.text) ? "yes" : "no"));
+  }
+  return lines.join("\n");
+}
+
 function lastExecution(id) {
   // The CLI streams the durable log as SSE, not JSON. Read a finite snapshot.
   const raw = cliCommand(["--server", SERVER, "api", "get",
@@ -922,7 +1016,16 @@ function recoverSessions(sessions, active, skip) {
       const busy = current.time?.busy || 0;
       const idle = current.time?.idle || 0;
       const settled = idle > 0 && idle >= busy;
-      if (!inbox.length && settled && current.outcome === "succeeded" && task && completion(messages, task)) continue;
+      // A marker is a self-report, so accept it only when the worktree does not
+      // prove undelivered work. Dirty files are weaker evidence (scratch notes,
+      // generated output) and only annotate the prompt, never block.
+      let contradicted = false;
+      if (!inbox.length && settled && current.outcome === "succeeded" && task && completion(messages, task)) {
+        const evidence = worktreeEvidence(current);
+        if (!evidence || !(evidence.unpushed > 0)) continue;
+        contradicted = true;
+        log("marker contradicted by " + evidence.unpushed + " unpushed commit(s): " + session.id);
+      }
       const latestIdle = messages.find(m => m.type === "idle");
       if (!settled || current.outcome === "interrupted") {
         const event = lastExecution(session.id);
@@ -995,7 +1098,9 @@ function recoverSessions(sessions, active, skip) {
       save();
       actions++;
       const accepted = data(api("post", endpoint + "/prompt", {
-        id, text: NUDGE, metadata: { nudgerRecovery: true, taskId }, resume: true
+        id,
+        text: fillPlaceholders(NUDGE, { evidence: recoveryEvidence(current, messages, task, contradicted) }),
+        metadata: { nudgerRecovery: true, taskId }, resume: true
       }), "recovery prompt", false);
       if (accepted.id !== id) throw new Error("unexpected recovery prompt ID");
       record.recoveryPrompts++;

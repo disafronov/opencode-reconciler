@@ -3,6 +3,7 @@
 "use strict";
 
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -68,6 +69,43 @@ test("a final reply that is exactly the marker needs no recovery", { timeout: 12
   assert.deepEqual(await inbox(server, session.id), []);
   assert.equal(readLedger(box), null, "a completed session leaves no ledger entry");
   assert.equal(mock.chatRequests().length, 1, "the completed session is not prompted again");
+});
+
+test("a marker is not accepted while the worktree has unpushed commits", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await createSystemSession(server);
+  mock.script(() => ({ text: MARKER }));
+
+  // A runner-managed worktree with one local commit no remote has: the marker
+  // claims delivery the git state contradicts.
+  const worktree = path.join(box.root, "worktrees", "dispatch-issue-9-deadbeef");
+  fs.mkdirSync(worktree, { recursive: true });
+  execFileSync("git", ["-C", worktree, "init", "-q", "-b", "dispatch-issue-9-deadbeef"]);
+  fs.writeFileSync(path.join(worktree, "work.txt"), "local work\n");
+  execFileSync("git", ["-C", worktree, "add", "."]);
+  execFileSync("git", ["-C", worktree, "-c", "user.name=test", "-c", "user.email=test@example.com",
+    "commit", "-q", "-m", "local work"]);
+
+  const session = await createSession(server, {
+    id: ownedSessionID("issue", 9),
+    title: "unpushed ticket",
+    location: { directory: worktree },
+  });
+  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "Implement the ticket." });
+  assert.equal(admitted.status, 200);
+  await drain(server, session.id);
+
+  runRunner(box, server);
+  await drain(server, session.id);
+
+  const recovery = recoveryMessages(await messages(server, session.id));
+  assert.equal(recovery.length, 1, "the contradicted marker gets a recovery prompt");
+  assert.match(recovery[0].text, /Unpushed commits: 1/);
+  assert.match(recovery[0].text, /branch dispatch-issue-9-deadbeef/);
+  assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 });
 
 test("ordinary text triggers exactly one verification prompt", { timeout: 120000 }, async (t) => {
