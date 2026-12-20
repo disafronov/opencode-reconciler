@@ -854,52 +854,74 @@ function assistantText(assistant) {
   return assistant.content.filter(p => p.type === "text").map(p => p.text || "").join("").trim();
 }
 
+// Canonical form of a path that may no longer exist: resolve the symlinks of
+// the deepest existing ancestor and re-append the missing tail. A vanished
+// worktree must stay attributable to its root instead of looking unmanaged.
+function canonicalPath(directory) {
+  let ancestor = path.resolve(directory);
+  const tail = [];
+  while (!fs.existsSync(ancestor)) {
+    const parent = path.dirname(ancestor);
+    if (parent === ancestor) break;
+    tail.unshift(path.basename(ancestor));
+    ancestor = parent;
+  }
+  try {
+    return path.join(fs.realpathSync(ancestor), ...tail);
+  } catch (err) {
+    return path.resolve(directory);
+  }
+}
+
 // A dispatcher-owned session runs in one of the runner's worktree roots. Only
 // such a checkout carries work the runner is responsible for; a legacy shared
-// checkout (or a directory that escaped its root) is not inspected.
+// checkout (or a directory that escaped its root) is not inspected. The path
+// is attributed even when it cannot be resolved: a missing worktree belongs to
+// its root, and its unreadable state is decided by the caller.
 function managedWorktree(directory) {
   if (typeof directory !== "string" || !directory) return null;
-  let canonical;
-  try {
-    canonical = fs.realpathSync(directory);
-  } catch (err) {
-    return null;
-  }
-  const managed = WORKTREE_ROOTS.some(root => {
-    try {
-      return fs.existsSync(root) && strictlyInside(fs.realpathSync(root), canonical);
-    } catch (err) {
-      return false;
-    }
-  });
+  const canonical = canonicalPath(directory);
+  const managed = WORKTREE_ROOTS.some(root => strictlyInside(canonicalPath(root), canonical));
   return managed ? canonical : null;
 }
 
-// Git evidence behind a completion marker: the branch, unpushed commits and
-// dirty files. null when the session has no managed worktree or the directory
-// is not a git checkout - the marker decision is then message-shape only, as
-// before. An unreadable state is returned as an error, never as a
-// contradiction: only proven undelivered work blocks a marker.
-function worktreeEvidence(session) {
-  const directory = managedWorktree(session.location && session.location.directory);
-  if (!directory) return null;
+// Git evidence behind a completion marker. `state` is one of:
+//   "delivered"   - every commit of HEAD is reachable from a known remote ref;
+//   "undelivered" - at least one commit is reachable from no remote ref;
+//   "unknown"     - the managed worktree could not be read.
+// null means the session has no runner-managed worktree (for example a legacy
+// shared checkout): the marker decision is then message-shape only, as before.
+//
+// `rev-list --count HEAD --not --remotes` is a contradiction check against the
+// local remote-tracking refs, not proof of delivery: a positive count proves
+// the commits are on no known remote ref, but zero does not prove the work
+// reached the intended branch (a push of the same commit to any other branch
+// also yields zero, and stale refs hide a real push), and no pull request is
+// verified here.
+function worktreeEvidence(directory) {
+  const worktree = managedWorktree(directory);
+  if (!worktree) return null;
+  const git = (...args) => execFileSync("git", ["-C", worktree, ...args], { encoding: "utf8" }).trim();
+  const evidence = { directory: worktree, state: "unknown", branch: "unknown", unpushed: null, dirty: null, reason: null };
   try {
-    const inside = execFileSync("git", ["-C", directory, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" }).trim();
-    if (inside !== "true") return null;
+    if (git("rev-parse", "--is-inside-work-tree") !== "true") {
+      evidence.reason = "not a git work tree";
+      return evidence;
+    }
+    evidence.branch = git("rev-parse", "--abbrev-ref", "HEAD") || "unknown";
+    evidence.dirty = git("status", "--porcelain").split("\n").filter(Boolean);
+    const count = git("rev-list", "--count", "HEAD", "--not", "--remotes");
+    // A malformed count is unknown, never a verified zero.
+    if (!/^\d+$/.test(count)) {
+      evidence.reason = "unexpected unpushed commit count " + JSON.stringify(count);
+      return evidence;
+    }
+    evidence.unpushed = Number(count);
+    evidence.state = evidence.unpushed > 0 ? "undelivered" : "delivered";
   } catch (err) {
-    return null;
+    evidence.reason = sanitize(err && err.message ? err.message : err);
   }
-  try {
-    const branch = execFileSync("git", ["-C", directory, "rev-parse", "--abbrev-ref", "HEAD"], { encoding: "utf8" }).trim() || "unknown";
-    const count = execFileSync("git", ["-C", directory, "rev-list", "--count", "HEAD", "--not", "--remotes"], { encoding: "utf8" }).trim();
-    const dirty = execFileSync("git", ["-C", directory, "status", "--porcelain"], { encoding: "utf8" })
-      .trim().split("\n").filter(Boolean);
-    // A malformed count is treated as unknown (0), not as a block.
-    const unpushed = /^\d+$/.test(count) ? Number(count) : 0;
-    return { directory, branch, unpushed, dirty };
-  } catch (err) {
-    return { directory, error: sanitize(err && err.message ? err.message : err) };
-  }
+  return evidence;
 }
 
 // Replace {name} placeholders of a runner text template. Unknown placeholders
@@ -912,23 +934,27 @@ function fillPlaceholders(template, values) {
 // The facts a recovery prompt names: what the session claimed, what the
 // worktree actually contains and whether the assignment asked for a pull
 // request. New facts persuade better than another blind review request.
-function recoveryEvidence(session, messages, task, contradicted) {
+// markerState is null for an ordinary recovery, or the evidence state
+// ("undelivered", "unknown") that withheld acceptance of an emitted marker.
+function recoveryEvidence(session, messages, task, markerState, evidence) {
   const reply = assistantText(messages.find(m => m.type === "assistant"));
-  const marker = contradicted
+  const marker = markerState === "undelivered"
     ? "emitted exactly, but the worktree contradicts it"
-    : reply.indexOf(MARKER) === -1
-      ? "not emitted"
-      : "present in the final reply but not accepted (it must stand alone, with no tool output)";
+    : markerState === "unknown"
+      ? "emitted exactly, but the worktree state could not be verified"
+      : reply.indexOf(MARKER) === -1
+        ? "not emitted"
+        : "present in the final reply but not accepted (it must stand alone, with no tool output)";
   const lines = [
     "- Execution outcome: " + (session.outcome || "unknown"),
     "- Completion marker: " + marker,
     "- Last assistant reply: " + (reply ? sanitize(reply).slice(0, 300) : "none")
   ];
-  const evidence = worktreeEvidence(session);
   if (!evidence) {
     lines.push("- Worktree: no runner-managed git worktree to inspect");
-  } else if (evidence.error) {
-    lines.push("- Worktree " + evidence.directory + ": git state unreadable (" + evidence.error + ")");
+  } else if (evidence.state === "unknown") {
+    lines.push("- Worktree " + evidence.directory + (evidence.branch === "unknown" ? "" : " on branch " + evidence.branch) +
+      ": git state unreadable (" + evidence.reason + ")");
   } else {
     lines.push("- Worktree " + evidence.directory + " on branch " + evidence.branch);
     lines.push("- Unpushed commits: " + evidence.unpushed);
@@ -1016,15 +1042,28 @@ function recoverSessions(sessions, active, skip) {
       const busy = current.time?.busy || 0;
       const idle = current.time?.idle || 0;
       const settled = idle > 0 && idle >= busy;
-      // A marker is a self-report, so accept it only when the worktree does not
-      // prove undelivered work. Dirty files are weaker evidence (scratch notes,
-      // generated output) and only annotate the prompt, never block.
-      let contradicted = false;
+      // The fresh read is authoritative, but the validated inventory entry is
+      // the same session: an omitted location must not downgrade a managed
+      // worktree to an unmanaged checkout.
+      const directory = (current.location && current.location.directory) ||
+        (session.location && session.location.directory);
+      // Read the git evidence at most once: the marker decision and the prompt
+      // share the same facts.
+      let evidence;
+      const readEvidence = () => evidence === undefined ? (evidence = worktreeEvidence(directory)) : evidence;
+      // A marker is a self-report, so accept it only when the worktree proves
+      // no undelivered work. Dirty files are weaker evidence (scratch notes,
+      // generated output) and only annotate the prompt, never block. An
+      // unreadable managed worktree is not verified absence either: it shares
+      // the recovery budget, which bounds the loop.
+      let markerState = null;
       if (!inbox.length && settled && current.outcome === "succeeded" && task && completion(messages, task)) {
-        const evidence = worktreeEvidence(current);
-        if (!evidence || !(evidence.unpushed > 0)) continue;
-        contradicted = true;
-        log("marker contradicted by " + evidence.unpushed + " unpushed commit(s): " + session.id);
+        const read = readEvidence();
+        if (!read || read.state === "delivered") continue;
+        markerState = read.state;
+        log(markerState === "undelivered"
+          ? "marker contradicted by " + read.unpushed + " unpushed commit(s): " + session.id
+          : "marker unverifiable (" + read.reason + "): " + session.id);
       }
       const latestIdle = messages.find(m => m.type === "idle");
       if (!settled || current.outcome === "interrupted") {
@@ -1099,7 +1138,7 @@ function recoverSessions(sessions, active, skip) {
       actions++;
       const accepted = data(api("post", endpoint + "/prompt", {
         id,
-        text: fillPlaceholders(NUDGE, { evidence: recoveryEvidence(current, messages, task, contradicted) }),
+        text: fillPlaceholders(NUDGE, { evidence: recoveryEvidence(current, messages, task, markerState, readEvidence()) }),
         metadata: { nudgerRecovery: true, taskId }, resume: true
       }), "recovery prompt", false);
       if (accepted.id !== id) throw new Error("unexpected recovery prompt ID");

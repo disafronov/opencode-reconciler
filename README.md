@@ -374,10 +374,17 @@ not cost one API call per page. It ignores active and archived sessions, and
 accepts only a successful execution whose final assistant text is exactly
 `[DISPATCH:COMPLETED]`. A marker is a self-report, so it is accepted only when
 the session's managed worktree holds no unpushed commits - proven undelivered
-work. Dirty files are weaker evidence and never block; they are named in the
-next recovery prompt together with the branch, the unpushed commit count and
-the last assistant reply, so a recovery request carries facts instead of
-another blind review. A turn the user interrupted deliberately is preserved:
+work. That check is a contradiction against the local remote-tracking refs,
+not proof of delivery: it cannot tell whether the work reached the intended
+branch, and no pull request is verified. Dirty files are weaker evidence and
+never block; they are named in the next recovery prompt together with the
+branch, the unpushed commit count and the last assistant reply, so a recovery
+request carries facts instead of another blind review. A managed worktree whose
+git state cannot be read (git failure, malformed output, vanished directory) is
+not verified absence either: the marker is not trusted, and the bounded
+recovery prompt shares the same budget, so exhaustion still ends the loop. A
+session with no attributable worktree keeps the message-shape decision. A turn
+the user interrupted deliberately is preserved:
 the interrupt settles the turn (outcome `interrupted`, idle newer than busy),
 which stays distinguishable from a crash or shutdown that leaves the execution
 unsettled - even though the stock server retains no durable execution events

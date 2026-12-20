@@ -606,6 +606,7 @@ function nudgerGit(state = {}) {
     if (args.includes("rev-parse")) return state.branch || "dispatch-issue-1-deadbeef";
     if (args.includes("rev-list")) {
       if (state.unreadable) throw new Error("fatal: bad object HEAD");
+      if (state.malformed) return "not-a-number";
       return String(state.unpushed || 0);
     }
     if (args.includes("status")) return state.dirty || "";
@@ -686,21 +687,82 @@ test("nudger accepts a marker when the worktree is pushed, dirty or not", () => 
     assert.equal(recoveryCalls(result.calls).length, 0, "dirty files alone never block " + JSON.stringify(dirty));
   }
 });
-test("nudger accepts a marker when the worktree state cannot be read", () => {
-  // Only proven undelivered work blocks a marker; an unreadable history is
-  // not proof and must not turn into an endless recovery loop.
+test("nudger recovers a marker when the worktree state cannot be read", () => {
+  // Unknown is not verified absence: the managed worktree cannot prove the
+  // work was delivered, so the marker is not trusted. The existing budget
+  // bounds the recovery loop.
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
   const result = runNudger(nudgerWorktreeFiles(),
-    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    nudgerApi(accept, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
     {},
     nudgerGit({unreadable:true}));
-  assert.equal(recoveryCalls(result.calls).length, 0);
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /Completion marker: emitted exactly, but the worktree state could not be verified/);
+  assert.match(recovery[0].payload.text, /git state unreadable \(fatal: bad object HEAD\)/);
 });
-test("nudger accepts a marker in a directory that is not a repository", () => {
+test("nudger recovers a marker when the unpushed count is malformed", () => {
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
   const result = runNudger(nudgerWorktreeFiles(),
-    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    nudgerApi(accept, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({malformed:true}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /unexpected unpushed commit count "not-a-number"/);
+});
+test("nudger recovers a marker in a managed directory that is not a repository", () => {
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi(accept, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
     {},
     nudgerGit({repository:false}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /git state unreadable \(not a git work tree\)/);
+});
+test("nudger keeps the old decision for a session outside every worktree root", () => {
+  // A legacy shared checkout is not the runner's artifact: no git call is made
+  // and the marker is accepted on message shape alone.
+  let gitCalls = 0;
+  const result = runNudger(new Map(),
+    nudgerApi({}, {messages: MARKER_MESSAGES}),
+    {},
+    (args) => { gitCalls++; return ""; });
   assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.equal(gitCalls, 0);
+});
+test("nudger attributes a session to its worktree when the fresh read lost the location", () => {
+  // The validated inventory entry is the same session: a fresh read without a
+  // location must not silently downgrade it to an unmanaged checkout.
+  const inventory = {
+    "get /api/session?limit=100": () => ({
+      data: [{id:"ses_system",location:{directory:"/srv"}},
+        {id:NUDGER_ID,title:"owner/repo#1: work",time:NUDGER_TIME,outcome:"succeeded",location:{directory:"/worktrees/t1"}}],
+      cursor: { next: null }
+    })
+  };
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi(inventory, {messages: MARKER_MESSAGES}),
+    {},
+    nudgerGit({unpushed:5}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /Unpushed commits: 5/);
+});
+test("nudger inspects a session recorded under a worktree root even if the root is gone", () => {
+  // A vanished worktree is still the runner's responsibility: attribution is
+  // by path, not by the directory still existing.
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
+  const result = runNudger(new Map(),
+    nudgerApi(accept, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({unpushed:2}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /Worktree \/worktrees\/t1 on branch dispatch-issue-1-deadbeef/);
+  assert.match(recovery[0].payload.text, /Unpushed commits: 2/);
 });
 test("nudger names the last reply in an ordinary recovery prompt", () => {
   const result = runNudger(nudgerWorktreeFiles(),
