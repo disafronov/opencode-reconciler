@@ -1025,6 +1025,15 @@ function recoverSessions(sessions, active, skip) {
     if (actions >= MAX_ACTIONS) break;
     if (!session || typeof session.id !== "string") throw new Error("invalid session inventory");
     if (skip.has(session.id) || !owned(session) || Object.prototype.hasOwnProperty.call(active, session.id)) continue;
+    // A session can outlive its checkout. Reading it still works, but a prompt
+    // is rejected (404) and retrying every pass only repeats the failure: there
+    // is nothing to inspect or resume. Retention removes the session, and a new
+    // assignment resets its record.
+    const directory = session.location && session.location.directory;
+    if (typeof directory !== "string" || !fs.existsSync(directory)) {
+      log("session " + session.id + " checkout missing; skipping recovery");
+      continue;
+    }
     const endpoint = "/api/session/" + session.id;
     try {
       // Read fresh state immediately before considering a mutation.

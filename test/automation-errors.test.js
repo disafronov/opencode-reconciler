@@ -636,6 +636,8 @@ function nudgerApi(overrides = {}, state = {}) {
   };
 }
 function runNudger(files, handler, env = {}, git) {
+  // The default session checkout exists: recovery only skips a missing one.
+  files.set("/srv/test", "");
   return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), {...RUNNER_ENV, ...env}, files, handler, git);
 }
 function recoveryCalls(calls) {
@@ -666,6 +668,23 @@ const MARKER_MESSAGES = [
   {type:"assistant",time:{completed:3},content:[{type:"text",text:"[DISPATCH:COMPLETED]"}]},
   {type:"user",id:"msg_task",text:"task"}
 ];
+test("nudger skips a session whose checkout is gone", () => {
+  // A session can outlive its worktree. A prompt is then rejected (404) and
+  // retrying it every pass only repeats the failure: recovery must leave it.
+  const result = runNudger(new Map(), nudgerApi({
+    "get /api/session?limit=100": () => ({
+      data: [
+        { id: "ses_system", location: { directory: "/srv" } },
+        { id: NUDGER_ID, title: "owner/repo#1: work", time: NUDGER_TIME, outcome: "succeeded", location: { directory: "/srv/missing" } }
+      ],
+      cursor: { next: null }
+    })
+  }));
+
+  assert.equal(result.calls.some((call) => String(call.endpoint).startsWith(NUDGER_ENDPOINT)), false, "the unrecoverable session is not queried");
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+});
 test("nudger reports failed delivery and retries the same durable prompt ID", () => {
   const files = new Map();
   const first = runNudger(files, nudgerApi());
