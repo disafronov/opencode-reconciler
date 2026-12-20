@@ -15,6 +15,7 @@ const test = require("node:test");
 const vm = require("node:vm");
 
 const DIST = path.join(__dirname, "..", "dist");
+const { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN } = require("./identity.js");
 
 // Render the deployment placeholders exactly like reconciler.js.
 function render(text, env) {
@@ -132,9 +133,9 @@ function runShell(script, env, files, apiHandler, gitHandler) {
 // { state, send? }.
 async function runPoller(tools, state, args = {}) {
   const script = render(codeScript("poller-github.automation.json"), {
-    BOT_LOGIN: "test-bot",
-    BOT_EMAIL: "test-bot@example.com",
-    MAINTAINER_LOGIN: "test-maintainer"
+    BOT_LOGIN,
+    BOT_EMAIL,
+    MAINTAINER_LOGIN
   });
   const logs = [];
   const program = new Function("tools", "args", "state", "console", "return (async () => {" + script + "})()");

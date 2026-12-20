@@ -77,7 +77,11 @@ fs.renameSync = function (from, to) {
 };
 `;
 
-const KEY = "disafronov/opencode-worker#28";
+const { BOT_LOGIN, MAINTAINER_LOGIN } = require("./identity.js");
+const REPO = MAINTAINER_LOGIN + "/opencode-worker";
+const KEY = REPO + "#28";
+// The pre-source-scoped worktree name the runner still recognizes.
+const LEGACY_WORKTREE = MAINTAINER_LOGIN + "-opencode-worker-issue28";
 const LEDGER_KEY = "poller-github|" + KEY;
 const STAMP = "2026-12-14T08:00:00.000Z";
 
@@ -128,12 +132,12 @@ function item(box, overrides) {
     ticketType: "issue",
     number: 28,
     stamp: STAMP,
-    url: "https://github.com/disafronov/opencode-worker/issues/28",
+    url: "https://github.com/" + REPO + "/issues/28",
     title: "opencode-worker#28: fix pending activity",
-    repo: "disafronov/opencode-worker",
+    repo: REPO,
     kind: "issue assigned",
-    author: "disafronov",
-    event: { at: STAMP, author: "disafronov", source: "comment", id: 555 },
+    author: MAINTAINER_LOGIN,
+    event: { at: STAMP, author: MAINTAINER_LOGIN, source: "comment", id: 555 },
     dispatch: true,
     directory: box.work,
     text: "Follow-up: please also handle the failed delivery."
@@ -159,7 +163,7 @@ function fixture(box, overrides) {
     automations: [{
       name: "poller-github",
       state: {
-        seen: { [entry.key]: { u: "2026-12-14T08:30:00.000Z", c: 2, e: "2026-12-14T08:30:00.000Z|disafronov-bot" } },
+        seen: { [entry.key]: { u: "2026-12-14T08:30:00.000Z", c: 2, e: "2026-12-14T08:30:00.000Z|" + BOT_LOGIN } },
         pending: [entry]
       }
     }],
@@ -252,7 +256,7 @@ test("a pending entry is delivered even when seen describes a newer bot event", 
 test("the delivered prompt carries the instruction of the event source", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
-  const entry = item(box, { event: { at: STAMP, author: "disafronov", source: "review_comment", id: 556 } });
+  const entry = item(box, { event: { at: STAMP, author: MAINTAINER_LOGIN, source: "review_comment", id: 556 } });
   const result = run(box, fixture(box, {
     automations: [{ name: "poller-github", state: { pending: [entry] } }]
   }));
@@ -494,7 +498,7 @@ test("runner never moves an active session out of the shared checkout", (t) => {
 test("runner adopts an orphan legacy worktree that holds unfinished work", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
-  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   fs.writeFileSync(path.join(legacy, "unfinished.txt"), "wip\n");
   const result = run(box, fixture(box));
@@ -509,7 +513,7 @@ test("runner adopts an orphan legacy worktree that holds unfinished work", (t) =
 test("runner removes only a clean, fully pushed orphan legacy worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
-  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   const result = run(box, fixture(box));
   assert.equal(result.status, 0, result.stderr);
@@ -522,7 +526,7 @@ test("runner removes only a clean, fully pushed orphan legacy worktree", (t) => 
 test("runner defers a legacy worktree with live processes even when it is dirty", async (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
-  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   fs.writeFileSync(path.join(legacy, "unfinished.txt"), "wip\n");
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { cwd: legacy, stdio: "ignore" });
@@ -540,7 +544,7 @@ test("runner defers a legacy worktree with live processes even when it is dirty"
 test("runner defers a legacy worktree whose safety cannot be read", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
-  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   // Make the unpushed-commit check fail for this worktree only.
   const realGit = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
@@ -593,7 +597,7 @@ test("runner reuses a safe existing source-scoped worktree", (t) => {
 test("runner leaves a legacy worktree owned by another session alone", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
-  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   const other = { id: "ses_other", title: "other", location: { directory: legacy }, time: { updated: Date.now() } };
   const result = run(box, fixture(box, { sessions: [systemSession(), other] }));
@@ -612,7 +616,7 @@ test("runner relocates a session that shares its legacy worktree with another se
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
-  const legacy = path.join(box.worktrees, "disafronov-opencode-worker-issue28");
+  const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
   execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28", legacy, "origin/main"]);
   const id = workerId(entry);
   const other = { id: "ses_other", title: "other", location: { directory: legacy }, time: { updated: Date.now() } };

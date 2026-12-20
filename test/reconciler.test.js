@@ -17,6 +17,7 @@ const test = require("node:test");
 
 const RECONCILER = path.join(__dirname, "..", "reconciler.js");
 const DEFAULT_TITLE = "System (DO NOT TOUCH)";
+const { OPENCODE_PASSWORD, BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN } = require("./identity.js");
 
 // A session that already matches the built-in desired state.
 function convergedSession(overrides) {
@@ -63,10 +64,10 @@ function run(respond, env, files = {}, argv = () => ["--once"]) {
         {
           PATH: process.env.PATH,
           OPENCODE_SERVER: "http://127.0.0.1:" + server.address().port,
-          OPENCODE_PASSWORD: "test-password",
-          BOT_LOGIN: "test-bot",
-          BOT_EMAIL: "test-bot@example.com",
-          MAINTAINER_LOGIN: "test-maintainer",
+          OPENCODE_PASSWORD,
+          BOT_LOGIN,
+          BOT_EMAIL,
+          MAINTAINER_LOGIN,
           DISPATCH_DIR: dispatchDir
         },
         env

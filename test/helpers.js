@@ -16,6 +16,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
+const { TEST_PARAMETERS } = require("./identity.js");
 
 // The exact shell command of an automation payload.
 function loadCommand(file) {
@@ -38,11 +39,6 @@ function loadSource(file, marker) {
 // are injected into the extracted source text instead of through process.env.
 // Deployment parameters are written as {{NAME}} or {{NAME:default}}; the
 // sandbox supplies the mandatory ones and uses the defaults for the rest.
-const TEST_PARAMETERS = {
-  BOT_LOGIN: "disafronov-bot",
-  BOT_EMAIL: "367550453+disafronov-bot@users.noreply.github.com",
-  MAINTAINER_LOGIN: "disafronov"
-};
 function renderDefaults(source) {
   return source.replace(/\{\{([A-Z0-9_]+)(?::([^}]*))?\}\}/g, (match, name, fallback) =>
     TEST_PARAMETERS[name] !== undefined ? TEST_PARAMETERS[name] : fallback !== undefined ? fallback : match

@@ -23,6 +23,7 @@ const {
 
 const REPO = "acme/demo";
 const KEY = REPO + "#1";
+const { MAINTAINER_LOGIN } = require("../identity.js");
 const LEDGER_KEY = "poller-github|" + KEY;
 const STAMP = "2026-12-14T08:00:00.000Z";
 
@@ -62,8 +63,8 @@ function queuedEntry(box, overrides = {}) {
     title: REPO + "#1: fix it",
     repo: REPO,
     kind: "issue assigned",
-    author: "disafronov",
-    event: { at: STAMP, author: "disafronov", source: "comment", id: 10 },
+    author: MAINTAINER_LOGIN,
+    event: { at: STAMP, author: MAINTAINER_LOGIN, source: "comment", id: 10 },
     dispatch: true,
     directory: path.join(box.workspace, "github.com", "acme", "demo"),
     text: "Follow-up: please also handle the failed delivery."
