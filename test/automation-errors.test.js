@@ -593,12 +593,36 @@ function nudgerApi(overrides = {}, state = {}) {
     return fn(payload);
   };
 }
-function runNudger(files, handler, env = {}) {
-  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), {...RUNNER_ENV, ...env}, files, handler);
+function runNudger(files, handler, env = {}, git) {
+  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), {...RUNNER_ENV, ...env}, files, handler, git);
 }
 function recoveryCalls(calls) {
   return calls.filter(c => c.method === "post" && c.endpoint === NUDGER_ENDPOINT + "/prompt");
 }
+// The git state of the managed worktree a nudger test session runs in.
+function nudgerGit(state = {}) {
+  return (args) => {
+    if (args.includes("--is-inside-work-tree")) return state.repository === false ? "" : "true";
+    if (args.includes("rev-parse")) return state.branch || "dispatch-issue-1-deadbeef";
+    if (args.includes("rev-list")) {
+      if (state.unreadable) throw new Error("fatal: bad object HEAD");
+      return String(state.unpushed || 0);
+    }
+    if (args.includes("status")) return state.dirty || "";
+    return "";
+  };
+}
+// A session directory the runner manages as a worktree, with the minimum the
+// in-memory filesystem needs to see it.
+function nudgerWorktreeFiles() {
+  return new Map([["/worktrees", ""], ["/worktrees/t1", ""]]);
+}
+const NUDGER_WORKTREE = { location: { directory: "/worktrees/t1" } };
+const MARKER_MESSAGES = [
+  {type:"idle",outcome:"succeeded"},
+  {type:"assistant",time:{completed:3},content:[{type:"text",text:"[DISPATCH:COMPLETED]"}]},
+  {type:"user",id:"msg_task",text:"task"}
+];
 test("nudger reports failed delivery and retries the same durable prompt ID", () => {
   const files = new Map();
   const first = runNudger(files, nudgerApi());
@@ -626,6 +650,68 @@ test("nudger skips only an exact standalone marker with successful idle", () => 
     ];
     assert.equal(recoveryCalls(runNudger(new Map(),nudgerApi({}, {messages})).calls).length,expected);
   }
+});
+test("nudger rejects a marker the worktree contradicts and names the evidence", () => {
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({branch:"dispatch-issue-1-deadbeef", unpushed:2, dirty:" M notes.md\n?? scratch.txt"}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /Completion marker: emitted exactly, but the worktree contradicts it/);
+  assert.match(recovery[0].payload.text, /Worktree \/worktrees\/t1 on branch dispatch-issue-1-deadbeef/);
+  assert.match(recovery[0].payload.text, /Unpushed commits: 2/);
+  assert.match(recovery[0].payload.text, /Dirty files: M notes.md, \?\? scratch.txt/);
+});
+test("nudger records a contradicted marker against the recovery budget", () => {
+  const files = nudgerWorktreeFiles();
+  const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
+  const session = {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE};
+  const env = {NUDGER_MAX_RECOVERY_PROMPTS:"1"};
+  const git = nudgerGit({unpushed:1});
+  const first = runNudger(files, nudgerApi(accept, session), env, git);
+  assert.equal(recoveryCalls(first.calls).length, 1);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID].recoveryPrompts, 1);
+  const second = runNudger(files, nudgerApi(accept, session), env, git);
+  assert.equal(recoveryCalls(second.calls).length, 0);
+  assert.equal(reportPrompts(second.calls).length, 1);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID].status, "exhausted");
+});
+test("nudger accepts a marker when the worktree is pushed, dirty or not", () => {
+  for (const dirty of ["", " M notes.md\n?? scratch.txt"]) {
+    const result = runNudger(nudgerWorktreeFiles(),
+      nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+      {},
+      nudgerGit({unpushed:0, dirty}));
+    assert.equal(recoveryCalls(result.calls).length, 0, "dirty files alone never block " + JSON.stringify(dirty));
+  }
+});
+test("nudger accepts a marker when the worktree state cannot be read", () => {
+  // Only proven undelivered work blocks a marker; an unreadable history is
+  // not proof and must not turn into an endless recovery loop.
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({unreadable:true}));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+});
+test("nudger accepts a marker in a directory that is not a repository", () => {
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({repository:false}));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+});
+test("nudger names the last reply in an ordinary recovery prompt", () => {
+  const result = runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {session: NUDGER_WORKTREE}),
+    {},
+    nudgerGit({unpushed:3}));
+  const recovery = recoveryCalls(result.calls);
+  assert.equal(recovery.length, 1);
+  assert.match(recovery[0].payload.text, /Completion marker: not emitted/);
+  assert.match(recovery[0].payload.text, /Last assistant reply: still working/);
+  assert.match(recovery[0].payload.text, /Unpushed commits: 3/);
 });
 test("nudger persists exhaustion, reports once, and resets on a new task", () => {
   const files = new Map();

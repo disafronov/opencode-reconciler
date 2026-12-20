@@ -1,5 +1,7 @@
 Critically review the original assignment and actual results. Do not assume a successful execution or previous claim means the assignment was completed correctly.
 Re-read the current task and its relevant discussion, including comments and reviews added since the last work turn. Verify all requirements, identify mistakes and incomplete work, and correct them where possible. Do not repeat actions already verified as successful.
+Observed evidence at the time of this prompt:
+{evidence}
 If and only if the assignment is fully and correctly completed, return exactly:
 [DISPATCH:COMPLETED]
 The final response must contain nothing else. Otherwise explain the unresolved blockers; do not emit the marker.
