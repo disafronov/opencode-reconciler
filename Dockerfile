@@ -6,7 +6,7 @@
 # builder stage, so the repository never carries the distribution itself.
 
 # Builder stage: assemble dist/ from the sources.
-FROM node:26.14-alpine3.25 AS bundle
+FROM node:26.15-alpine3.25 AS bundle
 
 WORKDIR /build
 
@@ -22,7 +22,7 @@ RUN node build-payload.js
 # Runtime stage: everything needed to run the reconciler - Node and the
 # reconciler itself in /app - plus the automation payloads in /srv, the
 # workspace root the reconciler also uses as its default session directory.
-FROM node:26.14-alpine3.25
+FROM node:26.15-alpine3.25
 
 LABEL org.opencontainers.image.title="opencode-reconciler" \
       org.opencontainers.image.description="Reconciles the OpenCode system session and automation payloads" \
