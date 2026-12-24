@@ -4,7 +4,6 @@
 
 const assert = require("node:assert/strict");
 const { execFileSync } = require("node:child_process");
-const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
@@ -25,34 +24,11 @@ const {
   startServer,
   waitFor,
   writeConfig,
+  MARKER,
+  createSystemSession,
+  ownedSession,
+  recoveryPromptID,
 } = require("./opencode-harness.js");
-
-const MARKER = "[DISPATCH:COMPLETED]";
-
-// The deterministic recovery prompt ID the Nudger derives from the session,
-// the assignment and the attempt number.
-function recoveryPromptID(sessionID, taskID, attempt) {
-  return "msg_" + crypto.createHash("sha256").update([sessionID, taskID, attempt].join("|")).digest("hex").slice(0, 26);
-}
-
-// A system session the Nudger reports failures to.
-async function createSystemSession(server, id = "ses_system") {
-  return createSession(server, { id, title: "System (DO NOT TOUCH)" });
-}
-
-// A dispatcher-owned ticket session with one settled ordinary assignment.
-async function ownedSession(server, options = {}) {
-  const session = await createSession(server, {
-    id: options.id || ownedSessionID("issue", 4),
-    title: options.title || "integration ticket",
-  });
-  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
-    text: options.task || "Implement the ticket.",
-  });
-  assert.equal(admitted.status, 200);
-  await drain(server, session.id);
-  return { session, task: admitted.json.data };
-}
 
 test("a final reply that is exactly the marker needs no recovery", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
@@ -247,35 +223,6 @@ test("a pending inbox item is woken natively without a new prompt", { timeout: 1
   assert.equal(mock.chatRequests().length, 1, "the pending task ran once, with no extra prompt");
 });
 
-test("a pending steer item is left to its own delivery instead of a rejected patch", { timeout: 120000 }, async (t) => {
-  const box = sandbox(t);
-  const mock = await mockProvider(t);
-  writeConfig(box, mock.url);
-  const server = await startServer(t, box);
-  await createSystemSession(server);
-  mock.script(() => ({ text: "done with the steered task" }));
-
-  const session = await createSession(server, { id: ownedSessionID("pr", 8), title: "steered ticket" });
-  // A steer item admitted without resuming waits in the inbox. Patching it to
-  // the delivery it already has is rejected with 409 and wakes nothing, so the
-  // Nudger must not attempt it.
-  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
-    text: "A task steered in advance.",
-    delivery: "steer",
-    resume: false,
-  });
-  assert.equal(admitted.status, 200);
-  const pendingID = admitted.json.data.id;
-  assert.equal((await inbox(server, session.id))[0].delivery, "steer");
-
-  runRunner(box, server);
-
-  assert.equal(readLedger(box, "nudger-reports.json"), null, "the rejected patch is not reported as a failure");
-  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "no prompt is added while input is pending");
-  assert.equal(readLedger(box).sessions[session.id].nativeWake, pendingID);
-  assert.equal((await inbox(server, session.id)).length, 1, "the steer item keeps waiting for its own delivery");
-});
-
 test("the recovery attempt count persists across invocations", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
@@ -296,46 +243,6 @@ test("the recovery attempt count persists across invocations", { timeout: 120000
     recoveryPromptID(session.id, task.id, 2),
   ].sort());
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 2);
-});
-
-test("a deliberate user interrupt is preserved when no interrupt reason is retained", { timeout: 120000 }, async (t) => {
-  const box = sandbox(t);
-  const mock = await mockProvider(t);
-  writeConfig(box, mock.url);
-  const server = await startServer(t, box);
-  await createSystemSession(server);
-
-  mock.script(() => ({ text: "a normal reply" }));
-  const { session } = await ownedSession(server);
-
-  // A second turn runs slowly and is interrupted by the user.
-  mock.script(() => ({ text: "slow reply", delayMs: 8000 }));
-  await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "A second task." });
-  await waitFor(async () => {
-    const active = await server.call("GET", "/api/session/active");
-    return Boolean(active.json.data[session.id]);
-  }, "the second execution to become active");
-  const interrupted = await server.call("POST", "/api/session/" + session.id + "/interrupt");
-  assert.deepEqual(interrupted.json, { interrupted: true });
-  // Known limitation: the Nudger's guard reads session.execution.interrupted
-  // with reason "user" from the durable session log, but the stock CLI server
-  // keeps no durable event rows (the Bus persistence option defaults to false
-  // and `opencode serve` never enables it), so the reason is never available.
-  // The settled record is the remaining signal: a deliberate stop settles the
-  // turn (idle newer than busy), while a crash or shutdown leaves it unsettled.
-  await waitFor(async () => {
-    const info = await sessionInfo(server, session.id);
-    const active = (await server.call("GET", "/api/session/active")).json.data;
-    const idle = (info.time && info.time.idle) || 0;
-    const busy = (info.time && info.time.busy) || 0;
-    return !active[session.id] && idle >= busy && info.outcome === "interrupted";
-  }, "the interrupted execution to settle");
-
-  const before = mock.chatRequests().length;
-  runRunner(box, server);
-  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "a deliberate stop is not overridden");
-  assert.equal(readLedger(box), null, "a deliberate stop creates no recovery record");
-  assert.equal(mock.chatRequests().length, before, "no recovery prompt runs");
 });
 
 test("the ledger and the attempt count survive a server crash and restart", { timeout: 180000 }, async (t) => {
@@ -361,33 +268,6 @@ test("the ledger and the attempt count survive a server crash and restart", { ti
   await drain(server, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 2);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 2);
-});
-
-test("a turn killed mid-execution is recovered after the restart", { timeout: 180000 }, async (t) => {
-  const box = sandbox(t);
-  const mock = await mockProvider(t);
-  writeConfig(box, mock.url);
-  const server = await startServer(t, box);
-  await createSystemSession(server);
-  mock.script(() => ({ text: "slow reply", delayMs: 8000 }));
-
-  const session = await createSession(server, { id: ownedSessionID("issue", 5), title: "crashed ticket" });
-  await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "A long task." });
-  await waitFor(async () => Boolean((await server.call("GET", "/api/session/active")).json.data[session.id]), "the execution to become active");
-  await server.crash();
-  await server.restart();
-  // The crashed turn never settled: no idle marker was written for it, so the
-  // session still carries the busy watermark. `opencode serve` does not run the
-  // managed server's restart sweep, so nothing resumes it on its own.
-  const info = await sessionInfo(server, session.id);
-  assert.ok((info.time.busy || 0) > (info.time.idle || 0), "the crashed execution is unsettled");
-
-  mock.script(() => ({ text: "recovered" }));
-  const since = Date.now();
-  runRunner(box, server);
-  await drain(server, session.id, { since });
-  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
-  assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 });
 
 test("a provider stream that fails after the marker text is not a completion", { timeout: 240000 }, async (t) => {
@@ -468,24 +348,3 @@ test("the session inventory is read across pages", { timeout: 180000 }, async (t
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
 
-test("the durable session log speaks SSE and retains no execution events", { timeout: 120000 }, async (t) => {
-  const box = sandbox(t);
-  const mock = await mockProvider(t);
-  writeConfig(box, mock.url);
-  const server = await startServer(t, box);
-  await createSystemSession(server);
-  mock.script(() => ({ text: "a reply" }));
-
-  const { session } = await ownedSession(server);
-  const raw = cli(box, server, ["api", "get", "/api/experimental/session/" + session.id + "/log?follow=false"]);
-  const frames = raw.split(/\r?\n\r?\n/).flatMap((frame) =>
-    frame.split(/\r?\n/).filter((line) => line.startsWith("data:")).map((line) => JSON.parse(line.slice(5).trimStart())),
-  );
-  const synced = frames.find((frame) => frame.type === "log.synced");
-  assert.ok(synced, "the log ends with a synced watermark");
-  assert.equal(synced.aggregateID, session.id);
-  assert.equal(typeof synced.seq, "number");
-  // Pinned stock server: the event table is not retained, so only the
-  // watermark is replayed. This is why the interrupt guard cannot fire.
-  assert.equal(frames.filter((frame) => String(frame.type).startsWith("session.execution.")).length, 0);
-});

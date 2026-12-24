@@ -8,18 +8,22 @@ mocked, so no credential, paid request or network access is involved.
 ## Requirements
 
 - Node.js 26 or newer (the version in the runtime image).
-- OpenCode **2.6.6** on `PATH`, the pinned baseline (the version the current
-  runtime ships); the suite also passes on **2.5.1**:
+- OpenCode on `PATH`: the general suite follows the current major line, and
+  the pinned-version findings follow the documented minor line. Install the
+  range under test:
 
   ```sh
-  npm install -g @opencode/cli@2.6.6
+  npm install -g '@opencode/cli@^2'      # general suite, latest 2.x
+  npm install -g '@opencode/cli@~2.6'    # pinned-version findings, latest 2.6.x
   opencode --version
   ```
 
 ## Run
 
 ```sh
-make test-integration          # node --test test/integration/*.test.js
+make test-integration           # every integration suite: both groups below
+make test-integration-general   # general suite: current major line
+make test-integration-findings  # pinned-version findings: documented minor line
 ```
 
 The fast regression suite (`make test`) does not need OpenCode and stays
@@ -30,10 +34,11 @@ unchanged.
 | Piece | What it is |
 |---|---|
 | `opencode-harness.js` | Reusable sandbox: isolated `HOME` and XDG roots, a real server handle (start/stop/crash/restart), an OpenAI-compatible mock provider, API and CLI helpers. |
-| `nudger.test.js` | Runner recovery scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, interruption, crash/restart, failed execution, ambiguous admission, pagination and the SSE log contract. |
+| `nudger.test.js` | Runner recovery scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, failed execution, ambiguous admission and pagination. |
 | `runner.test.js` | Runner scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
 | `runner-upgrade.test.js` | Reconciles a legacy Runner and Nudger into one active Runner twice against the real API. |
-| `automation-output.test.js` | The real automation output boundary: the complete returned value is measured in UTF-8 bytes (32769 rejected, 32000 accepted, multibyte text rejected on bytes rather than code units). |
+| `automation-output.test.js` | Automation state retention: a terminal `done` without new state keeps the previous state. |
+| `findings/pinned-version.test.js` | Pinned-version findings: the output boundary and the 32000-byte poller budget, the inbox no-op, the deliberate interrupt, crash/restart recovery and the empty execution log. |
 
 Design decisions:
 
@@ -65,9 +70,10 @@ under test.
 ## Pinned-version findings
 
 These are limitations of the OpenCode server as observed through the black
-box, not test shortcuts. The suite runs against the pinned **2.6.6** baseline
-(the version the current runtime ships) and also passes against **2.5.1**; no
-finding below differs between the two versions.
+box, not test shortcuts. The findings tests live in
+`findings/pinned-version.test.js` and run against the documented minor line
+(`2.6.x`); the general suite runs against the current major line (`2.x`). The
+findings held identically across the tested 2.5.1 and 2.6.6 releases.
 
 - **No durable execution events are retained.** `Bus` persistence defaults to
   false and `opencode serve` never enables the server's `events.persist`
@@ -100,7 +106,7 @@ finding below differs between the two versions.
 - **A code automation's output is capped at 32768 UTF-8 bytes.** The complete
   JSON return value is measured, state wrapper and `send` included: exactly
   32768 is accepted, 32769 is rejected, and multibyte text is rejected on bytes,
-  not UTF-16 code units. `automation-output.test.js` pins the boundary and the
-  32000-byte poller budget. The scheduler's minimum `every` interval is 15
-  seconds, so an automation scenario needs at least one such period.
+  not UTF-16 code units. `findings/pinned-version.test.js` pins the boundary
+  and the 32000-byte poller budget. The scheduler's minimum `every` interval is
+  15 seconds, so an automation scenario needs at least one such period.
 

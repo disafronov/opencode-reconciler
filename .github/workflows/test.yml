@@ -8,8 +8,10 @@ name: Test
       - rc
 
 env:
-  # The integration suite runs against this exact OpenCode release.
-  OPENCODE_VERSION: "2.6.6"
+  # The general integration suite follows the current OpenCode major line.
+  OPENCODE_VERSION: "^2"
+  # The pinned-version findings follow the documented minor line.
+  OPENCODE_FINDINGS_VERSION: "~2.6"
 
 jobs:
   test:
@@ -51,10 +53,36 @@ jobs:
           # The same major as the runtime image (Dockerfile).
           node-version: 26
 
-      - name: Install the pinned OpenCode
+      - name: Install the supported OpenCode major
         run: |
           npm install -g @opencode/cli@"$OPENCODE_VERSION"
           opencode --version
 
-      - name: Run the integration suite
-        run: make test-integration
+      - name: Run the general integration suite
+        run: make test-integration-general
+
+  integration-findings:
+    name: "Integration findings"
+    runs-on: ubuntu-latest
+    concurrency:
+      group: integration-findings-${{ github.event.pull_request.number || github.ref }}
+      cancel-in-progress: true
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          # The same major as the runtime image (Dockerfile).
+          node-version: 26
+
+      - name: Install the documented OpenCode minor
+        run: |
+          npm install -g @opencode/cli@"$OPENCODE_FINDINGS_VERSION"
+          opencode --version
+
+      - name: Run the pinned-version findings
+        run: make test-integration-findings

@@ -56,9 +56,11 @@ do not cause automatic deletion.
 ## Build and test
 
 ```sh
-make test          # the poller harness and every node --test suite
-make test-integration  # black-box tests against a real OpenCode 2.6.6 on PATH
-make dist          # assemble dist/ after editing a source
+make test                       # the poller harness and every node --test suite
+make test-integration           # every black-box suite against a real OpenCode on PATH
+make test-integration-general   # general suite: current OpenCode major line
+make test-integration-findings  # pinned-version findings: documented minor line
+make dist                       # assemble dist/ after editing a source
 ```
 
 The payloads in `dist/` are build artifacts: edit the source and rebuild,

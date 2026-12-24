@@ -8,7 +8,9 @@
 // existing OpenCode installation.
 "use strict";
 
+const assert = require("node:assert/strict");
 const { execFileSync, spawn } = require("node:child_process");
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
@@ -20,6 +22,9 @@ const { loadCommand } = require("../helpers.js");
 // A throwaway credential for the loopback server. The real CLI reads it from
 // OPENCODE_PASSWORD, exactly like a deployment.
 const { OPENCODE_PASSWORD: PASSWORD } = require("../identity.js");
+
+// The exact completion marker the runner accepts from a session.
+const MARKER = "[DISPATCH:COMPLETED]";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -435,6 +440,31 @@ async function drain(server, sessionID, options = {}) {
   }, "the execution of " + sessionID + " to settle", 60000);
 }
 
+// The deterministic recovery prompt ID the Nudger derives from the session,
+// the assignment and the attempt number.
+function recoveryPromptID(sessionID, taskID, attempt) {
+  return "msg_" + crypto.createHash("sha256").update([sessionID, taskID, attempt].join("|")).digest("hex").slice(0, 26);
+}
+
+// A system session the runner reports failures to.
+async function createSystemSession(server, id = "ses_system") {
+  return createSession(server, { id, title: "System (DO NOT TOUCH)" });
+}
+
+// A dispatcher-owned ticket session with one settled ordinary assignment.
+async function ownedSession(server, options = {}) {
+  const session = await createSession(server, {
+    id: options.id || ownedSessionID("issue", 4),
+    title: options.title || "integration ticket",
+  });
+  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: options.task || "Implement the ticket.",
+  });
+  assert.equal(admitted.status, 200);
+  await drain(server, session.id);
+  return { session, task: admitted.json.data };
+}
+
 // All messages of a session, newest first (the order the Nudger reads).
 async function messages(server, sessionID) {
   const result = await server.call("GET", "/api/session/" + sessionID + "/message?limit=100&order=desc");
@@ -500,10 +530,12 @@ async function waitAutomation(server, name, timeout = 90000) {
 
 module.exports = {
   PASSWORD,
+  MARKER,
   MockProvider,
   cli,
   createAutomation,
   createSession,
+  createSystemSession,
   drain,
   inbox,
   lastUserText,
@@ -511,10 +543,12 @@ module.exports = {
   messages,
   mockProvider,
   newestUserText,
+  ownedSession,
   ownedSessionID,
   promptAndWait,
   readLedger,
   recoveryMessages,
+  recoveryPromptID,
   renderParameters,
   runAutomationNow,
   runRunner,
