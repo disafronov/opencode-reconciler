@@ -57,7 +57,7 @@ do not cause automatic deletion.
 
 ```sh
 make test          # the poller harness and every node --test suite
-make test-integration  # black-box tests against a real OpenCode 2.5.0 on PATH
+make test-integration  # black-box tests against a real OpenCode 2.6.6 on PATH
 make dist          # assemble dist/ after editing a source
 ```
 
@@ -185,10 +185,11 @@ The GitHub poller is a code automation: a run returns at most one `send`, so
 distinct failures are queued in the automation state and handed off one per
 run. Unsent entries are never evicted; only the delivered fingerprints are
 bounded. The runtime commits the state only after the handoff is durable: in
-`anomalyco/opencode` v2.5.0, `packages/core/src/automation.ts` passes the
-state-writing `complete` callback to `sessions.prompt`, so it runs only once
-the prompt is admitted. An undelivered notification therefore stays queued and
-is retried instead of being marked as reported.
+`anomalyco/opencode` v2.6.6, `packages/core/src/automation.ts` chains the
+state-writing `complete` callback after the `sessions.synthetic` handoff is
+admitted, so it runs only once the prompt is admitted. An undelivered
+notification therefore stays queued and is retried instead of being marked as
+reported.
 
 ## Queue and delivery
 

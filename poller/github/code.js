@@ -41,7 +41,7 @@ const failures = [];
 
 // ---- output budget ---------------------------------------------------------
 // The automation runtime serializes the returned value and rejects it above
-// 32768 UTF-8 bytes (OpenCode 2.5.x: packages/core/src/automation/code.ts).
+// 32768 UTF-8 bytes (OpenCode 2.6.x: packages/core/src/automation/code.ts).
 // The state wrapper, every queued ticket, the dedup caches and the optional
 // failure handoff all share that one budget.
 // Headroom below the hard limit for the runtime wrapper and a handoff that

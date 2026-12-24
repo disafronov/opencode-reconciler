@@ -9,7 +9,7 @@ name: Test
 
 env:
   # The integration suite runs against this exact OpenCode release.
-  OPENCODE_VERSION: "2.5.0"
+  OPENCODE_VERSION: "2.6.6"
 
 jobs:
   test:
@@ -28,7 +28,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           # The same major as the runtime image (Dockerfile).
-          node-version: 24
+          node-version: 26
 
       - name: Run the test suites
         run: make test
@@ -49,7 +49,7 @@ jobs:
         uses: actions/setup-node@v7
         with:
           # The same major as the runtime image (Dockerfile).
-          node-version: 24
+          node-version: 26
 
       - name: Install the pinned OpenCode
         run: |

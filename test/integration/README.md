@@ -7,12 +7,12 @@ mocked, so no credential, paid request or network access is involved.
 
 ## Requirements
 
-- Node.js 24 or newer (the version in the runtime image).
-- OpenCode **2.5.0** on `PATH`, the pinned baseline (the suite also passes on
-  **2.5.1**, the version the current runtime ships):
+- Node.js 26 or newer (the version in the runtime image).
+- OpenCode **2.6.6** on `PATH`, the pinned baseline (the version the current
+  runtime ships); the suite also passes on **2.5.1**:
 
   ```sh
-  npm install -g @opencode/cli@2.5.0
+  npm install -g @opencode/cli@2.6.6
   opencode --version
   ```
 
@@ -65,10 +65,9 @@ under test.
 ## Pinned-version findings
 
 These are limitations of the OpenCode server as observed through the black
-box, not test shortcuts. The suite runs against the pinned **2.5.0** baseline
-and also passes against **2.5.1** (the current runtime); the 2.5.1 release
-notes change no interruption, inbox or restart semantics, and no finding below
-differs between the two versions.
+box, not test shortcuts. The suite runs against the pinned **2.6.6** baseline
+(the version the current runtime ships) and also passes against **2.5.1**; no
+finding below differs between the two versions.
 
 - **No durable execution events are retained.** `Bus` persistence defaults to
   false and `opencode serve` never enables the server's `events.persist`

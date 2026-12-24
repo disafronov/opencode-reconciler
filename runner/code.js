@@ -1192,7 +1192,7 @@ function recoverSessions(sessions, active, skip) {
         save();
       }
       // Native HTTP recovery: steering an existing pending item wakes execution without adding a prompt.
-      // There is no standalone resume endpoint in OpenCode 2.5.0.
+      // There is no standalone resume endpoint in OpenCode 2.6.x.
       if (inbox.length && record.nativeWake !== inbox[0].id) {
         const head = inbox[0];
         if (head.delivery === "steer") {
