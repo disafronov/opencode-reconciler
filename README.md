@@ -338,6 +338,15 @@ socket locks to serialize passes and coordinate worktree operations. The
 kernel releases the locks when the holder exits; there is no stale-lock
 takeover.
 
+Every pass also converges the workspace project config,
+`<workspace>/opencode.jsonc` (`DISPATCH_WORKSPACE_ROOT`, default `/srv`). It
+sets `experimental.location_idle_timeout: false`: both automations execute
+their code actions in that location, and an idle unload closes the location's
+permission service, so a code action that overlaps the unload fails its next
+nested tool call with `Permission.DeclinedError`. A missing or differing file
+is replaced atomically, a current file is left untouched, and a write failure
+is reported to the system session without failing the pass.
+
 Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the
 repository, managed roots and complete session inventory before delivery. An
