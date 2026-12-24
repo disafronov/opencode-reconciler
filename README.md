@@ -350,6 +350,11 @@ nested tool call with `Permission.DeclinedError`. A missing or differing file
 is replaced atomically, a current file is left untouched, and a write failure
 is reported to the system session without failing the pass.
 
+Before delivering to an existing inactive session, the runner switches the
+session to the current default model when its stored model differs. A session
+keeps the model it was created with, and an unavailable model otherwise makes
+every later turn fail with `provider.no-route`.
+
 Runner uses the source-scoped deterministic session ID, not a display title,
 for active-session ownership. It validates a real linked worktree against the
 repository, managed roots and complete session inventory before delivery. An

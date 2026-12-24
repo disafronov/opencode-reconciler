@@ -839,6 +839,28 @@ function taskPrompt(entry, policy) {
   return entry.text + sourcePolicy + sourceText + "\n\n" + EXECUTION_INSTRUCTIONS;
 }
 
+// The deployment's current default model, or null when the API exposes none.
+function currentDefaultModel() {
+  const fallback = api("get", "/api/model/default");
+  return fallback && fallback.data
+    ? { id: fallback.data.id || fallback.data.modelID, providerID: fallback.data.providerID }
+    : null;
+}
+
+// A session keeps the model it was created with. When the default moves and
+// the old model is no longer available, every later turn fails with
+// provider.no-route until the session is switched. Converge an inactive
+// session to the current default before delivering work to it. An unreadable
+// or missing session model is left to the server's own default.
+function convergeModel(sessionID, session, model) {
+  if (!model || !model.id || !model.providerID) return false;
+  if (!session || !session.model) return false;
+  if (session.model.id === model.id && session.model.providerID === model.providerID) return false;
+  api("post", "/api/session/" + sessionID + "/model", { model });
+  log("session model updated: " + sessionID + " " + model.providerID + "/" + model.id);
+  return true;
+}
+
 function deliver(sessionID, entry, policy) {
   if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) return false;
   api("post", "/api/session/" + sessionID + "/prompt", {
@@ -1321,10 +1343,7 @@ function dispatch(list, active, skip) {
   // keep draining.
   for (const name of queue.problems()) reportFailure("read poller queue", "pending is not an array", name);
 
-  const fallback = api("get", "/api/model/default");
-  const model = fallback && fallback.data
-    ? { id: fallback.data.id || fallback.data.modelID, providerID: fallback.data.providerID }
-    : null;
+  const model = currentDefaultModel();
 
   let started = 0;
   for (const { poller, entry } of queue.pending()) {
@@ -1396,6 +1415,7 @@ function dispatch(list, active, skip) {
           log("session " + sessionID + " worktree invalid (" + err.message + "); recovering");
           if (moveToWorktree(sessionID, repo, entry, existing.location?.directory) === null) continue;
         }
+        convergeModel(sessionID, existing, model);
         if (!deliver(sessionID, entry, policy)) continue;
         log("delivered to " + sessionID + " " + entry.title);
       } else {
