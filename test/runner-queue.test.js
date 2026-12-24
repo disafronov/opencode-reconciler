@@ -55,6 +55,14 @@ else if (method === "post" && /^\\/api\\/session\\/[^/]+\\/move$/.test(endpoint)
   fs.writeFileSync(process.env.FAKE_OPENCODE_FIXTURE, JSON.stringify(fixture));
   response = {};
 }
+else if (method === "post" && /^\\/api\\/session\\/[^/]+\\/model$/.test(endpoint)) {
+  const id = endpoint.split("/")[3];
+  const target = (fixture.sessions || []).find(s => s.id === id);
+  if (!target) { process.stderr.write("HTTP 404 Not Found\\n"); process.exit(1); }
+  target.model = payload.model;
+  fs.writeFileSync(process.env.FAKE_OPENCODE_FIXTURE, JSON.stringify(fixture));
+  response = {};
+}
 else if (method === "post" && endpoint.indexOf("/api/session/") === 0 && endpoint.endsWith("/prompt")) {
   if (fixture.failPrompt) {
     process.stderr.write("prompt failed\\n");
@@ -643,6 +651,53 @@ test("runner delivers to a verified existing legacy worktree", (t) => {
   assert.ok(workPrompts(result)[0].payload.text.includes("Never emit [DISPATCH:COMPLETED] on your own."));
   assert.ok(workPrompts(result)[0].payload.text.includes("Only emit it when explicitly asked to do so"));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
+});
+
+test("runner switches an existing session to the default model before delivery", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const directory = path.join(box.worktrees, "legacy-model");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28-model", directory, "origin/main"]);
+  const id = workerId(entry);
+  const result = run(box, fixture(box, {
+    sessions: [systemSession(), {
+      id,
+      title: entry.title,
+      location: { directory },
+      time: { updated: Date.now() },
+      model: { id: "retired-model", providerID: "test" }
+    }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  const switches = result.calls.filter((call) => call.method === "post" && call.endpoint === "/api/session/" + id + "/model");
+  assert.equal(switches.length, 1);
+  assert.deepEqual(switches[0].payload, { model: { id: "test-model", providerID: "test" } });
+  const switchAt = result.calls.findIndex((call) => call.endpoint === "/api/session/" + id + "/model");
+  const promptAt = result.calls.findIndex((call) => call.endpoint === "/api/session/" + id + "/prompt");
+  assert.ok(switchAt !== -1 && promptAt !== -1 && switchAt < promptAt, "the model switch precedes delivery");
+  assert.equal(workPrompts(result).length, 1);
+});
+
+test("runner leaves a matching session model untouched", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const directory = path.join(box.worktrees, "legacy-model-same");
+  execFileSync("git", ["-C", box.work, "worktree", "add", "-b", "issue-28-model-same", directory, "origin/main"]);
+  const id = workerId(entry);
+  const result = run(box, fixture(box, {
+    sessions: [systemSession(), {
+      id,
+      title: entry.title,
+      location: { directory },
+      time: { updated: Date.now() },
+      model: { id: "test-model", providerID: "test", variant: "default" }
+    }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.calls.filter((call) => call.endpoint === "/api/session/" + id + "/model").length, 0);
+  assert.equal(workPrompts(result).length, 1);
 });
 
 test("runner cannot provision a worktree from a non-repository checkout", (t) => {
