@@ -59,6 +59,25 @@ const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
 const SOURCE_INSTRUCTIONS = /* RUNNER_TEXT:sources */ null;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
+// The workspace project config pins the automation location loaded. Both
+// automations execute their code actions in WORKSPACE_ROOT; when OpenCode
+// unloads an idle location, its permission service closes and a code action
+// that overlaps the unload fails with Permission.DeclinedError. Runner owns
+// the file so a fresh workspace and a changed requirement converge without
+// host setup.
+const WORKSPACE_CONFIG_FILE = WORKSPACE_ROOT + "/opencode.jsonc";
+const WORKSPACE_CONFIG = [
+  "{",
+  '  "$schema": "https://opencode.ai/config.json",',
+  "  // The poller and runner automations execute their code actions in this",
+  "  // location. Keep its services loaded so an idle unload cannot race an",
+  "  // automation run and close the permission service mid-run.",
+  '  "experimental": {',
+  '    "location_idle_timeout": false',
+  "  }",
+  "}",
+  ""
+].join("\n");
 // Two kernel-owned locks, both Linux abstract-namespace sockets: bind() is
 // atomic, the kernel drops the name when the holder dies (a crash never
 // leaves a stale lock and a live owner is never displaced for being old),
@@ -450,6 +469,35 @@ function cleanupOrphanWorktrees(inventory) {
       reportFailure("remove orphan worktree", err, worktree.path);
     }
   }
+}
+
+// Converge the workspace project config to its desired content. A missing or
+// differing file is replaced atomically; a current file is left untouched so
+// the pass is idempotent and OpenCode sees no needless config reload.
+function ensureWorkspaceConfig() {
+  let current = null;
+  try {
+    current = fs.readFileSync(WORKSPACE_CONFIG_FILE, "utf8");
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      throw new Error("workspace config unreadable: " + (err && err.message ? err.message : err));
+    }
+  }
+  if (current === WORKSPACE_CONFIG) return false;
+  const temp = WORKSPACE_CONFIG_FILE + ".tmp." + Date.now();
+  try {
+    fs.writeFileSync(temp, WORKSPACE_CONFIG);
+    fs.renameSync(temp, WORKSPACE_CONFIG_FILE);
+  } catch (err) {
+    try {
+      fs.unlinkSync(temp);
+    } catch (ignored) {
+      // Nothing to clean up.
+    }
+    throw err;
+  }
+  log("workspace config updated: " + WORKSPACE_CONFIG_FILE);
+  return true;
 }
 
 // Bind an abstract-namespace socket lock and hand the server to onAcquired
@@ -1204,6 +1252,13 @@ function recoverSessions(sessions, active, skip) {
 }
 
 function pass() {
+  // Converge the workspace project config first: it keeps the automation
+  // location loaded before this pass calls any tool.
+  try {
+    ensureWorkspaceConfig();
+  } catch (err) {
+    reportFailure("update workspace config", err, WORKSPACE_CONFIG_FILE);
+  }
   // One session listing per pass for the stale-session cleanup and the item
   // checks; the worktree cleanup reads its own complete inventory. Entries
   // that are not usable sessions are skipped here: this listing deletes
