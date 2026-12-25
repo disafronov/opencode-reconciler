@@ -844,6 +844,8 @@ test("GitHub task policy contains closing keywords but no generic execution or w
   assert.match(result.state.policy,/Closes #N/);
   assert.match(result.state.policy,/Closes owner\/repo#N/);
   assert.match(result.state.policy,/Refs #N/);
+  assert.match(result.state.policy,/Every review and review comment/);
+  assert.match(result.state.policy,/reply in the relevant GitHub thread/);
   assert.doesNotMatch(result.state.policy,/worktree|DISPATCH:COMPLETED|Execution contract:/);
 });
 test("every MCP tool reference in the deployed GitHub poller is static", () => {

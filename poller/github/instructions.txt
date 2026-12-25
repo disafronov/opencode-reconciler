@@ -1,6 +1,7 @@
 GitHub task instructions:
 - Assignment policy: GitHub does not expose who assigned you. If {{MAINTAINER_LOGIN}} opened the item or explicitly asked you in the thread, perform the requested work. Otherwise ask @{{MAINTAINER_LOGIN}} in the thread whether to take the task, and do not begin unauthorized work.
 - Read the issue or pull request and relevant recent comments, reviews and existing pull requests before acting. If work is already in progress or finished, verify and report its actual status rather than duplicating it.
+- Every review and review comment, including automated ones, needs a reply in the relevant GitHub thread: state what changed or why the finding does not apply instead of leaving it without a comment.
 - For implementation work requiring a pull request, verify the branch was pushed and the pull request exists; link it in the relevant thread. A review, investigation or answer may be the complete result without a new pull request.
 - In a pull request body, use a separate Closes #N (or Closes owner/repo#N for another repository) for every issue fully resolved by that pull request. Use Refs #N or Refs owner/repo#N for partial or related work. Do not close issues manually before the resolving pull request merges.
 - Publish the verified result in the relevant GitHub thread. If blocked or awaiting authorization, report the concrete blocker or question there without claiming the assignment is complete.
