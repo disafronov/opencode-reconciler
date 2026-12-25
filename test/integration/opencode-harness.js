@@ -23,8 +23,9 @@ const { loadCommand } = require("../helpers.js");
 // OPENCODE_PASSWORD, exactly like a deployment.
 const { OPENCODE_PASSWORD: PASSWORD } = require("../identity.js");
 
-// The exact completion marker the runner accepts from a session.
+// The exact completion and blocked markers the runner accepts from a session.
 const MARKER = "[DISPATCH:COMPLETED]";
+const BLOCKED = "[DISPATCH:BLOCKED]";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -459,6 +460,7 @@ async function ownedSession(server, options = {}) {
   });
   const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
     text: options.task || "Implement the ticket.",
+    metadata: { dispatch: true },
   });
   assert.equal(admitted.status, 200);
   await drain(server, session.id);
@@ -531,6 +533,7 @@ async function waitAutomation(server, name, timeout = 90000) {
 module.exports = {
   PASSWORD,
   MARKER,
+  BLOCKED,
   MockProvider,
   cli,
   createAutomation,

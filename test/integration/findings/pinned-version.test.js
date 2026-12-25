@@ -94,6 +94,7 @@ test("a pending steer item is left to its own delivery instead of a rejected pat
   // Nudger must not attempt it.
   const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
     text: "A task steered in advance.",
+    metadata: { dispatch: true },
     delivery: "steer",
     resume: false,
   });
@@ -121,7 +122,10 @@ test("a deliberate user interrupt is preserved when no interrupt reason is retai
 
   // A second turn runs slowly and is interrupted by the user.
   mock.script(() => ({ text: "slow reply", delayMs: 8000 }));
-  await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "A second task." });
+  await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: "A second task.",
+    metadata: { dispatch: true },
+  });
   await waitFor(async () => {
     const active = await server.call("GET", "/api/session/active");
     return Boolean(active.json.data[session.id]);
@@ -158,7 +162,10 @@ test("a turn killed mid-execution is recovered after the restart", { timeout: 18
   mock.script(() => ({ text: "slow reply", delayMs: 8000 }));
 
   const session = await createSession(server, { id: ownedSessionID("issue", 5), title: "crashed ticket" });
-  await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "A long task." });
+  await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: "A long task.",
+    metadata: { dispatch: true },
+  });
   await waitFor(async () => Boolean((await server.call("GET", "/api/session/active")).json.data[session.id]), "the execution to become active");
   await server.crash();
   await server.restart();

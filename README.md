@@ -277,9 +277,10 @@ keywords) lives in `poller/github/instructions.txt`. Runner owns generic
 execution and isolation; its common execution contract lives in
 `runner/instructions.txt` and the per-event-source guidance in
 `runner/sources.json`. The texts are embedded at build time. The initial work
-prompt explicitly forbids unsolicited completion markers. Only Runner's
-separate verification prompt requests `[DISPATCH:COMPLETED]` after the agent
-checks the current assignment and actual results.
+prompt explicitly forbids unsolicited completion or blocked markers. Only
+Runner's separate verification prompt requests `[DISPATCH:COMPLETED]` or
+`[DISPATCH:BLOCKED]` after the agent checks the current assignment and actual
+results.
 
 Contract v2 adds `contractVersion: 2` and `ticketType: "issue" | "pr"`. The
 existing key, stamp, event, repo, number, directory, title and text remain.
@@ -388,11 +389,17 @@ itself refuses a worktree that changed after the check.
 
 Runner checks for recovery on every pass, even without a poller. It skips
 sessions removed or dispatched in the same pass. It inspects dispatcher-owned
-sessions page by page, newest message first, and stops at the newest task
-message: nothing older can change a recovery decision, so a long history does
-not cost one API call per page. It ignores active and archived sessions, and
-accepts only a successful execution whose final assistant text is exactly
-`[DISPATCH:COMPLETED]`. A marker is a self-report, so it is accepted only when
+sessions page by page, newest message first, and stops at the newest dispatched
+task message: nothing older can change a recovery decision, so a long history
+does not cost one API call per page. Assignments delivered by the runner carry
+a `metadata.dispatch` tag; prompts delivered before the tag existed are
+recognized by the embedded execution-contract heading. A newer direct user
+message is interactive human conversation, not an assignment: recovery pauses
+for that session until a new dispatched assignment arrives, without consuming
+the recovery budget. It ignores active and archived sessions, and accepts a
+successful execution whose final assistant text is exactly
+`[DISPATCH:COMPLETED]` or `[DISPATCH:BLOCKED]`. A completion marker is a
+self-report, so it is accepted only when
 the session's managed worktree holds no unpushed commits - proven undelivered
 work. That check is a contradiction against the local remote-tracking refs,
 not proof of delivery: it cannot tell whether the work reached the intended
@@ -403,7 +410,10 @@ request carries facts instead of another blind review. A managed worktree whose
 git state cannot be read (git failure, malformed output, vanished directory) is
 not verified absence either: the marker is not trusted, and the bounded
 recovery prompt shares the same budget, so exhaustion still ends the loop. A
-session with no attributable worktree keeps the message-shape decision. A turn
+session with no attributable worktree keeps the message-shape decision. A
+blocked result claims no delivery, so it needs no worktree proof: it persists
+the assignment as `blocked` and ends recovery until a new assignment arrives,
+without reporting an automation failure. A turn
 the user interrupted deliberately is preserved:
 the interrupt settles the turn (outcome `interrupted`, idle newer than busy),
 which stays distinguishable from a crash or shutdown that leaves the execution
