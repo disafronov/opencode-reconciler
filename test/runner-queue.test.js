@@ -647,9 +647,12 @@ test("runner delivers to a verified existing legacy worktree", (t) => {
   execFileSync("git",["-C",box.work,"worktree","add","-b","issue-28",directory,"origin/main"]);
   const result=run(box,fixture(box,{sessions:[systemSession(),{id:workerId(entry),title:entry.title,location:{directory},time:{updated:Date.now()}}]}));
   assert.equal(workPrompts(result).length,1);
+  const prompt = workPrompts(result)[0];
   assert.equal(workPosts(result).filter(p=>p.endpoint==="/api/session").length,0);
-  assert.ok(workPrompts(result)[0].payload.text.includes("Never emit [DISPATCH:COMPLETED] on your own."));
-  assert.ok(workPrompts(result)[0].payload.text.includes("Only emit it when explicitly asked to do so"));
+  assert.equal(prompt.payload.metadata.dispatch.key, entry.key);
+  assert.equal(prompt.payload.metadata.dispatch.stamp, entry.stamp);
+  assert.ok(prompt.payload.text.includes("Never emit [DISPATCH:COMPLETED] or [DISPATCH:BLOCKED] on your own."));
+  assert.ok(prompt.payload.text.includes("Only emit either marker when explicitly asked to do so"));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
 });
 

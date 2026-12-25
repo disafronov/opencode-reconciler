@@ -4,4 +4,6 @@ Observed evidence at the time of this prompt:
 {evidence}
 If and only if the assignment is fully and correctly completed, return exactly:
 [DISPATCH:COMPLETED]
-The final response must contain nothing else. Otherwise explain the unresolved blockers; do not emit the marker.
+If the assignment cannot proceed until an external action or a human reply happens, return exactly:
+[DISPATCH:BLOCKED]
+The final response must contain nothing else. Otherwise explain the unresolved blockers; do not emit either marker.

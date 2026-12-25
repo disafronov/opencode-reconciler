@@ -25,6 +25,7 @@ const {
   waitFor,
   writeConfig,
   MARKER,
+  BLOCKED,
   createSystemSession,
   ownedSession,
   recoveryPromptID,
@@ -70,7 +71,10 @@ test("a marker is not accepted while the worktree has unpushed commits", { timeo
     title: "unpushed ticket",
     location: { directory: worktree },
   });
-  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "Implement the ticket." });
+  const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: "Implement the ticket.",
+    metadata: { dispatch: true },
+  });
   assert.equal(admitted.status, 200);
   await drain(server, session.id);
 
@@ -181,6 +185,7 @@ test("a new assignment resets an exhausted budget", { timeout: 180000 }, async (
 
   const next = await server.call("POST", "/api/session/" + session.id + "/prompt", {
     text: "A completely new assignment.",
+    metadata: { dispatch: true },
   });
   assert.equal(next.status, 200);
   await drain(server, session.id);
@@ -192,6 +197,52 @@ test("a new assignment resets an exhausted budget", { timeout: 180000 }, async (
   assert.equal(record.taskId, next.json.data.id);
   assert.equal(record.status, "tracking");
   assert.equal(record.recoveryPrompts, 1);
+});
+
+test("a blocked reply stops recovery without a failure report", { timeout: 180000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await createSystemSession(server);
+  mock.script((body, index) => ({ text: index === 0 ? "blocked on upstream" : BLOCKED }));
+
+  const { session } = await ownedSession(server);
+  runRunner(box, server);
+  await drain(server, session.id);
+  runRunner(box, server);
+
+  const record = readLedger(box).sessions[session.id];
+  assert.equal(record.status, "blocked");
+  assert.equal(record.recoveryPrompts, 1);
+  assert.equal(readLedger(box, "nudger-reports.json"), null, "a declared block is not an automation failure");
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1, "no further recovery prompt");
+
+  runRunner(box, server);
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
+});
+
+test("a direct interactive message pauses recovery nudges", { timeout: 120000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await createSystemSession(server);
+  mock.script((body, index) => ({ text: index === 0 ? "still working" : "I need the poller path and dmesg output." }));
+
+  const { session } = await ownedSession(server);
+  const direct = await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: "Without my poller switching does not work.",
+    metadata: { agent: "build", model: { providerID: "mock", modelID: "mock" } },
+  });
+  assert.equal(direct.status, 200);
+  await drain(server, session.id);
+
+  runRunner(box, server);
+
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0);
+  assert.equal(readLedger(box), null, "direct chat creates no recovery record");
+  assert.equal(readLedger(box, "nudger-reports.json"), null, "direct chat is not an automation failure");
 });
 
 test("a pending inbox item is woken natively without a new prompt", { timeout: 120000 }, async (t) => {
@@ -207,6 +258,7 @@ test("a pending inbox item is woken natively without a new prompt", { timeout: 1
   // the native wake the Nudger performs (there is no resume endpoint).
   const admitted = await server.call("POST", "/api/session/" + session.id + "/prompt", {
     text: "A task that waits in the inbox.",
+    metadata: { dispatch: true },
     delivery: "queue",
     resume: false,
   });
@@ -281,7 +333,10 @@ test("a provider stream that fails after the marker text is not a completion", {
   mock.script(() => ({ text: MARKER, abort: true }));
 
   const session = await createSession(server, { id: ownedSessionID("issue", 6), title: "failing ticket" });
-  await server.call("POST", "/api/session/" + session.id + "/prompt", { text: "A task whose provider fails." });
+  await server.call("POST", "/api/session/" + session.id + "/prompt", {
+    text: "A task whose provider fails.",
+    metadata: { dispatch: true },
+  });
   await drain(server, session.id);
   assert.equal((await sessionInfo(server, session.id)).outcome, "failed");
 

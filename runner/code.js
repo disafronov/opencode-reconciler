@@ -41,6 +41,10 @@ const RECOVERY_LEDGER = STATE_DIR + "/nudger.json";
 const MAX_RECOVERY_RAW = "{{NUDGER_MAX_RECOVERY_PROMPTS:3}}";
 const MAX_ACTIONS = 3;
 const MARKER = "[DISPATCH:COMPLETED]";
+const BLOCKED_MARKER = "[DISPATCH:BLOCKED]";
+// The common execution contract heading; also identifies legacy assignments
+// that predate the dispatch metadata tag.
+const EXECUTION_CONTRACT_HEADING = "Execution contract:";
 const DRY = fs.existsSync("/tmp/opencode/nudger-dry-run");
 const NUDGE = /* RUNNER_TEXT:recovery */ null;
 const EXHAUSTED = /* RUNNER_TEXT:exhausted */ null;
@@ -865,6 +869,7 @@ function deliver(sessionID, entry, policy) {
   if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) return false;
   api("post", "/api/session/" + sessionID + "/prompt", {
     text: taskPrompt(entry, policy),
+    metadata: { dispatch: { key: entry.key, stamp: entry.stamp } },
     resume: true
   });
   return true;
@@ -910,25 +915,50 @@ function recoveryMessage(message) {
   return message.metadata?.nudgerRecovery === true;
 }
 
-// The newest user message that is real work, not a recovery prompt. It starts
-// the assignment's turn, so every recovery decision only reads messages from
-// it onward; the pagination stops there.
-function isTask(message) {
-  return Boolean(message) && message.type === "user" && !recoveryMessage(message);
+// Assignments are tagged by the runner, with an execution-contract fallback
+// for prompts delivered before the tag existed.
+function dispatchedMessage(metadata) {
+  return Boolean(metadata && typeof metadata === "object" && metadata.dispatch);
 }
 
-function completion(messages, task) {
+function hasExecutionContract(text) {
+  return typeof text === "string" && text.includes(EXECUTION_CONTRACT_HEADING);
+}
+
+// The newest user message that is real dispatched work, not a recovery prompt
+// or a direct human conversation. It starts the assignment's turn, so every
+// recovery decision only reads messages from it onward; the pagination stops
+// there.
+function isTask(message) {
+  return Boolean(message) && message.type === "user" && !recoveryMessage(message) &&
+    (dispatchedMessage(message.metadata) || hasExecutionContract(message.text));
+}
+
+// A queued prompt has the same shape under the inbox payload wrapper.
+function isPendingTask(item) {
+  if (!item || item.type !== "user") return false;
+  const payload = item.payload && typeof item.payload === "object" ? item.payload : {};
+  if (payload.metadata && payload.metadata.nudgerRecovery === true) return false;
+  return dispatchedMessage(payload.metadata) || hasExecutionContract(payload.text);
+}
+
+// The accepted terminal reply of a settled assignment: "completed" or
+// "blocked". A final reply must contain only the exact marker, not tool output
+// or other text.
+function finalMarker(messages, task) {
   const idle = messages.find(m => m.type === "idle");
   const assistant = messages.find(m => m.type === "assistant");
   if (!idle || !assistant || idle.outcome !== "succeeded" ||
       messages.indexOf(idle) >= messages.indexOf(assistant) ||
       messages.indexOf(assistant) >= messages.indexOf(task) ||
       messages.slice(0, messages.indexOf(assistant)).some(m => m.type === "user") ||
-      !assistant.time?.completed || assistant.error || !Array.isArray(assistant.content)) return false;
-  // A final reply must contain only the exact marker, not tool output or other text.
+      !assistant.time?.completed || assistant.error || !Array.isArray(assistant.content)) return null;
+  if (assistant.content.some(p => p.type === "tool")) return null;
   const parts = assistant.content.filter(p => p.type === "text");
-  return parts.map(p => p.text || "").join("").trim() === MARKER &&
-    !assistant.content.some(p => p.type === "tool");
+  const text = parts.map(p => p.text || "").join("").trim();
+  if (text === MARKER) return "completed";
+  if (text === BLOCKED_MARKER) return "blocked";
+  return null;
 }
 
 // The text of an assistant message, independent of tool parts.
@@ -1050,11 +1080,12 @@ function fillPlaceholders(template, values) {
 // ("undelivered", "unknown") that withheld acceptance of an emitted marker.
 function recoveryEvidence(session, messages, task, markerState, evidence) {
   const reply = assistantText(messages.find(m => m.type === "assistant"));
+  const markerPresent = reply.indexOf(MARKER) !== -1 || reply.indexOf(BLOCKED_MARKER) !== -1;
   const marker = markerState === "undelivered"
     ? "emitted exactly, but the worktree contradicts it"
     : markerState === "unknown"
       ? "emitted exactly, but the worktree state could not be verified"
-      : reply.indexOf(MARKER) === -1
+      : !markerPresent
         ? "not emitted"
         : "present in the final reply but not accepted (it must stand alone, with no tool output)";
   const lines = [
@@ -1113,7 +1144,7 @@ function recoverSessions(sessions, active, skip) {
   if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error("ledger corrupt: sessions");
   for (const record of Object.values(records)) {
     if (!record || typeof record.taskId !== "string" || !Number.isSafeInteger(record.recoveryPrompts) ||
-        record.recoveryPrompts < 0 || !["tracking", "exhausted"].includes(record.status)) {
+        record.recoveryPrompts < 0 || !["tracking", "blocked", "exhausted"].includes(record.status)) {
       throw new Error("ledger corrupt: recovery record");
     }
   }
@@ -1143,7 +1174,15 @@ function recoverSessions(sessions, active, skip) {
       // idle marker and the pending-prompt reconciliation never look older.
       const messages = pages(endpoint + "/message?limit=100&order=desc", isTask);
       const task = messages.find(isTask);
-      const pendingTask = inbox.find(m => m.type === "user" && !m.payload?.metadata?.nudgerRecovery);
+      // A newer non-recovery user message is direct human conversation, not a
+      // dispatched assignment: leave the session to the human until the next
+      // assignment arrives.
+      const newestUser = messages.find(m => m.type === "user" && !recoveryMessage(m));
+      if (task && newestUser && newestUser !== task) {
+        log("interactive input is newer than the assignment; skipping recovery: " + session.id);
+        continue;
+      }
+      const pendingTask = inbox.find(isPendingTask);
       const taskId = pendingTask?.id || task?.id;
       if (!taskId) continue;
       let record = records[session.id];
@@ -1151,6 +1190,7 @@ function recoverSessions(sessions, active, skip) {
         taskId, recoveryPrompts: 0, status: "tracking", nativeWake: null
       };
       records[session.id] = record;
+      if (record.status === "blocked") continue;
       if (record.status === "exhausted") {
         // Persisted exhaustion is terminal for this assignment, even if the limit changes.
         if (!DRY) {
@@ -1172,13 +1212,24 @@ function recoverSessions(sessions, active, skip) {
       // share the same facts.
       let evidence;
       const readEvidence = () => evidence === undefined ? (evidence = worktreeEvidence(directory)) : evidence;
-      // A marker is a self-report, so accept it only when the worktree proves
-      // no undelivered work. Dirty files are weaker evidence (scratch notes,
-      // generated output) and only annotate the prompt, never block. An
-      // unreadable managed worktree is not verified absence either: it shares
-      // the recovery budget, which bounds the loop.
+      // A marker is a self-report. Completion claims delivery, so it is
+      // accepted only when the worktree proves no undelivered work. Dirty
+      // files are weaker evidence (scratch notes, generated output) and only
+      // annotate the prompt, never block. An unreadable managed worktree is
+      // not verified absence either: it shares the recovery budget, which
+      // bounds the loop. A blocked result claims nothing and ends recovery
+      // until a new assignment arrives.
       let markerState = null;
-      if (!inbox.length && settled && current.outcome === "succeeded" && task && completion(messages, task)) {
+      const terminal = !inbox.length && settled && current.outcome === "succeeded" && task
+        ? finalMarker(messages, task) : null;
+      if (terminal === "blocked") {
+        record.status = "blocked";
+        delete record.pendingPrompt;
+        save();
+        log("session reported blocked: " + session.id);
+        continue;
+      }
+      if (terminal === "completed") {
         const read = readEvidence();
         if (!read || read.state === "delivered") continue;
         markerState = read.state;
