@@ -79,8 +79,10 @@ function sandbox(t) {
   box.runnerLock = box.lockName;
   box.worktreeLock = box.lockName + "-worktree";
   box.workspace = path.join(dir, "srv");
+  box.automationLocation = path.join(dir, "automations");
   box.worktrees = path.join(dir, "worktrees");
   fs.mkdirSync(box.workspace, { recursive: true });
+  fs.mkdirSync(box.automationLocation, { recursive: true });
   fs.mkdirSync(box.worktrees, { recursive: true });
   // The production program is environment-free: the sandbox values are
   // injected into its text.

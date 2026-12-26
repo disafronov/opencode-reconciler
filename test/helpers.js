@@ -53,6 +53,12 @@ function isolate(source, box) {
   if (box.workspace) {
     source = source.replace('const WORKSPACE_ROOT = "/srv";', "const WORKSPACE_ROOT = " + JSON.stringify(box.workspace) + ";");
   }
+  if (box.automationLocation) {
+    source = source.replace(
+      'const AUTOMATION_LOCATION = "/home/node/opencode-automations";',
+      "const AUTOMATION_LOCATION = " + JSON.stringify(box.automationLocation) + ";"
+    );
+  }
   if (box.state) source = source.replace('const STATE_DIR = "/home/node/.local/state";', "const STATE_DIR = " + JSON.stringify(box.state) + ";");
   if (box.worktrees) {
     source = source
@@ -152,6 +158,7 @@ function sandbox(t) {
   const box = {
     root,
     workspace: path.join(root, "srv"),
+    automationLocation: path.join(root, "automations"),
     worktrees: path.join(root, "worktrees"),
     state: path.join(root, "state"),
     bin: path.join(root, "bin"),
@@ -164,7 +171,7 @@ function sandbox(t) {
   };
   box.runnerLock = box.lock + "-runner";
   box.worktreeLock = box.lock + "-worktree";
-  for (const dir of [box.workspace, box.worktrees, box.state, box.bin]) {
+  for (const dir of [box.workspace, box.automationLocation, box.worktrees, box.state, box.bin]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   fs.writeFileSync(path.join(box.bin, "opencode"), FAKE_CLI, { mode: 0o755 });

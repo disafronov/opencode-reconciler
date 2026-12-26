@@ -74,10 +74,11 @@ function sandbox(t) {
     cache: path.join(root, "cache"),
     state: path.join(root, "state"),
     workspace: path.join(root, "workspace"),
+    automationLocation: path.join(root, "automations"),
     env: baseEnv(),
     children: [],
   };
-  for (const dir of [box.home, box.config, box.data, box.cache, box.state, box.workspace]) {
+  for (const dir of [box.home, box.config, box.data, box.cache, box.state, box.workspace, box.automationLocation]) {
     fs.mkdirSync(dir, { recursive: true });
   }
   Object.assign(box.env, {
@@ -364,6 +365,7 @@ function runRunner(box, server, options = {}) {
       ? {}
       : { NUDGER_MAX_RECOVERY_PROMPTS: String(options.maxRecoveryPrompts) }),
     DISPATCH_WORKSPACE_ROOT: box.workspace,
+    SYSTEM_SESSION_DIRECTORY: options.automationLocation || box.automationLocation,
     SYSTEM_SESSION_ID: options.systemSessionID || "ses_system",
     RUNNER_LOCK_NAME: "opencode-runner-" + path.basename(box.root),
     WORKTREE_LOCK_NAME: "opencode-worktree-" + path.basename(box.root),

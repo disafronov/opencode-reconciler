@@ -7,7 +7,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const {
-  createAutomation, createSession, listAutomations, sandbox, startServer
+  createAutomation, createSession, listAutomations, sandbox, sessionInfo, sleep, startServer
 } = require("./opencode-harness.js");
 const { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN } = require("../identity.js");
 
@@ -44,4 +44,54 @@ test("upgrade replaces Runner, retires the managed Nudger and converges", { time
   assert.match(list[0].action.command, /function recoverSessions\(/);
   reconcile();
   assert.deepEqual((await listAutomations(server)).map(a => a.id), [list[0].id]);
+});
+
+test("moves the system session out of the workspace and relocates its automations", { timeout: 90000 }, async t => {
+  const box = sandbox(t);
+  const server = await startServer(t, box);
+  const input = { id: "ses_system", title: "System (DO NOT TOUCH)", location: { directory: box.workspace } };
+  const session = await createSession(server, {
+    ...input,
+    permissions: [{ action: "shell", resource: "*", effect: "allow" }]
+  });
+  const payload = {
+    name: "runner",
+    trigger: { type: "every", every: "1 minute" },
+    action: { type: "shell", command: "echo runner" }
+  };
+  const old = await createAutomation(server, { ...payload, sessionID: session.id });
+  assert.equal(old.directory, box.workspace, "the automation starts in the old location");
+
+  const dispatch = path.join(box.root, "dispatch");
+  fs.mkdirSync(dispatch);
+  fs.writeFileSync(path.join(dispatch, "runner.automation.json"), JSON.stringify(payload));
+  const root = path.resolve(__dirname, "../..");
+  const reconcile = () => execFileSync(process.execPath, [path.join(root, "reconciler.js"), "--once"], {
+    env: {
+      ...box.env,
+      OPENCODE_SERVER: server.base,
+      DISPATCH_DIR: dispatch,
+      SYSTEM_SESSION_DIRECTORY: box.automationLocation,
+      BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN
+    }
+  });
+
+  // A move lands at a safe boundary; reconcile until both the session and the
+  // automation are in the automation location.
+  let located = null;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    reconcile();
+    const moved = await sessionInfo(server, session.id);
+    located = (await listAutomations(server)).find(a => a.name === "runner");
+    if (moved.location.directory === box.automationLocation &&
+        located && located.directory === box.automationLocation) break;
+    await sleep(200);
+  }
+
+  assert.equal(located.directory, box.automationLocation, "the automation runs in the new location");
+  assert.notEqual(located.id, old.id, "the automation is recreated in the new project");
+  assert.equal(located.sessionID, session.id);
+  const id = located.id;
+  reconcile();
+  assert.deepEqual((await listAutomations(server)).map(a => a.id), [id], "a settled pair is not replaced again");
 });

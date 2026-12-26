@@ -32,6 +32,9 @@ const SYSTEM_SESSION = "{{SYSTEM_SESSION_ID:ses_system}}";
 // The workspace root: sessions only ever start in a subdirectory of it.
 // Parameterized so the integration suite can point the runner at a sandbox.
 const WORKSPACE_ROOT = "{{DISPATCH_WORKSPACE_ROOT:/srv}}";
+// The dedicated automation location: outside the workspace so project
+// sessions can unload when idle, while this location stays pinned loaded.
+const AUTOMATION_LOCATION = "{{SYSTEM_SESSION_DIRECTORY:/home/node/opencode-automations}}";
 // Durable state (ledger and lock). Overridable so the runner can be tested
 // without touching the real home directory.
 const STATE_DIR = "{{DISPATCH_STATE_DIR:/home/node/.local/state}}";
@@ -63,14 +66,15 @@ const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
 const SOURCE_INSTRUCTIONS = /* RUNNER_TEXT:sources */ null;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
-// The workspace project config pins the automation location loaded. Both
-// automations execute their code actions in WORKSPACE_ROOT; when OpenCode
-// unloads an idle location, its permission service closes and a code action
-// that overlaps the unload fails with Permission.DeclinedError. Runner owns
-// the file so a fresh workspace and a changed requirement converge without
-// host setup.
-const WORKSPACE_CONFIG_FILE = WORKSPACE_ROOT + "/opencode.jsonc";
-const WORKSPACE_CONFIG = [
+// The automation location project config pins the automation location
+// loaded. Both automations execute their code actions in AUTOMATION_LOCATION;
+// when OpenCode unloads an idle location, its permission service closes and a
+// code action that overlaps the unload fails with Permission.DeclinedError.
+// Runner owns the file so a fresh deployment and a changed requirement
+// converge without host setup. The workspace project config is left to the
+// deployment, so project sessions follow their normal idle timeout.
+const AUTOMATION_CONFIG_FILE = AUTOMATION_LOCATION + "/opencode.jsonc";
+const AUTOMATION_CONFIG = [
   "{",
   '  "$schema": "https://opencode.ai/config.json",',
   "  // The poller and runner automations execute their code actions in this",
@@ -475,23 +479,24 @@ function cleanupOrphanWorktrees(inventory) {
   }
 }
 
-// Converge the workspace project config to its desired content. A missing or
-// differing file is replaced atomically; a current file is left untouched so
-// the pass is idempotent and OpenCode sees no needless config reload.
-function ensureWorkspaceConfig() {
+// Converge the automation location project config to its desired content. A
+// missing or differing file is replaced atomically; a current file is left
+// untouched so the pass is idempotent and OpenCode sees no needless config
+// reload.
+function ensureAutomationConfig() {
   let current = null;
   try {
-    current = fs.readFileSync(WORKSPACE_CONFIG_FILE, "utf8");
+    current = fs.readFileSync(AUTOMATION_CONFIG_FILE, "utf8");
   } catch (err) {
     if (!err || err.code !== "ENOENT") {
-      throw new Error("workspace config unreadable: " + (err && err.message ? err.message : err));
+      throw new Error("automation config unreadable: " + (err && err.message ? err.message : err));
     }
   }
-  if (current === WORKSPACE_CONFIG) return false;
-  const temp = WORKSPACE_CONFIG_FILE + ".tmp." + Date.now();
+  if (current === AUTOMATION_CONFIG) return false;
+  const temp = AUTOMATION_CONFIG_FILE + ".tmp." + Date.now();
   try {
-    fs.writeFileSync(temp, WORKSPACE_CONFIG);
-    fs.renameSync(temp, WORKSPACE_CONFIG_FILE);
+    fs.writeFileSync(temp, AUTOMATION_CONFIG);
+    fs.renameSync(temp, AUTOMATION_CONFIG_FILE);
   } catch (err) {
     try {
       fs.unlinkSync(temp);
@@ -500,7 +505,7 @@ function ensureWorkspaceConfig() {
     }
     throw err;
   }
-  log("workspace config updated: " + WORKSPACE_CONFIG_FILE);
+  log("automation config updated: " + AUTOMATION_CONFIG_FILE);
   return true;
 }
 
@@ -1325,12 +1330,12 @@ function recoverSessions(sessions, active, skip) {
 }
 
 function pass() {
-  // Converge the workspace project config first: it keeps the automation
-  // location loaded before this pass calls any tool.
+  // Converge the automation location project config first: it keeps the
+  // automation location loaded before this pass calls any tool.
   try {
-    ensureWorkspaceConfig();
+    ensureAutomationConfig();
   } catch (err) {
-    reportFailure("update workspace config", err, WORKSPACE_CONFIG_FILE);
+    reportFailure("update automation config", err, AUTOMATION_CONFIG_FILE);
   }
   // One session listing per pass for the stale-session cleanup and the item
   // checks; the worktree cleanup reads its own complete inventory. Entries

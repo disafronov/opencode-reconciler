@@ -17,6 +17,7 @@ const test = require("node:test");
 
 const RECONCILER = path.join(__dirname, "..", "reconciler.js");
 const DEFAULT_TITLE = "System (DO NOT TOUCH)";
+const DEFAULT_DIRECTORY = "/home/node/opencode-automations";
 const { OPENCODE_PASSWORD, BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN } = require("./identity.js");
 
 // A session that already matches the built-in desired state.
@@ -27,7 +28,7 @@ function convergedSession(overrides) {
       title: DEFAULT_TITLE,
       agent: "build",
       model: { id: "model", providerID: "provider" },
-      location: { directory: "/srv" }
+      location: { directory: DEFAULT_DIRECTORY }
     },
     overrides
   );
@@ -128,7 +129,7 @@ test("creates the system session with the built-in defaults", async () => {
   assert.equal(create.body.id, "ses_system");
   assert.equal(create.body.title, DEFAULT_TITLE);
   assert.equal(create.body.agent, "build");
-  assert.deepEqual(create.body.location, { directory: "/srv" });
+  assert.deepEqual(create.body.location, { directory: DEFAULT_DIRECTORY });
 });
 
 test("the four system session overrides replace the defaults", async () => {
@@ -182,7 +183,7 @@ test("legacy dispatcher overrides are ignored", async () => {
   assert.equal(create.body.id, "ses_system");
   assert.equal(create.body.title, DEFAULT_TITLE);
   assert.equal(create.body.agent, "build");
-  assert.deepEqual(create.body.location, { directory: "/srv" });
+  assert.deepEqual(create.body.location, { directory: DEFAULT_DIRECTORY });
 });
 
 test("converges the title of an existing session", async () => {
@@ -225,6 +226,127 @@ test("makes no writes when the session is already converged", async () => {
 });
 
 const automationPath = "/api/experimental/automation";
+
+test("moves an existing system session to the automation location", async () => {
+  const session = convergedSession({ location: { directory: "/srv" } });
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { body: { data: session } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: session.model } };
+    }
+    if (request.method === "POST" && request.path === "/api/session/ses_system/move") {
+      return { status: 204 };
+    }
+    return { status: 500, body: { error: "unexpected request" } };
+  });
+
+  const move = requests.find((request) => request.method === "POST" && request.path === "/api/session/ses_system/move");
+  assert.ok(move, "the session is moved");
+  assert.deepEqual(move.body, { directory: DEFAULT_DIRECTORY, delivery: "steer" });
+});
+
+const plainRunner = {
+  name: "runner",
+  trigger: { type: "every", every: "1 minute" },
+  action: { type: "shell", command: "echo runner" }
+};
+const plainRunnerFiles = { "runner.automation.json": JSON.stringify(plainRunner) };
+
+function anchoredAutomation(directory, overrides) {
+  return Object.assign(
+    {
+      id: "aut_old",
+      name: plainRunner.name,
+      sessionID: "ses_system",
+      directory,
+      trigger: plainRunner.trigger,
+      action: plainRunner.action,
+      status: "active"
+    },
+    overrides
+  );
+}
+
+test("replaces an anchored automation whose directory differs from the session", async () => {
+  const session = convergedSession();
+  const entry = anchoredAutomation("/srv", { state: { seen: { item: "stamp" } } });
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { body: { data: session } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: session.model } };
+    }
+    if (request.method === "GET" && request.path === automationPath) {
+      return { body: { data: [entry] } };
+    }
+    if (request.method === "POST" && request.path === automationPath) {
+      return { body: { data: { ...request.body, id: "aut_new" } } };
+    }
+    if (request.method === "DELETE" && request.path === automationPath + "/" + entry.id) {
+      return { status: 204 };
+    }
+    return { status: 500, body: { error: "unexpected request" } };
+  }, {}, plainRunnerFiles);
+
+  const creates = requests.filter((request) => request.method === "POST" && request.path === automationPath);
+  assert.equal(creates.length, 1, "the automation is recreated");
+  assert.equal(creates[0].body.sessionID, "ses_system");
+  assert.deepEqual(creates[0].body.action.args, { seen: { item: "stamp" } }, "the live state is carried over");
+  assert.deepEqual(
+    requests.filter((request) => request.method === "DELETE").map((request) => request.path),
+    [automationPath + "/" + entry.id]
+  );
+});
+
+test("replaces an anchored automation only after the session move lands", async () => {
+  const session = convergedSession({ location: { directory: "/srv" } });
+  const entry = anchoredAutomation("/srv");
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { body: { data: session } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: session.model } };
+    }
+    if (request.method === "POST" && request.path === "/api/session/ses_system/move") {
+      return { status: 204 };
+    }
+    if (request.method === "GET" && request.path === automationPath) {
+      return { body: { data: [entry] } };
+    }
+    return { status: 500, body: { error: "unexpected request" } };
+  }, {}, plainRunnerFiles);
+
+  assert.ok(requests.some((request) => request.method === "POST" && request.path === "/api/session/ses_system/move"));
+  assert.deepEqual(
+    requests.filter((request) => request.method !== "GET").map((request) => request.path),
+    ["/api/session/ses_system/move"],
+    "no automation is replaced while the session is still in the old project"
+  );
+});
+
+test("leaves an anchored automation alone when its directory matches the session", async () => {
+  const session = convergedSession();
+  const entry = anchoredAutomation(DEFAULT_DIRECTORY);
+  const { requests } = await run((request) => {
+    if (request.method === "GET" && request.path === "/api/session/ses_system") {
+      return { body: { data: session } };
+    }
+    if (request.method === "GET" && request.path === "/api/model/default") {
+      return { body: { data: session.model } };
+    }
+    if (request.method === "GET" && request.path === automationPath) {
+      return { body: { data: [entry] } };
+    }
+    return { status: 500, body: { error: "unexpected request" } };
+  }, {}, plainRunnerFiles);
+
+  assert.deepEqual(requests.filter((request) => request.method !== "GET"), []);
+});
+
 const legacy = {
   name: "nudger", id: "legacy", sessionID: "ses_system",
   action: { type: "shell", command: "node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nNUDGER_EOF" }
