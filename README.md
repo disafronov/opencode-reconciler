@@ -24,14 +24,16 @@ Each reconciliation pass:
 
 1. Ensures the system session exists and converges its title, agent, model and
    directory to the configured values. A session moved to another project is
-   moved back to `SYSTEM_SESSION_DIRECTORY` (`/srv` by default) with a `steer`
-   delivery: the move lands on the next safe step boundary, never
-   mid-execution.
+   moved back to `SYSTEM_SESSION_DIRECTORY` (`/home/node/opencode-automations`
+   by default) with a `steer` delivery: the move lands on the next safe step
+   boundary, never mid-execution.
 2. For each automation payload: creates it when missing; deletes duplicates
-   with the same name; replaces it when its action, trigger or anchor session
-   differs, creating the replacement before deleting the old automation and
-   carrying live state (or the existing bootstrap seed) forward; resumes it
-   when not active.
+   with the same name; replaces it when its action, trigger, anchor session or
+   automation directory differs, creating the replacement before deleting the
+   old automation and carrying live state (or the existing bootstrap seed)
+   forward; resumes it when not active. The automation directory check waits
+   until the session is actually in the new location, so a pending move does
+   not churn the registration.
 
 On upgrade, the reconciler retires the generated standalone `nudger` on the
 system session only after the combined Runner is active. Runner leaves
@@ -113,13 +115,15 @@ self-contained default and none is required:
 | `SYSTEM_SESSION_ID` | `ses_system` |
 | `SYSTEM_SESSION_TITLE` | `System (DO NOT TOUCH)` |
 | `SYSTEM_SESSION_AGENT` | `build` |
-| `SYSTEM_SESSION_DIRECTORY` | `/srv` |
+| `SYSTEM_SESSION_DIRECTORY` | `/home/node/opencode-automations` |
 
 The title is converged through `PATCH /api/session/{id}`; the agent, model and
-directory use their dedicated endpoints. After upgrading from the old
-dispatcher identity, the old `ses_dispatcher` session may remain in the
-workspace: it is neither migrated nor deleted. The reconciler manages only the
-system session.
+directory use their dedicated endpoints. The automation directory is a
+dedicated location outside the workspace so project sessions can unload when
+idle while the automations stay loaded; it must already exist and be writable
+on the OpenCode server. After upgrading from the old dispatcher identity, the
+old `ses_dispatcher` session may remain in the workspace: it is neither
+migrated nor deleted. The reconciler manages only the system session.
 
 ### Poller work limits
 
@@ -342,14 +346,21 @@ socket locks to serialize passes and coordinate worktree operations. The
 kernel releases the locks when the holder exits; there is no stale-lock
 takeover.
 
-Every pass also converges the workspace project config,
-`<workspace>/opencode.jsonc` (`DISPATCH_WORKSPACE_ROOT`, default `/srv`). It
-sets `experimental.location_idle_timeout: false`: both automations execute
-their code actions in that location, and an idle unload closes the location's
+Every pass also converges the automation location project config,
+`<SYSTEM_SESSION_DIRECTORY>/opencode.jsonc` (default
+`/home/node/opencode-automations`). It sets
+`experimental.location_idle_timeout: false`: both automations execute their
+code actions in that location, and an idle unload closes the location's
 permission service, so a code action that overlaps the unload fails its next
-nested tool call with `Permission.DeclinedError`. A missing or differing file
-is replaced atomically, a current file is left untouched, and a write failure
-is reported to the system session without failing the pass.
+nested tool call with `Permission.DeclinedError`. The workspace project config
+is not touched, so sessions in workspace projects follow the normal idle
+timeout. A missing or differing config file is replaced atomically, a current
+file is left untouched, and a write failure is reported to the system session
+without failing the pass.
+
+On upgrade from a runner that pinned the workspace project config, remove the
+previously generated `<workspace>/opencode.jsonc` once the new Runner is
+active; otherwise workspace projects keep the disabled idle timeout.
 
 Before delivering to an existing inactive session, the runner switches the
 session to the current default model when its stored model differs. A session

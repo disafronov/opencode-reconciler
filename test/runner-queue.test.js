@@ -103,6 +103,7 @@ function sandbox() {
     // deployment (/srv/<host>/<owner>/<repo>).
     work: path.join(dir, "srv", "github.com", "acme", "demo"),
     workspace: path.join(dir, "srv"),
+    automationLocation: path.join(dir, "automations"),
     worktrees: path.join(dir, "worktrees"),
     ledger: path.join(dir, "state", "runner.json"),
     calls: path.join(dir, "calls.jsonl"),
@@ -110,7 +111,7 @@ function sandbox() {
     runnerLock: "runner-queue-" + path.basename(dir) + "-runner",
     worktreeLock: "runner-queue-" + path.basename(dir) + "-worktree"
   };
-  for (const sub of [box.state, box.bin, box.workspace, box.worktrees]) fs.mkdirSync(sub);
+  for (const sub of [box.state, box.bin, box.workspace, box.automationLocation, box.worktrees]) fs.mkdirSync(sub);
   // Real Git repository and linked worktrees; only the OpenCode API is mocked.
   fs.mkdirSync(box.work, { recursive: true });
   fs.writeFileSync(path.join(box.work, "README.md"), "demo\n");

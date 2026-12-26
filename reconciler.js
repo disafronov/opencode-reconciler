@@ -35,7 +35,10 @@ const SYSTEM_SESSION_TITLE = process.env.SYSTEM_SESSION_TITLE || "System (DO NOT
 // The pipeline is carried by the prompt, not by the agent, but the desired
 // state pins the agent so the session is predictable.
 const SYSTEM_SESSION_AGENT = process.env.SYSTEM_SESSION_AGENT || "build";
-const SYSTEM_SESSION_DIRECTORY = process.env.SYSTEM_SESSION_DIRECTORY || "/srv";
+// The dedicated automation location is outside the workspace: the workspace
+// project config lets project sessions unload when idle, while this location
+// stays loaded for the automations. It must exist on the OpenCode server.
+const SYSTEM_SESSION_DIRECTORY = process.env.SYSTEM_SESSION_DIRECTORY || "/home/node/opencode-automations";
 const DRY_RUN = process.argv.includes("--dry-run");
 // Parameters the payload templates require without a default: the reconciler
 // refuses to start without them, like the other services refuse to start
@@ -125,6 +128,8 @@ async function defaultModel() {
 // The system session is the anchor every poller automation sends to. It is
 // also the operations console: it receives errors and investigates them, so it
 // runs on the deployment default model - one model knob, resolved from config.
+// Returns the directory the session is currently in (a requested move may
+// still be waiting for its safe boundary), or undefined when it is unknown.
 async function ensureSession() {
   try {
     const res = await api("get", "/api/session/" + SYSTEM_SESSION_ID);
@@ -168,7 +173,7 @@ async function ensureSession() {
         ok = false;
       }
       if (ok) log("session ok: " + SYSTEM_SESSION_ID);
-      return;
+      return typeof currentDirectory === "string" ? currentDirectory : undefined;
     }
     log("session check for " + SYSTEM_SESSION_ID + " returned an unexpected response; leaving it alone");
     return;
@@ -187,6 +192,7 @@ async function ensureSession() {
   };
   if (SYSTEM_SESSION_AGENT) body.agent = SYSTEM_SESSION_AGENT;
   await api("post", "/api/session", body);
+  return SYSTEM_SESSION_DIRECTORY;
 }
 
 // Compare the parts of an action that define its behavior; the seed in
@@ -205,7 +211,7 @@ function payloadFiles() {
     .sort();
 }
 
-async function ensureAutomation(file) {
+async function ensureAutomation(file, sessionDirectory) {
   const desired = render(JSON.parse(fs.readFileSync(DISPATCH_DIR + "/" + file, "utf8")));
   desired.sessionID = SYSTEM_SESSION_ID;
   if (desired.name === "poller-github" && desired.action.type === "code") {
@@ -218,7 +224,7 @@ async function ensureAutomation(file) {
 
   const list = (await api("get", "/api/experimental/automation")) || {};
   const automations = list.data || [];
-  await convergeAutomation(file, desired, automations);
+  await convergeAutomation(file, desired, automations, sessionDirectory);
 
   // Only retire the generated legacy job after observing the combined Runner
   // active on our session. A rejected upgrade leaves recovery available.
@@ -237,7 +243,7 @@ async function ensureAutomation(file) {
   }
 }
 
-async function convergeAutomation(file, desired, automations) {
+async function convergeAutomation(file, desired, automations, sessionDirectory) {
   const same = automations.filter((entry) => entry.name === desired.name);
   if (same.length === 0) {
     log(file + ": automation missing; creating " + desired.name);
@@ -258,7 +264,14 @@ async function convergeAutomation(file, desired, automations) {
   }
 
   const sameTrigger = JSON.stringify(keep.trigger) === JSON.stringify(desired.trigger);
-  if (keep.sessionID !== SYSTEM_SESSION_ID || !actionMatches(keep.action, desired.action) || !sameTrigger) {
+  // Code and shell actions run in the automation directory recorded at
+  // creation, and OpenCode requires the anchor session to stay in the same
+  // project. Once the session move lands, an automation left in the old
+  // location is replaced; its live state is carried over below.
+  const directoryDiffers =
+    typeof sessionDirectory === "string" &&
+    (typeof keep.directory !== "string" || path.resolve(keep.directory) !== path.resolve(sessionDirectory));
+  if (keep.sessionID !== SYSTEM_SESSION_ID || directoryDiffers || !actionMatches(keep.action, desired.action) || !sameTrigger) {
     log(file + ": automation " + keep.id + " differs; replacing (state carried over as seed)");
     // The live state is the truth; a not-yet-run automation still carries its
     // bootstrap seed in args, and dropping it would re-wake handled items.
@@ -301,8 +314,8 @@ async function runOnce() {
     await ensureSession();
     return;
   }
-  await ensureSession();
-  for (const file of payloadFiles()) await ensureAutomation(file);
+  const sessionDirectory = await ensureSession();
+  for (const file of payloadFiles()) await ensureAutomation(file, sessionDirectory);
 }
 
 // The service is a loop by default. --dry-run, --rebuild-session and --once
