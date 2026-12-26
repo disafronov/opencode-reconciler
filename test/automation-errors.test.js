@@ -757,6 +757,19 @@ test("nudger counts only the commits that are on no remote as unpushed", () => {
   assert.equal(recovery.length, 1, "one undelivered change still contradicts the marker");
   assert.match(recovery[0].payload.text, /Unpushed commits: 1/);
 });
+test("nudger probes a missing upstream without emitting git diagnostics", () => {
+  const probes = [];
+  const git = (args) => {
+    if (args.includes("rev-parse") && args.includes("@{u}")) probes.push(args);
+    return nudgerGit({unpushed: 1})(args);
+  };
+  runNudger(nudgerWorktreeFiles(),
+    nudgerApi({}, {messages: MARKER_MESSAGES, session: NUDGER_WORKTREE}),
+    {}, git);
+  assert.equal(probes.length, 1, "the branch upstream is probed");
+  assert.ok(probes[0].includes("--verify"), "the probe is a verification");
+  assert.ok(probes[0].includes("--quiet"), "a missing upstream is not reported as a git error");
+});
 test("nudger records a contradicted marker against the recovery budget", () => {
   const files = nudgerWorktreeFiles();
   const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};

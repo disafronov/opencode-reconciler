@@ -1013,7 +1013,9 @@ function undeliveredCommits(git, count) {
   const upstreams = [];
   for (const name of ["@{u}", "origin/HEAD"]) {
     try {
-      const ref = git("rev-parse", "--abbrev-ref", name);
+      // A missing upstream is expected, not an error: verify it quietly so
+      // git does not print a diagnostic for every unpushed worktree.
+      const ref = git("rev-parse", "--abbrev-ref", "--verify", "--quiet", name);
       if (ref && !upstreams.includes(ref)) upstreams.push(ref);
     } catch (err) {
       // No such upstream: skip it.
