@@ -48,7 +48,7 @@ do not cause automatic deletion.
 | `reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
 | `dist/` | The assembled automation payloads (build artifact, not committed; `reconciler.js` is deployed as it is). |
 | `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
-| `dispatcher/` | Source of the queue dispatcher (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`), recovery templates and the mechanical block-watch template (`watcher.txt`). |
+| `dispatcher/` | Source of the queue dispatcher (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`), recovery templates and the mechanical block-watch template (`watcher.js`). |
 | `lib/` | Shared automation helpers (logging, API, ledger, queue protocol). |
 | `build-payload.js` | Assembles `dist/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |

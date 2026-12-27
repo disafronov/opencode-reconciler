@@ -54,6 +54,7 @@ const BLOCK_WATCH_PREFIX = "block-watch-";
 // returns the structured JSON result; the dispatcher renders this template
 // into a per-session automation and manages its lifecycle.
 const BLOCK_WATCH_CODE = /* DISPATCHER_TEXT:watcher */ null;
+const WAKE_PROMPT = /* DISPATCHER_TEXT:wake */ null;
 const BLOCK_WATCH_INTERVAL = "{{BLOCK_WATCH_INTERVAL:10 minutes}}";
 const BLOCK_WATCH_EXPIRES = "in 7 days";
 const BLOCK_WATCH_MCP_SERVER = "{{POLLER_GITHUB_MCP_SERVER:github}}";
@@ -624,8 +625,10 @@ function watcherCode(sessionID, record) {
   const code = BLOCK_WATCH_CODE
     .replace("__ITEMS__", JSON.stringify(items))
     .replace("__BLOCKED_AT__", String(Number.isFinite(record.blockedAtMs) ? record.blockedAtMs : Date.now()))
-    .replace("__MCP__", JSON.stringify(mcp));
-  if (code.includes("__ITEMS__") || code.includes("__BLOCKED_AT__") || code.includes("__MCP__")) {
+    .replace("__MCP__", JSON.stringify(mcp))
+    .replace("__WAKE_TEMPLATE__", JSON.stringify(WAKE_PROMPT));
+  if (code.includes("__ITEMS__") || code.includes("__BLOCKED_AT__") || code.includes("__MCP__") ||
+      code.includes("__WAKE_TEMPLATE__")) {
     throw new Error("block watcher template placeholders were not replaced");
   }
   return code;

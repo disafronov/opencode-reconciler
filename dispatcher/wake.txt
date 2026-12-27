@@ -1,0 +1,1 @@
+Blocked item(s) are now closed: {refs}. Re-read the task and its discussion, verify the blocker is resolved, and continue.

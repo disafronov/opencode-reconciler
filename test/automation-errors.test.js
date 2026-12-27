@@ -1128,11 +1128,18 @@ function blockWatchTemplate() {
   assert.ok(match, "the dispatcher embeds the block-watch template");
   return JSON.parse(match[1]);
 }
+function wakeTemplate() {
+  const rendered = render(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), { ...DISPATCHER_ENV });
+  const match = /const WAKE_PROMPT = ("(?:[^"\\]|\\.)*");/.exec(rendered);
+  assert.ok(match, "the dispatcher embeds the wake prompt template");
+  return JSON.parse(match[1]);
+}
 function watcherCode(items, blockedAt, mcp = "github") {
   return blockWatchTemplate()
     .replace("__ITEMS__", JSON.stringify(items))
     .replace("__BLOCKED_AT__", String(blockedAt))
-    .replace("__MCP__", JSON.stringify(mcp));
+    .replace("__MCP__", JSON.stringify(mcp))
+    .replace("__WAKE_TEMPLATE__", JSON.stringify(wakeTemplate()));
 }
 function runBlockWatch(code, tools) {
   const fn = new Function("tools", "state", "return (async () => {\n" + code + "\n})();");
@@ -1191,6 +1198,8 @@ test("the built watcher template rejects unreplaced placeholders", () => {
   assert.ok(raw.includes("__ITEMS__"));
   assert.ok(raw.includes("__BLOCKED_AT__"));
   assert.ok(raw.includes("__MCP__"));
+  assert.ok(raw.includes("__WAKE_TEMPLATE__"));
+  assert.match(wakeTemplate(), /\{refs\}/);
 });
 
 // ---------------------------------------------------------------------------
