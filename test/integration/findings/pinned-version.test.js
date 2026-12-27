@@ -110,7 +110,7 @@ test("a pending steer item is left to its own delivery instead of a rejected pat
   assert.equal((await inbox(server, session.id)).length, 1, "the steer item keeps waiting for its own delivery");
 });
 
-test("a deliberate user interrupt is preserved when no interrupt reason is retained", { timeout: 120000 }, async (t) => {
+test("an interrupted turn without a dispatcher result is nudged", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -132,12 +132,6 @@ test("a deliberate user interrupt is preserved when no interrupt reason is retai
   }, "the second execution to become active");
   const interrupted = await server.call("POST", "/api/session/" + session.id + "/interrupt");
   assert.deepEqual(interrupted.json, { interrupted: true });
-  // Known limitation: the Nudger's guard reads session.execution.interrupted
-  // with reason "user" from the durable session log, but the stock CLI server
-  // keeps no durable event rows (the Bus persistence option defaults to false
-  // and `opencode serve` never enables it), so the reason is never available.
-  // The settled record is the remaining signal: a deliberate stop settles the
-  // turn (idle newer than busy), while a crash or shutdown leaves it unsettled.
   await waitFor(async () => {
     const info = await sessionInfo(server, session.id);
     const active = (await server.call("GET", "/api/session/active")).json.data;
@@ -146,11 +140,15 @@ test("a deliberate user interrupt is preserved when no interrupt reason is retai
     return !active[session.id] && idle >= busy && info.outcome === "interrupted";
   }, "the interrupted execution to settle");
 
-  const before = mock.chatRequests().length;
+  // The dispatcher ignores the turn outcome: without a machine-readable
+  // result the inactive session is nudged again.
+  mock.script(() => ({ text: "still working" }));
+  const since = Date.now();
   runDispatcher(box, server);
-  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "a deliberate stop is not overridden");
-  assert.equal(readLedger(box), null, "a deliberate stop creates no recovery record");
-  assert.equal(mock.chatRequests().length, before, "no recovery prompt runs");
+  await drain(server, session.id, { since });
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
+  assert.equal(readLedger(box).sessions[session.id].status, "tracking");
+  assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 });
 
 test("a turn killed mid-execution is recovered after the restart", { timeout: 180000 }, async (t) => {
@@ -201,6 +199,6 @@ test("the durable session log speaks SSE and retains no execution events", { tim
   assert.equal(synced.aggregateID, session.id);
   assert.equal(typeof synced.seq, "number");
   // Pinned stock server: the event table is not retained, so only the
-  // watermark is replayed. This is why the interrupt guard cannot fire.
+  // watermark is replayed.
   assert.equal(frames.filter((frame) => String(frame.type).startsWith("session.execution.")).length, 0);
 });

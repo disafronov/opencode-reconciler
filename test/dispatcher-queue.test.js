@@ -673,8 +673,8 @@ test("dispatcher delivers to a verified existing legacy worktree", (t) => {
   assert.equal(workPosts(result).filter(p=>p.endpoint==="/api/session").length,0);
   assert.equal(prompt.payload.metadata.dispatch.key, entry.key);
   assert.equal(prompt.payload.metadata.dispatch.stamp, entry.stamp);
-  assert.ok(prompt.payload.text.includes("Never emit [DISPATCH:COMPLETED] or [DISPATCH:BLOCKED] on your own."));
-  assert.ok(prompt.payload.text.includes("Only emit either marker when explicitly asked to do so"));
+  assert.ok(prompt.payload.text.includes("Never return a dispatcher JSON result on your own."));
+  assert.ok(prompt.payload.text.includes("Return it only when explicitly asked to in a verification prompt"));
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
 });
 

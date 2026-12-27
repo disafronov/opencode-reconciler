@@ -45,15 +45,17 @@ const LEDGER = STATE_DIR + "/runner.json";
 const RECOVERY_LEDGER = STATE_DIR + "/nudger.json";
 const MAX_RECOVERY_RAW = "{{NUDGER_MAX_RECOVERY_PROMPTS:3}}";
 const MAX_ACTIONS = 3;
-const MARKER = "[DISPATCH:COMPLETED]";
-const BLOCKED_MARKER = "[DISPATCH:BLOCKED]";
 // The block-watch automation sends this sentinel back to its session; its
 // message is synthetic (automation-sourced), not a user message.
 const UNBLOCK_MARKER = "[DISPATCH:UNBLOCKED]";
 const BLOCK_WATCH_PREFIX = "block-watch-";
-// The mechanical watcher template embedded in the recovery prompt: the
-// blocked session creates it with its own tools.automation.create.
+// The mechanical watcher template owned by the dispatcher. The session only
+// returns the structured JSON result; the dispatcher renders this template
+// into a per-session automation and manages its lifecycle.
 const BLOCK_WATCH_CODE = /* DISPATCHER_TEXT:watcher */ null;
+const BLOCK_WATCH_INTERVAL = "{{BLOCK_WATCH_INTERVAL:10 minutes}}";
+const BLOCK_WATCH_EXPIRES = "in 7 days";
+const BLOCK_WATCH_MCP_SERVER = "{{POLLER_GITHUB_MCP_SERVER:github}}";
 const MAX_BLOCKERS = 16;
 const OWNED_SESSION_PATTERN = /^ses_[a-z0-9_]+_(issue|pr)_\d+_[0-9a-f]{8}$/;
 // The common execution contract heading; also identifies legacy assignments
@@ -204,7 +206,7 @@ function reporter(source, dryRun = false, fileSource = source) {
       const failure = reports.pending[key];
       const text = (source === "nudger" ? "dispatcher recovery" : source) + " automation failure: " + failure.operation + ": " + failure.message +
         (failure.context ? "\nContext: " + failure.context : "") +
-        "\nInvestigate the dispatch dispatcher and fix it or report it.";
+        "\nInvestigate the dispatcher and fix it or report it.";
       try {
         api("post", "/api/session/" + SYSTEM_SESSION + "/prompt", { text, resume: true });
       } catch (err) {
@@ -593,44 +595,142 @@ function cleanupStaleSessions(sessions, active, skip) {
   return removed;
 }
 
-// A block-watch automation is created by a blocked session itself. It wakes
-// the session once with a synthetic prompt, then stops. Delete the ones that
-// can no longer act for the current block: the session was removed or received
-// a new task (skip), the record is no longer blocked, the watcher finished, or
-// its dispatcher-owned anchor session no longer exists.
-function cleanupBlockWatchers(automations, skip, inventory) {
-  if (!Array.isArray(automations)) return;
-  const candidates = automations.filter((entry) =>
-    entry && typeof entry.id === "string" && entry.id &&
-    typeof entry.name === "string" && entry.name.indexOf(BLOCK_WATCH_PREFIX) === 0 &&
-    typeof entry.sessionID === "string" && OWNED_SESSION_PATTERN.test(entry.sessionID));
-  if (candidates.length === 0) return;
+// The dispatcher owns block-watch automations. A watcher is generated from a
+// validated blocked result and anchored to the blocked session; it runs the
+// mechanical template with the fixed MCP adapter and wake prompt, then stops.
+function watcherName(sessionID) {
+  return BLOCK_WATCH_PREFIX + sessionID;
+}
+
+function watcherCode(sessionID, record) {
+  if (!BLOCK_WATCH_CODE) throw new Error("block watcher template missing");
+  if (!Array.isArray(record.blockers) || record.blockers.length === 0) {
+    throw new Error("blocked record has no blockers");
+  }
+  const items = record.blockers.map((blocker) => {
+    const [owner, repo] = blocker.path.split("/");
+    return {
+      owner,
+      repo,
+      number: blocker.number,
+      display: blocker.mcp + ":" + blocker.path + "#" + blocker.type + "/" + blocker.number
+    };
+  });
+  const mcp = record.blockers[0].mcp;
+  if (!record.blockers.every((blocker) => blocker.mcp === mcp)) {
+    throw new Error("blocked record mixes MCP servers");
+  }
+  const code = BLOCK_WATCH_CODE
+    .replace("__ITEMS__", JSON.stringify(items))
+    .replace("__BLOCKED_AT__", String(Number.isFinite(record.blockedAtMs) ? record.blockedAtMs : Date.now()))
+    .replace("__MCP__", JSON.stringify(mcp));
+  if (code.includes("__ITEMS__") || code.includes("__BLOCKED_AT__") || code.includes("__MCP__")) {
+    throw new Error("block watcher template placeholders were not replaced");
+  }
+  return code;
+}
+
+function desiredWatcher(sessionID, record) {
+  return {
+    name: watcherName(sessionID),
+    sessionID,
+    trigger: { type: "every", every: BLOCK_WATCH_INTERVAL },
+    expires: BLOCK_WATCH_EXPIRES,
+    action: { type: "code", code: watcherCode(sessionID, record) }
+  };
+}
+
+function watcherMatches(entry, desired) {
+  return Boolean(entry && entry.name === desired.name && entry.sessionID === desired.sessionID &&
+    entry.status === "active" &&
+    entry.trigger && entry.trigger.type === "every" && entry.trigger.every === desired.trigger.every &&
+    entry.action && entry.action.type === "code" && entry.action.code === desired.action.code);
+}
+
+// Converge block-watch automations against the recovery ledger. Active
+// sessions are never touched: their watcher creation/cleanup is deferred until
+// they become inactive. Sessions in `skip` received new work or were removed,
+// so their watchers are deleted once the session is inactive.
+function reconcileBlockWatchers(active, skip, inventory) {
   let records;
   try {
-    const ledger = readLedger(RECOVERY_LEDGER);
-    records = ledger.sessions === undefined ? {} : ledger.sessions;
-    if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error("sessions is not an object");
+    records = loadRecoveryRecords().records;
   } catch (err) {
-    log("block watcher cleanup skipped: recovery ledger unreadable: " + sanitize(err && err.message ? err.message : err));
+    log("block watcher reconciliation skipped: " + sanitize(err && err.message ? err.message : err));
+    return;
+  }
+  let activeNow;
+  try {
+    activeNow = activeSessions();
+  } catch (err) {
+    reportFailure("reconcile block watcher", err, "active sessions");
+    return;
+  }
+  let automations;
+  try {
+    automations = data(api("get", "/api/experimental/automation"), "automations", true);
+  } catch (err) {
+    reportFailure("reconcile block watcher", err, "list automations");
     return;
   }
   const known = new Set();
   const canCheckInventory = Boolean(inventory && inventory.ok === true && Array.isArray(inventory.sessions));
-  if (canCheckInventory) {
-    for (const session of inventory.sessions) if (session && typeof session.id === "string") known.add(session.id);
-  }
+  if (canCheckInventory) for (const session of inventory.sessions) if (session && session.id) known.add(session.id);
+
+  const candidates = automations.filter((entry) =>
+    entry && typeof entry.id === "string" && entry.id &&
+    typeof entry.name === "string" && entry.name.indexOf(BLOCK_WATCH_PREFIX) === 0 &&
+    typeof entry.sessionID === "string" && OWNED_SESSION_PATTERN.test(entry.sessionID));
+  const bySession = new Map();
   for (const entry of candidates) {
-    const record = records[entry.sessionID];
-    const remove = skip.has(entry.sessionID) ||
-      entry.status === "done" ||
-      !record || record.status !== "blocked" ||
-      (canCheckInventory && !known.has(entry.sessionID));
-    if (!remove) continue;
+    if (!bySession.has(entry.sessionID)) bySession.set(entry.sessionID, []);
+    bySession.get(entry.sessionID).push(entry);
+  }
+
+  const desiredBySession = new Map();
+  for (const [sessionID, record] of Object.entries(records)) {
+    if (!OWNED_SESSION_PATTERN.test(sessionID)) continue;
+    if (activeNow[sessionID]) continue;
+    if (skip.has(sessionID)) continue;
+    if (canCheckInventory && !known.has(sessionID)) continue;
+    if (record && record.status === "blocked" && Array.isArray(record.blockers) && record.blockers.length > 0) {
+      try {
+        desiredBySession.set(sessionID, desiredWatcher(sessionID, record));
+      } catch (err) {
+        reportFailure("build block watcher", err, sessionID);
+      }
+    }
+  }
+
+  const sessionIDs = new Set([...bySession.keys(), ...desiredBySession.keys()]);
+  for (const sessionID of sessionIDs) {
+    if (activeNow[sessionID]) continue;
+    let existing = bySession.get(sessionID) || [];
+    if (skip.has(sessionID)) existing = existing;
+    const desired = desiredBySession.get(sessionID);
     try {
-      api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
-      log("deleted block watcher " + entry.id + " for " + entry.sessionID);
+      if (!desired) {
+        for (const entry of existing) {
+          api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
+          log("deleted block watcher " + entry.id + " for " + sessionID);
+        }
+        continue;
+      }
+      let kept = false;
+      for (const entry of existing) {
+        if (!kept && watcherMatches(entry, desired)) {
+          kept = true;
+          continue;
+        }
+        api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
+        log("deleted block watcher " + entry.id + " for " + sessionID);
+      }
+      if (!kept) {
+        api("post", "/api/experimental/automation", desired);
+        log("created block watcher " + desired.name + " for " + sessionID);
+      }
     } catch (err) {
-      reportFailure("delete block watcher", err, entry.name);
+      reportFailure("reconcile block watcher", err, sessionID);
     }
   }
 }
@@ -923,14 +1023,33 @@ function convergeModel(sessionID, session, model) {
   return true;
 }
 
-function deliver(sessionID, entry, policy) {
+function deliver(sessionID, entry, policy, automations) {
   if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) return false;
+  deleteSessionBlockWatchers(automations, sessionID);
   api("post", "/api/session/" + sessionID + "/prompt", {
     text: taskPrompt(entry, policy),
     metadata: { dispatch: { key: entry.key, stamp: entry.stamp } },
     resume: true
   });
   return true;
+}
+
+// Delete any block-watch automations anchored to a session before new work is
+// delivered. The session is inactive at this point; an old watcher must not
+// wake it while it works on the new assignment.
+function deleteSessionBlockWatchers(automations, sessionID) {
+  if (!Array.isArray(automations)) return;
+  for (const entry of automations) {
+    if (!entry || typeof entry.id !== "string" || !entry.id ||
+        typeof entry.name !== "string" || entry.name.indexOf(BLOCK_WATCH_PREFIX) !== 0 ||
+        entry.sessionID !== sessionID) continue;
+    try {
+      api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
+      log("deleted block watcher " + entry.id + " for " + sessionID);
+    } catch (err) {
+      reportFailure("delete block watcher", err, entry.name);
+    }
+  }
 }
 
 function data(response, description, array) {
@@ -967,11 +1086,6 @@ function owned(session) {
   // Dispatcher's deterministic ID includes service, repository, kind, number and digest.
   return session.id !== SYSTEM_SESSION && !session.parentID && !session.fork &&
     !session.time?.archived && OWNED_SESSION_PATTERN.test(session.id);
-}
-
-// A blocker reference declared in a blocked-by line.
-function validBlockerRef(ref) {
-  return typeof ref === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/.test(ref);
 }
 
 // A block-watch automation wakes its session with a synthetic message whose
@@ -1014,147 +1128,122 @@ function isPendingTask(item) {
   return dispatchedMessage(payload.metadata) || hasExecutionContract(payload.text);
 }
 
-// The accepted terminal reply of a settled assignment: "completed" or
-// "blocked". A final reply must contain only the exact marker, not tool output
-// or other text. A blocked reply may continue on following lines with one
-// blocked-by line per GitHub item the session is waiting for.
-function parseBlockedMarker(text) {
-  const lines = text.split(/\r?\n/);
-  if (lines[0].trim() !== BLOCKED_MARKER) return null;
-  const blockers = [];
-  for (let index = 1; index < lines.length; index += 1) {
-    const line = lines[index].trim();
-    if (!line) continue;
-    const match = /^blocked-by:\s*(\S+)$/.exec(line);
-    if (!match || !validBlockerRef(match[1])) return null;
-    if (!blockers.includes(match[1])) blockers.push(match[1]);
-  }
-  if (blockers.length > MAX_BLOCKERS) return null;
-  return blockers;
+// Legacy blocker references from before the structured dispatcher result.
+// They are accepted only when migrating an existing recovery ledger.
+function validLegacyBlockerRef(ref) {
+  return typeof ref === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/.test(ref);
 }
 
-function finalMarker(messages, task) {
-  const idle = messages.find(m => m.type === "idle");
-  const assistant = messages.find(m => m.type === "assistant");
-  if (!idle || !assistant || idle.outcome !== "succeeded" ||
-      messages.indexOf(idle) >= messages.indexOf(assistant) ||
-      messages.indexOf(assistant) >= messages.indexOf(task) ||
-      messages.slice(0, messages.indexOf(assistant)).some(m => m.type === "user") ||
-      !assistant.time?.completed || assistant.error || !Array.isArray(assistant.content)) return null;
-  if (assistant.content.some(p => p.type === "tool")) return null;
-  const parts = assistant.content.filter(p => p.type === "text");
-  const text = parts.map(p => p.text || "").join("").trim();
-  if (text === MARKER) return { marker: "completed" };
-  const blockers = parseBlockedMarker(text);
-  if (blockers) return { marker: "blocked", blockers };
-  return null;
+// A machine blocker from the `dispatcher.blocked` JSON list.
+function validBlocker(item) {
+  return Boolean(item && typeof item === "object" && !Array.isArray(item) &&
+    typeof item.mcp === "string" && /^[A-Za-z0-9_.-]+$/.test(item.mcp) &&
+    typeof item.path === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(item.path) &&
+    typeof item.type === "string" && item.type.length > 0 && item.type.length <= 128 && !/[\s\u0000-\u001f]/.test(item.type) &&
+    Number.isSafeInteger(item.number) && item.number > 0);
+}
+
+// Parse the only machine-readable result the dispatcher accepts. The root is
+// `{ "dispatcher": { "status": "completed" } }` or
+// `{ "dispatcher": { "status": "blocked", "blocked": [
+//   { "mcp": ..., "path": ..., "type": ..., "number": ... } ] } }`.
+function parseDispatcherResult(text) {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (err) {
+    return { error: "the final reply is not valid JSON" };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { error: "the dispatcher result must be a JSON object" };
+  }
+  const keys = Object.keys(parsed);
+  if (keys.length !== 1 || keys[0] !== "dispatcher") {
+    return { error: "the root object must contain only the dispatcher key" };
+  }
+  const body = parsed.dispatcher;
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { error: "dispatcher must be a JSON object" };
+  }
+  if (body.status === "completed") {
+    if (Object.prototype.hasOwnProperty.call(body, "blocked")) {
+      return { error: "a completed result must not include the blocked field" };
+    }
+    return { result: { status: "completed" } };
+  }
+  if (body.status !== "blocked") {
+    return { error: "dispatcher.status must be \"completed\" or \"blocked\"" };
+  }
+  if (!Array.isArray(body.blocked) || body.blocked.length === 0) {
+    return { error: "a blocked result requires a non-empty blocked list" };
+  }
+  if (body.blocked.length > MAX_BLOCKERS) {
+    return { error: "the blocked list exceeds " + MAX_BLOCKERS + " items" };
+  }
+  const blockers = [];
+  const seen = new Set();
+  for (let index = 0; index < body.blocked.length; index += 1) {
+    const raw = body.blocked[index];
+    const fail = (message) => ({ error: "blocked[" + index + "]." + message });
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "blocked[" + index + "] must be an object" };
+    for (const field of ["mcp", "path", "type", "number"]) {
+      if (!Object.prototype.hasOwnProperty.call(raw, field)) return fail(field + " is required");
+    }
+    if (!validBlocker(raw)) {
+      if (typeof raw.mcp !== "string" || !/^[A-Za-z0-9_.-]+$/.test(raw.mcp)) return fail("mcp must be an MCP server name");
+      if (raw.mcp !== BLOCK_WATCH_MCP_SERVER) return fail("mcp is not a configured MCP server (" + BLOCK_WATCH_MCP_SERVER + ")");
+      if (typeof raw.path !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw.path)) return fail("path must be owner/repo");
+      if (typeof raw.type !== "string" || raw.type.length === 0 || raw.type.length > 128 || /[\s\u0000-\u001f]/.test(raw.type)) return fail("type must be a non-empty token");
+      if (!Number.isSafeInteger(raw.number) || raw.number < 1) return fail("number must be a positive integer");
+    }
+    if (raw.mcp !== BLOCK_WATCH_MCP_SERVER) return fail("mcp is not a configured MCP server (" + BLOCK_WATCH_MCP_SERVER + ")");
+    const key = [raw.mcp, raw.path, raw.type, raw.number].join("|");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    blockers.push({ mcp: raw.mcp, path: raw.path, type: raw.type, number: raw.number });
+  }
+  return { result: { status: "blocked", blockers } };
+}
+
+// The newest assistant reply must carry the dispatcher JSON result. No other
+// completion or block marker is accepted, and no evidence beyond the structured
+// result is verified by the dispatcher.
+function finalResult(messages, task, wake) {
+  const assistantIndex = messages.findIndex((m) => m && m.type === "assistant");
+  const taskIndex = messages.indexOf(task);
+  if (assistantIndex === -1 || assistantIndex >= taskIndex) {
+    return { error: "no assistant reply for this assignment" };
+  }
+  if (messages.slice(0, assistantIndex).some((m) => m.type === "user")) {
+    return { error: "no assistant reply after the latest prompt" };
+  }
+  if (wake && assistantIndex > messages.indexOf(wake)) {
+    return { error: "no assistant reply after the unblock prompt" };
+  }
+  const assistant = messages[assistantIndex];
+  if (!Array.isArray(assistant.content)) return { error: "the assistant reply has no content" };
+  if (assistant.content.some((part) => part && part.type === "tool")) {
+    return { error: "the final assistant reply contains tool output" };
+  }
+  const text = assistant.content
+    .filter((part) => part && part.type === "text")
+    .map((part) => part.text || "")
+    .join("")
+    .trim();
+  if (!text) return { error: "the final assistant reply is empty" };
+  const parsed = parseDispatcherResult(text);
+  if (parsed.error) return { error: parsed.error, assistantId: assistant.id };
+  return {
+    result: parsed.result,
+    assistantId: assistant.id,
+    completedAt: Number.isFinite(assistant.time?.completed) ? assistant.time.completed : Date.now()
+  };
 }
 
 // The text of an assistant message, independent of tool parts.
 function assistantText(assistant) {
   if (!assistant || !Array.isArray(assistant.content)) return "";
   return assistant.content.filter(p => p.type === "text").map(p => p.text || "").join("").trim();
-}
-
-// Canonical form of a path that may no longer exist: resolve the symlinks of
-// the deepest existing ancestor and re-append the missing tail. A vanished
-// worktree must stay attributable to its root instead of looking unmanaged.
-function canonicalPath(directory) {
-  let ancestor = path.resolve(directory);
-  const tail = [];
-  while (!fs.existsSync(ancestor)) {
-    const parent = path.dirname(ancestor);
-    if (parent === ancestor) break;
-    tail.unshift(path.basename(ancestor));
-    ancestor = parent;
-  }
-  try {
-    return path.join(fs.realpathSync(ancestor), ...tail);
-  } catch (err) {
-    return path.resolve(directory);
-  }
-}
-
-// A dispatcher-owned session runs in one of the dispatcher's worktree roots. Only
-// such a checkout carries work the dispatcher is responsible for; a legacy shared
-// checkout (or a directory that escaped its root) is not inspected. The path
-// is attributed even when it cannot be resolved: a missing worktree belongs to
-// its root, and its unreadable state is decided by the caller.
-function managedWorktree(directory) {
-  if (typeof directory !== "string" || !directory) return null;
-  const canonical = canonicalPath(directory);
-  const managed = WORKTREE_ROOTS.some(root => strictlyInside(canonicalPath(root), canonical));
-  return managed ? canonical : null;
-}
-
-// A commit can be delivered even when no remote ref reaches it: a rebase or
-// cherry-pick merge rewrites the ids while the change lands upstream. Count
-// only commits that are neither reachable nor patch-equivalent to a remote
-// commit, comparing against the branch upstream and the remote default branch.
-// An unusable upstream proves nothing and keeps the plain count.
-function undeliveredCommits(git, count) {
-  if (count === 0) return 0;
-  const upstreams = [];
-  for (const name of ["@{u}", "origin/HEAD"]) {
-    try {
-      // A missing upstream is expected, not an error: verify it quietly so
-      // git does not print a diagnostic for every unpushed worktree.
-      const ref = git("rev-parse", "--abbrev-ref", "--verify", "--quiet", name);
-      if (ref && !upstreams.includes(ref)) upstreams.push(ref);
-    } catch (err) {
-      // No such upstream: skip it.
-    }
-  }
-  let undelivered = count;
-  for (const upstream of upstreams) {
-    try {
-      const remaining = git("cherry", upstream, "HEAD").split("\n")
-        .filter(line => line.startsWith("+")).length;
-      if (remaining < undelivered) undelivered = remaining;
-    } catch (err) {
-      // An unusable upstream proves nothing.
-    }
-  }
-  return undelivered;
-}
-
-// Git evidence behind a completion marker. `state` is one of:
-//   "delivered"   - every commit of HEAD is reachable from a known remote ref;
-//   "undelivered" - at least one commit is reachable from no remote ref;
-//   "unknown"     - the managed worktree could not be read.
-// null means the session has no dispatcher-managed worktree (for example a legacy
-// shared checkout): the marker decision is then message-shape only, as before.
-//
-// `rev-list --count HEAD --not --remotes` is a contradiction check against the
-// local remote-tracking refs, not proof of delivery: a positive count proves
-// the commits are on no known remote ref, but zero does not prove the work
-// reached the intended branch (a push of the same commit to any other branch
-// also yields zero, and stale refs hide a real push), and no pull request is
-// verified here.
-function worktreeEvidence(directory) {
-  const worktree = managedWorktree(directory);
-  if (!worktree) return null;
-  const git = (...args) => execFileSync("git", ["-C", worktree, ...args], { encoding: "utf8" }).trim();
-  const evidence = { directory: worktree, state: "unknown", branch: "unknown", unpushed: null, dirty: null, reason: null };
-  try {
-    if (git("rev-parse", "--is-inside-work-tree") !== "true") {
-      evidence.reason = "not a git work tree";
-      return evidence;
-    }
-    evidence.branch = git("rev-parse", "--abbrev-ref", "HEAD") || "unknown";
-    evidence.dirty = git("status", "--porcelain").split("\n").filter(Boolean);
-    const count = git("rev-list", "--count", "HEAD", "--not", "--remotes");
-    // A malformed count is unknown, never a verified zero.
-    if (!/^\d+$/.test(count)) {
-      evidence.reason = "unexpected unpushed commit count " + JSON.stringify(count);
-      return evidence;
-    }
-    evidence.unpushed = undeliveredCommits(git, Number(count));
-    evidence.state = evidence.unpushed > 0 ? "undelivered" : "delivered";
-  } catch (err) {
-    evidence.reason = sanitize(err && err.message ? err.message : err);
-  }
-  return evidence;
 }
 
 // Replace {name} placeholders of a dispatcher text template. Unknown placeholders
@@ -1164,66 +1253,56 @@ function fillPlaceholders(template, values) {
     Object.prototype.hasOwnProperty.call(values, key) ? values[key] : match);
 }
 
-// The facts a recovery prompt names: what the session claimed, what the
-// worktree actually contains and whether the assignment asked for a pull
-// request. New facts persuade better than another blind review request.
-// markerState is null for an ordinary recovery, or the evidence state
-// ("undelivered", "unknown") that withheld acceptance of an emitted marker.
-function recoveryEvidence(session, messages, task, markerState, evidence) {
+// The facts a recovery prompt names: the last reply and why the previous
+// attempt was not a valid dispatcher result.
+function recoveryEvidence(session, messages, task, resultError) {
   const reply = assistantText(messages.find(m => m.type === "assistant"));
-  const markerPresent = reply.indexOf(MARKER) !== -1 || reply.indexOf(BLOCKED_MARKER) !== -1;
-  const marker = markerState === "undelivered"
-    ? "emitted exactly, but the worktree contradicts it"
-    : markerState === "unknown"
-      ? "emitted exactly, but the worktree state could not be verified"
-      : !markerPresent
-        ? "not emitted"
-        : "present in the final reply but not accepted (it must stand alone, with no tool output)";
   const lines = [
     "- Execution outcome: " + (session.outcome || "unknown"),
-    "- Completion marker: " + marker,
     "- Current time: " + new Date().toISOString(),
-    "- Last assistant reply: " + (reply ? sanitize(reply).slice(0, 300) : "none")
+    "- Last assistant reply: " + (reply ? sanitize(reply).slice(0, 600) : "none")
   ];
-  if (!evidence) {
-    lines.push("- Worktree: no dispatcher-managed git worktree to inspect");
-  } else if (evidence.state === "unknown") {
-    lines.push("- Worktree " + evidence.directory + (evidence.branch === "unknown" ? "" : " on branch " + evidence.branch) +
-      ": git state unreadable (" + evidence.reason + ")");
-  } else {
-    lines.push("- Worktree " + evidence.directory + " on branch " + evidence.branch);
-    lines.push("- Unpushed commits: " + evidence.unpushed);
-    lines.push("- Dirty files: " + (evidence.dirty.length
-      ? evidence.dirty.slice(0, 20).join(", ") + (evidence.dirty.length > 20 ? " (+" + (evidence.dirty.length - 20) + " more)" : "")
-      : "none"));
-  }
+  if (resultError) lines.push("- Result validation error: " + sanitize(resultError));
   if (task && typeof task.text === "string" && task.text) {
     lines.push("- Assignment mentions a pull request: " + (/pull request/i.test(task.text) ? "yes" : "no"));
   }
   return lines.join("\n");
 }
 
-function lastExecution(id) {
-  // The CLI streams the durable log as SSE, not JSON. Read a finite snapshot.
-  const raw = cliCommand(["--server", SERVER, "api", "get",
-    "/api/experimental/session/" + id + "/log?follow=false"], {
-    encoding: "utf8", timeout: 30000, maxBuffer: 32 * 1024 * 1024
-  });
-  let last;
-  let synced = false;
-  for (const frame of raw.split(/\r?\n\r?\n/)) {
-    const lines = frame.split(/\r?\n/).filter(line => line.startsWith("data:"));
-    if (!lines.length) continue;
-    const event = JSON.parse(lines.map(line => line.slice(5).trimStart()).join("\n"));
-    if (event.type === "log.synced") synced = true;
-    if (typeof event.type === "string" && event.type.startsWith("session.execution.")) last = event;
-  }
-  if (!synced) throw new Error("incomplete execution log");
-  return last;
-}
-
 function promptID(sessionID, taskID, attempt) {
   return "msg_" + crypto.createHash("sha256").update([sessionID, taskID, attempt].join("|")).digest("hex").slice(0, 26);
+}
+
+function loadRecoveryRecords() {
+  const ledger = readLedger(RECOVERY_LEDGER);
+  const records = ledger.sessions === undefined ? {} : ledger.sessions;
+  if (!records || typeof records !== "object" || Array.isArray(records)) {
+    throw new Error("ledger corrupt: sessions");
+  }
+  let migrated = false;
+  for (const record of Object.values(records)) {
+    if (!record || typeof record.taskId !== "string" || !Number.isSafeInteger(record.recoveryPrompts) ||
+        record.recoveryPrompts < 0 || !["tracking", "blocked", "completed", "exhausted"].includes(record.status) ||
+        (record.lastWake !== undefined && (typeof record.lastWake !== "string" || !record.lastWake)) ||
+        (record.resultMessageId !== undefined && (typeof record.resultMessageId !== "string" || !record.resultMessageId)) ||
+        (record.blockedAtMs !== undefined && (typeof record.blockedAtMs !== "number" || !Number.isFinite(record.blockedAtMs)))) {
+      throw new Error("ledger corrupt: recovery record");
+    }
+    if (record.blockers === undefined) continue;
+    if (Array.isArray(record.blockers) && record.blockers.every(validBlocker)) continue;
+    if (Array.isArray(record.blockers) && record.blockers.every(validLegacyBlockerRef)) {
+      // Old blocked-by marker references cannot be watched by the new
+      // dispatcher; drop them and nudge the assignment again.
+      delete record.blockers;
+      delete record.blockedAtMs;
+      delete record.resultMessageId;
+      if (record.status === "blocked") record.status = "tracking";
+      migrated = true;
+      continue;
+    }
+    throw new Error("ledger corrupt: recovery blockers");
+  }
+  return { records, migrated };
 }
 
 function recoverSessions(sessions, active, skip) {
@@ -1231,18 +1310,10 @@ function recoverSessions(sessions, active, skip) {
     throw new Error("invalid NUDGER_MAX_RECOVERY_PROMPTS: expected a nonnegative integer");
   }
   const max = Number(MAX_RECOVERY_RAW);
-  const ledger = readLedger(RECOVERY_LEDGER);
-  const records = ledger.sessions === undefined ? {} : ledger.sessions;
-  if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error("ledger corrupt: sessions");
-  for (const record of Object.values(records)) {
-    if (!record || typeof record.taskId !== "string" || !Number.isSafeInteger(record.recoveryPrompts) ||
-        record.recoveryPrompts < 0 || !["tracking", "blocked", "exhausted"].includes(record.status) ||
-        (record.blockers !== undefined && (!Array.isArray(record.blockers) || !record.blockers.every(validBlockerRef))) ||
-        (record.lastWake !== undefined && (typeof record.lastWake !== "string" || !record.lastWake))) {
-      throw new Error("ledger corrupt: recovery record");
-    }
-  }
+  const loaded = loadRecoveryRecords();
+  const records = loaded.records;
   const save = () => { if (!DRY) writeLedgerAtomic(RECOVERY_LEDGER, { sessions: records }); };
+  if (loaded.migrated) save();
   let actions = 0;
 
   for (const session of sessions) {
@@ -1250,9 +1321,7 @@ function recoverSessions(sessions, active, skip) {
     if (!session || typeof session.id !== "string") throw new Error("invalid session inventory");
     if (skip.has(session.id) || !owned(session) || Object.prototype.hasOwnProperty.call(active, session.id)) continue;
     // A session can outlive its checkout. Reading it still works, but a prompt
-    // is rejected (404) and retrying every pass only repeats the failure: there
-    // is nothing to inspect or resume. Retention removes the session, and a new
-    // assignment resets its record.
+    // is rejected (404) and retrying every pass only repeats the failure.
     const directory = session.location && session.location.directory;
     if (typeof directory !== "string" || !fs.existsSync(directory)) {
       log("session " + session.id + " checkout missing; skipping recovery");
@@ -1260,17 +1329,12 @@ function recoverSessions(sessions, active, skip) {
     }
     const endpoint = "/api/session/" + session.id;
     try {
-      // Read fresh state immediately before considering a mutation.
       const current = data(api("get", endpoint), "session", false);
       if (!owned(current) || current.revert) continue;
+      if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
       const inbox = data(api("get", endpoint + "/inbox"), "inbox", true);
-      // Newest first, stopping at the newest task: the completion check, the
-      // idle marker and the pending-prompt reconciliation never look older.
       const messages = pages(endpoint + "/message?limit=100&order=desc", isTask);
       const task = messages.find(isTask);
-      // A block-watch automation sends a synthetic prompt into the session
-      // when its watched items close. Only a message newer than the task can
-      // lift the current block.
       const taskIndex = task ? messages.indexOf(task) : messages.length;
       const wake = messages.slice(0, taskIndex).find(isUnblockWake) || null;
       // A newer non-recovery user message is direct human conversation, not a
@@ -1289,18 +1353,8 @@ function recoverSessions(sessions, active, skip) {
         taskId, recoveryPrompts: 0, status: "tracking", nativeWake: null
       };
       records[session.id] = record;
-      if (record.status === "blocked") {
-        // One consumed wake per blocked state: a session that blocks again on
-        // the same synthetic prompt stays blocked instead of looping.
-        if (!wake || wake.id === record.lastWake) continue;
-        record.status = "tracking";
-        record.lastWake = wake.id;
-        delete record.blockers;
-        save();
-        log("block-watch reported the blocker closed; resuming " + session.id);
-      }
+      if (record.status === "completed") continue;
       if (record.status === "exhausted") {
-        // Persisted exhaustion is terminal for this assignment, even if the limit changes.
         if (!DRY) {
           const message = EXHAUSTED.replace(/\{(\w+)\}/g, (_, key) =>
             ({ session: session.id, task: taskId, attempts: record.recoveryPrompts, outcome: record.lastOutcome || "unknown" })[key]);
@@ -1308,102 +1362,91 @@ function recoverSessions(sessions, active, skip) {
         }
         continue;
       }
-      const busy = current.time?.busy || 0;
-      const idle = current.time?.idle || 0;
-      const settled = idle > 0 && idle >= busy;
-      // The fresh read is authoritative, but the validated inventory entry is
-      // the same session: an omitted location must not downgrade a managed
-      // worktree to an unmanaged checkout.
-      const directory = (current.location && current.location.directory) ||
-        (session.location && session.location.directory);
-      // Read the git evidence at most once: the marker decision and the prompt
-      // share the same facts.
-      let evidence;
-      const readEvidence = () => evidence === undefined ? (evidence = worktreeEvidence(directory)) : evidence;
-      // A marker is a self-report. Completion claims delivery, so it is
-      // accepted only when the worktree proves no undelivered work. Dirty
-      // files are weaker evidence (scratch notes, generated output) and only
-      // annotate the prompt, never block. An unreadable managed worktree is
-      // not verified absence either: it shares the recovery budget, which
-      // bounds the loop. A blocked result claims nothing and ends recovery
-      // until a block watcher or a new assignment wakes the session.
-      let markerState = null;
-      const terminal = !inbox.length && settled && current.outcome === "succeeded" && task
-        ? finalMarker(messages, task) : null;
-      if (terminal && terminal.marker === "blocked") {
-        record.status = "blocked";
-        record.blockers = terminal.blockers;
-        delete record.pendingPrompt;
-        save();
-        log("session reported blocked: " + session.id);
-        continue;
-      }
-      if (terminal && terminal.marker === "completed") {
-        const read = readEvidence();
-        if (!read || read.state === "delivered") continue;
-        markerState = read.state;
-        log(markerState === "undelivered"
-          ? "marker contradicted by " + read.unpushed + " unpushed commit(s): " + session.id
-          : "marker unverifiable (" + read.reason + "): " + session.id);
-      }
-      const latestIdle = messages.find(m => m.type === "idle");
-      if (!settled || current.outcome === "interrupted") {
-        const event = lastExecution(session.id);
-        // Do not override deliberate user stops or a superseding execution.
-        if (event?.type === "session.execution.interrupted" &&
-            ["user", "superseded"].includes(event.data?.reason)) continue;
-        // Without durable execution events (the stock server) the reason is
-        // never available. A settled interrupted turn is still a deliberate
-        // stop: the interrupt endpoint settles it, while a crash or shutdown
-        // leaves the execution unsettled (busy watermark newer than idle).
-        if (!event && settled && current.outcome === "interrupted") continue;
-      }
-      const retryAfter = latestIdle?.error?.retryAfterMs;
-      if (Number.isFinite(retryAfter) && Date.now() < idle + retryAfter) continue;
       if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
-      const fresh = data(api("get", endpoint), "session", false);
-      if (!owned(fresh) || fresh.revert || fresh.time?.busy !== current.time?.busy ||
-          fresh.time?.idle !== current.time?.idle || fresh.time?.updated !== current.time?.updated ||
-          fresh.outcome !== current.outcome) continue;
-      if (DRY) { log("would investigate " + session.id); continue; }
-      // Reconcile an accepted prompt before any subsequent recovery decision.
+      const retryAfter = messages.find(m => m.type === "idle")?.error?.retryAfterMs;
+      const idle = current.time?.idle || 0;
+      if (Number.isFinite(retryAfter) && Date.now() < idle + retryAfter) continue;
+
       if (record.pendingPrompt && (messages.some(m => m.id === record.pendingPrompt) ||
           inbox.some(m => m.id === record.pendingPrompt))) {
         record.recoveryPrompts++;
         delete record.pendingPrompt;
         save();
       }
-      // Native HTTP recovery: steering an existing pending item wakes execution without adding a prompt.
-      // There is no standalone resume endpoint in OpenCode 2.6.x.
-      if (inbox.length && record.nativeWake !== inbox[0].id) {
+
+      if (inbox.length) {
         const head = inbox[0];
-        if (head.delivery === "steer") {
-          // A same-delivery PATCH is rejected with 409 and wakes nothing: the
-          // item already steers and is delivered with the next execution.
-          // Remember it so a later pass reports it as stuck instead of
-          // retrying a rejected mutation.
+        if (record.nativeWake !== head.id) {
+          if (head.delivery === "steer") {
+            record.nativeWake = head.id;
+            save();
+            continue;
+          }
+          actions++;
+          try {
+            api("patch", endpoint + "/inbox/" + encodeURIComponent(head.id), { delivery: "steer" });
+          } catch (err) {
+            if (!/409|Conflict/.test(String(err && err.message ? err.message : err))) throw err;
+          }
           record.nativeWake = head.id;
           save();
           continue;
         }
-        actions++;
-        try {
-          api("patch", endpoint + "/inbox/" + encodeURIComponent(head.id), { delivery: "steer" });
-        } catch (err) {
-          // 409: the item cannot change to steer. The wake did not happen; the
-          // stuck-inbox report of a later pass covers it.
-          if (!/409|Conflict/.test(String(err && err.message ? err.message : err))) throw err;
-        }
-        record.nativeWake = head.id;
-        save();
-        continue;
-      }
-      if (inbox.length) {
-        // Do not enqueue a second prompt while the previous one is undelivered.
-        recoveryReports.reportFailure("stuck inbox " + session.id + " " + inbox[0].id,
+        recoveryReports.reportFailure("stuck inbox " + session.id + " " + head.id,
           "Pending input did not drain after native wake", session.title);
         continue;
       }
+
+      if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
+      const fresh = data(api("get", endpoint), "session", false);
+      if (!owned(fresh) || fresh.revert || fresh.time?.busy !== current.time?.busy ||
+          fresh.time?.idle !== current.time?.idle || fresh.time?.updated !== current.time?.updated ||
+          fresh.outcome !== current.outcome) continue;
+      if (DRY) { log("would investigate " + session.id); continue; }
+
+      let resultError = null;
+      if (task) {
+        const outcome = finalResult(messages, task, wake);
+        if (outcome.result) {
+          const latestAssistant = messages.find(m => m.type === "assistant");
+          const wakeNewer = Boolean(wake && latestAssistant && messages.indexOf(wake) < messages.indexOf(latestAssistant));
+          if (record.status === "blocked" && outcome.result.status === "blocked" &&
+              record.resultMessageId === outcome.assistantId && !wakeNewer) {
+            continue;
+          }
+          if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
+          if (outcome.result.status === "completed") {
+            record.status = "completed";
+            record.resultMessageId = outcome.assistantId;
+            delete record.pendingPrompt;
+            delete record.blockers;
+            delete record.blockedAtMs;
+            delete record.resultError;
+            save();
+            log("session reported completed: " + session.id);
+            continue;
+          }
+          record.status = "blocked";
+          record.blockers = outcome.result.blockers;
+          record.blockedAtMs = outcome.completedAt;
+          record.resultMessageId = outcome.assistantId;
+          delete record.pendingPrompt;
+          delete record.resultError;
+          save();
+          log("session reported blocked: " + session.id);
+          continue;
+        }
+        const latestAssistant = messages.find(m => m.type === "assistant");
+        const wakeNewer = Boolean(wake && latestAssistant && messages.indexOf(wake) < messages.indexOf(latestAssistant));
+        if (record.status === "blocked" && latestAssistant && latestAssistant.id === record.resultMessageId &&
+            !wakeNewer) {
+          continue;
+        }
+        resultError = outcome.error || "invalid dispatcher result";
+      } else {
+        resultError = "no assignment task message";
+      }
+
       if (record.recoveryPrompts >= max && !record.pendingPrompt) {
         record.status = "exhausted";
         record.lastOutcome = current.outcome || "unfinished";
@@ -1415,13 +1458,13 @@ function recoverSessions(sessions, active, skip) {
       }
       const id = record.pendingPrompt || promptID(session.id, taskId, record.recoveryPrompts + 1);
       record.pendingPrompt = id;
+      record.resultError = sanitize(resultError);
       save();
       actions++;
       const accepted = data(api("post", endpoint + "/prompt", {
         id,
         text: fillPlaceholders(NUDGE, {
-          evidence: recoveryEvidence(current, messages, task, markerState, readEvidence()),
-          watch_code: BLOCK_WATCH_CODE.trimEnd()
+          evidence: recoveryEvidence(current, messages, task, resultError)
         }),
         metadata: { nudgerRecovery: true, taskId }, resume: true
       }), "recovery prompt", false);
@@ -1478,7 +1521,7 @@ function pass() {
       recoveryReports.flushFailures();
     }
   }
-  cleanupBlockWatchers(list, skip, inventory);
+  reconcileBlockWatchers(active, skip, inventory);
   // The machine protocol is published last, after the delivery ledger is
   // durable: a lost acknowledgement only delays a prune, while the next pass
   // publishes the same entries again from the ledger. console.log is the
@@ -1580,7 +1623,7 @@ function dispatch(list, active, skip) {
           if (moveToWorktree(sessionID, repo, entry, existing.location?.directory) === null) continue;
         }
         convergeModel(sessionID, existing, model);
-        if (!deliver(sessionID, entry, policy)) continue;
+        if (!deliver(sessionID, entry, policy, list)) continue;
         log("delivered to " + sessionID + " " + entry.title);
       } else {
         const repo = projectDirectory(entry, true);
@@ -1595,7 +1638,7 @@ function dispatch(list, active, skip) {
             normalizeDirectory(actual.location.directory) !== directory) {
           throw new Error("session creation did not return the expected worktree");
         }
-        if (!deliver(sessionID, entry, policy)) continue;
+        if (!deliver(sessionID, entry, policy, list)) continue;
         log("started " + sessionID + " " + entry.title + " in " + directory);
       }
       // Do not recover the previous task or wake the just-delivered prompt.

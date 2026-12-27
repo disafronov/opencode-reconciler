@@ -47,11 +47,11 @@ test("a final reply that is exactly the marker needs no recovery", { timeout: 12
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0);
   assert.deepEqual(await inbox(server, session.id), []);
-  assert.equal(readLedger(box), null, "a completed session leaves no ledger entry");
+  assert.equal(readLedger(box).sessions[session.id].status, "completed", "the completed assignment stops recovery");
   assert.equal(mock.chatRequests().length, 1, "the completed session is not prompted again");
 });
 
-test("a marker is not accepted while the worktree has unpushed commits", { timeout: 120000 }, async (t) => {
+test("a valid completed result is accepted without evidence checks", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -59,8 +59,8 @@ test("a marker is not accepted while the worktree has unpushed commits", { timeo
   await createSystemSession(server);
   mock.script(() => ({ text: MARKER }));
 
-  // A dispatcher-managed worktree with one local commit no remote has: the marker
-  // claims delivery the git state contradicts.
+  // A dispatcher-managed worktree with one local commit no remote has: the
+  // dispatcher does not verify worktree or forge evidence.
   const worktree = path.join(box.root, "worktrees", "dispatch-issue-9-deadbeef");
   fs.mkdirSync(worktree, { recursive: true });
   execFileSync("git", ["-C", worktree, "init", "-q", "-b", "dispatch-issue-9-deadbeef"]);
@@ -82,13 +82,9 @@ test("a marker is not accepted while the worktree has unpushed commits", { timeo
   await drain(server, session.id);
 
   runDispatcher(box, server);
-  await drain(server, session.id);
 
-  const recovery = recoveryMessages(await messages(server, session.id));
-  assert.equal(recovery.length, 1, "the contradicted marker gets a recovery prompt");
-  assert.match(recovery[0].text, /Unpushed commits: 1/);
-  assert.match(recovery[0].text, /branch dispatch-issue-9-deadbeef/);
-  assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "no evidence contradiction is raised");
+  assert.equal(readLedger(box).sessions[session.id].status, "completed");
 });
 
 test("ordinary text triggers exactly one verification prompt", { timeout: 120000 }, async (t) => {
@@ -113,7 +109,7 @@ test("ordinary text triggers exactly one verification prompt", { timeout: 120000
   assert.equal(record.status, "tracking");
 });
 
-test("a marker with extra text is not accepted as completion", { timeout: 120000 }, async (t) => {
+test("a result with extra text is not accepted as completion", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -144,6 +140,7 @@ test("a successful verification stops further prompts", { timeout: 120000 }, asy
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
+  assert.equal(readLedger(box).sessions[session.id].status, "completed");
 });
 
 test("exhaustion is persisted and reported to the system session exactly once", { timeout: 180000 }, async (t) => {
@@ -225,7 +222,7 @@ test("a blocked reply stops recovery without a failure report", { timeout: 18000
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
 
-test("a block watcher synthetic prompt resumes a blocked session and is cleaned up", { timeout: 180000 }, async (t) => {
+test("a block watcher synthetic prompt leads to a new dispatcher result and is cleaned up", { timeout: 180000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -242,9 +239,8 @@ test("a block watcher synthetic prompt resumes a blocked session and is cleaned 
   runDispatcher(box, server);
   assert.equal(readLedger(box).sessions[session.id].status, "blocked");
 
-  // What the blocked session creates for itself: a code automation anchored to
-  // its session that sends one unblocking prompt and stops. Only its delivery
-  // mechanism is exercised here; the template itself is pinned by unit tests.
+  // The dispatcher owns real watchers; here the synthetic wake delivery is
+  // exercised directly and the session answers with the completed result.
   const watcher = await createAutomation(server, {
     name: "block-watch-test",
     sessionID: session.id,
@@ -260,8 +256,7 @@ test("a block watcher synthetic prompt resumes a blocked session and is cleaned 
   runDispatcher(box, server);
 
   const record = readLedger(box).sessions[session.id];
-  assert.equal(record.status, "tracking");
-  assert.ok(record.lastWake && record.lastWake.startsWith("msg_aut_"), "the synthetic automation message was consumed");
+  assert.equal(record.status, "completed");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1, "no extra recovery prompt was sent");
   const remaining = await listAutomations(server);
   assert.equal(remaining.some((entry) => entry.id === watcher.id), false, "the finished watcher is deleted");

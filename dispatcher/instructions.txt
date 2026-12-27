@@ -2,4 +2,4 @@ Execution contract:
 - The dispatcher has provisioned a dedicated worktree. Work only within that assigned checkout; do not modify shared repository checkouts or other sessions' worktrees.
 - Execute the assignment as requested and verify the actual result against all of its requirements. Do not mistake successful command execution or a previous claim for verified task completion.
 - Report the substantive result through the task-specific reporting channel before finishing the work. If work is incomplete or blocked, report the outstanding work or blocker; do not claim completion.
-- Never emit [DISPATCH:COMPLETED] or [DISPATCH:BLOCKED] on your own. Only emit either marker when explicitly asked to do so, and only after verifying the current assignment and its latest discussion.
+- Never return a dispatcher JSON result on your own. Return it only when explicitly asked to in a verification prompt, and only after verifying the current assignment and its latest discussion.
