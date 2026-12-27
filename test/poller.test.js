@@ -113,7 +113,7 @@ function toolsFor(fixture) {
     };
   }
   const toolset = { github };
-  // The automation namespace lets the poller read the runner's last output.
+  // The automation namespace lets the poller read the dispatcher's last output.
   // A fixture without it runs the poller exactly as a deployment that does
   // not expose it.
   if (fixture.automations !== undefined) {
@@ -163,7 +163,7 @@ test("a pending human activity survives newer bot activity and stays self-contai
 
   // Second pass: the bot comments. The seen cache moves to the bot event, but
   // the queued human activity must not be replaced, mutated or acknowledged:
-  // the runner would otherwise drop it.
+  // the dispatcher would otherwise drop it.
   const second = await poll({
     assigned: [item(1, { updated: "2026-12-11T10:10:00Z", comments: 2 })],
     comments: { 1: [HUMAN, BOT_COMMENT] }
@@ -172,7 +172,7 @@ test("a pending human activity survives newer bot activity and stays self-contai
   assert.equal(second.state.pending[0].stamp, queued.stamp);
   assert.equal(second.state.pending[0].text, queued.text);
   assert.deepEqual(second.state.pending[0].event, queued.event);
-  // The seen cache did move on - which is exactly why the runner must not
+  // The seen cache did move on - which is exactly why the dispatcher must not
   // classify the entry with it.
   assert.match(second.state.seen["o/r#1"].e, new RegExp("\\|" + BOT + "$"));
 });
@@ -315,7 +315,7 @@ test("the notification window rotates past persistent unread noise", async () =>
   assert.equal(second.state.pending[0].key, "o/r#50");
 });
 
-test("notification-only pending work survives until the runner delivers it", async () => {
+test("notification-only pending work survives until the dispatcher delivers it", async () => {
   // The search does not see the item yet (index lag, or it matches none of
   // the polled queries): only the notification queued it.
   const fixture = {
@@ -348,7 +348,7 @@ test("search-queued work survives a notification-only pass", async () => {
   assert.equal(first.state.pending.length, 1);
   assert.equal(first.state.pending[0].key, "o/r#72");
   // The notification backend appears: this pass lists threads but runs no
-  // search (the default), so it never inspects the queued item. The runner may
+  // search (the default), so it never inspects the queued item. The dispatcher may
   // not have delivered it yet, so it must not be pruned.
   const fixture = {
     notifications: [[{ id: "95", unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }]],
@@ -361,16 +361,16 @@ test("search-queued work survives a notification-only pass", async () => {
 
 // ---- queue acknowledgement ------------------------------------------------
 
-// The runner's machine protocol as its automation record carries it: one JSON
+// The dispatcher's machine protocol as its automation record carries it: one JSON
 // line naming, per poller, the stamp of every delivered queue entry.
-function runnerOutput(ack) {
+function dispatcherOutput(ack) {
   return JSON.stringify({ version: 1, ack });
 }
 
 const QUIET = { notifications: [], dismiss: [] };
 
 // Run one poll while capturing what it writes to the console: its last line is
-// the machine-readable status the runner reads.
+// the machine-readable status the dispatcher reads.
 async function pollWithOutput(fixture, state) {
   const lines = [];
   const saved = { log: console.log, error: console.error };
@@ -384,15 +384,15 @@ async function pollWithOutput(fixture, state) {
   }
 }
 
-test("a delivered queue entry is pruned by the runner acknowledgement", async () => {
+test("a delivered queue entry is pruned by the dispatcher acknowledgement", async () => {
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const result = await poll({
     ...QUIET,
     automations: [{
-      name: "runner",
+      name: "dispatcher",
       // The runtime wraps the output and diagnostics follow the protocol line:
       // the last valid JSON line is the acknowledgement.
-      lastOutput: "Prompted ses_test\nnoise\n" + runnerOutput({ "poller-github": { [entry.key]: entry.stamp } }) + "\ntrailing diagnostic"
+      lastOutput: "Prompted ses_test\nnoise\n" + dispatcherOutput({ "poller-github": { [entry.key]: entry.stamp } }) + "\ntrailing diagnostic"
     }]
   }, {
     pending: [entry],
@@ -406,7 +406,7 @@ test("a pruned entry is not resurrected by the poller error return", async () =>
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const result = await poll({
     searchError: true,
-    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-github": { [entry.key]: entry.stamp } }) }]
+    automations: [{ name: "dispatcher", lastOutput: dispatcherOutput({ "poller-github": { [entry.key]: entry.stamp } }) }]
   }, { pending: [entry] });
   assert.deepEqual(result.state.pending, [], "the early error return keeps the pruned queue");
   assert.match(result.send.prompt, /poller-github automation failure/);
@@ -416,7 +416,7 @@ test("an acknowledgement for an older stamp keeps the newer entry", async () => 
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const result = await poll({
     ...QUIET,
-    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-github": { [entry.key]: "2026-12-11T09:00:00Z" } }) }]
+    automations: [{ name: "dispatcher", lastOutput: dispatcherOutput({ "poller-github": { [entry.key]: "2026-12-11T09:00:00Z" } }) }]
   }, { pending: [entry] });
   assert.equal(result.state.pending.length, 1, "a stale acknowledgement never drops the entry");
 });
@@ -425,7 +425,7 @@ test("an acknowledgement for another poller keeps the entry", async () => {
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const result = await poll({
     ...QUIET,
-    automations: [{ name: "runner", lastOutput: runnerOutput({ "poller-gitlab": { [entry.key]: entry.stamp } }) }]
+    automations: [{ name: "dispatcher", lastOutput: dispatcherOutput({ "poller-gitlab": { [entry.key]: entry.stamp } }) }]
   }, { pending: [entry] });
   assert.equal(result.state.pending.length, 1);
 });
@@ -433,24 +433,24 @@ test("an acknowledgement for another poller keeps the entry", async () => {
 test("a missing, corrupt or unavailable acknowledgement keeps the queue", async () => {
   const entry = queuedEntry(1, { queuedAt: new Date().toISOString() });
   const state = () => ({ pending: [entry] });
-  // No runner automation at all.
+  // No dispatcher automation at all.
   assert.equal((await poll({ ...QUIET, automations: [] }, state())).state.pending.length, 1);
-  // A runner that never ran.
-  assert.equal((await poll({ ...QUIET, automations: [{ name: "runner" }] }, state())).state.pending.length, 1);
+  // A dispatcher that never ran.
+  assert.equal((await poll({ ...QUIET, automations: [{ name: "dispatcher" }] }, state())).state.pending.length, 1);
   // A truncated or foreign output.
-  assert.equal((await poll({ ...QUIET, automations: [{ name: "runner", lastOutput: "{\"version\":1,\"ack\":" }] }, state())).state.pending.length, 1);
+  assert.equal((await poll({ ...QUIET, automations: [{ name: "dispatcher", lastOutput: "{\"version\":1,\"ack\":" }] }, state())).state.pending.length, 1);
   // The namespace itself is unavailable (the default in every other test).
   assert.equal((await poll(QUIET, state())).state.pending.length, 1);
   // The listing fails.
   assert.equal((await poll({ ...QUIET, automations: [], automationListError: "boom" }, state())).state.pending.length, 1);
 });
 
-test("the queue budget is published for the runner pressure report", async () => {
+test("the queue budget is published for the dispatcher pressure report", async () => {
   const result = await poll(QUIET, null);
   assert.equal(result.state.queueBudget, 20000);
 });
 
-test("the poller publishes only the state the runner needs as its last output line", async () => {
+test("the poller publishes only the state the dispatcher needs as its last output line", async () => {
   const { result, lines } = await pollWithOutput(QUIET, null);
   const status = JSON.parse(lines[lines.length - 1]);
   // The exchange document is a minimal protocol, not a dump of the state:
@@ -977,7 +977,7 @@ test("the queue applies backpressure instead of growing past its budget", async 
   assert.equal(result.state.seen["o/r#500"], undefined, "a deferred item is not cached as seen");
   assert.ok(outputBytes(result) <= 32000, "the result is " + outputBytes(result) + " bytes");
 
-  // The runner drained work: the deferred item is admitted on the next pass.
+  // The dispatcher drained work: the deferred item is admitted on the next pass.
   const drained = { ...result.state, pending: result.state.pending.slice(0, 5) };
   const next = await poll({ assigned: [item(500)], comments: { 500: [HUMAN] } }, drained);
   assert.ok(next.state.pending.some((entry) => entry.key === "o/r#500"), "deferred work is retried, not lost");
@@ -1113,7 +1113,7 @@ test("the output budget never trades undelivered work for a smaller state", asyn
       assert.equal(result.done, true, "the automation stops explicitly");
       assert.match(result.send.prompt, /automation stopped/);
       assert.equal(JSON.stringify(state), before, "nothing is dropped or acknowledged");
-      // A deliberate stop is not a failed pass: the runner must not report it
+      // A deliberate stop is not a failed pass: the dispatcher must not report it
       // as one.
       const status = JSON.parse(lines[lines.length - 1]);
       assert.equal(status.stopped, true);

@@ -1,5 +1,5 @@
 // Assemble the deployment bundle in dist/ from the component sources in
-// poller/, runner/ and the shared lib/.
+// poller/, dispatcher/ and the shared lib/.
 //
 // The OpenCode automation API takes the whole code action as one JSON string,
 // so the payload is generated here instead of being escaped by hand in shell.
@@ -94,22 +94,22 @@ function build() {
   fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
   console.log("poller-github.automation.json written");
 
-  const source = embedTexts(path.join(here, "runner", "code.js"), "runner", ["instructions", "recovery", "exhausted", "sources", "watcher"]);
-  const runner = bundle(["log", "api", "ledger", "queue"], source);
-  const runnerPayload = {
-    name: "runner",
+  const source = embedTexts(path.join(here, "dispatcher", "code.js"), "dispatcher", ["instructions", "recovery", "exhausted", "sources", "watcher"]);
+  const dispatcher = bundle(["log", "api", "ledger", "queue"], source);
+  const dispatcherPayload = {
+    name: "dispatcher",
     trigger: {
       type: "every",
-      every: "{{RUNNER_INTERVAL:1 minute}}",
+      every: "{{DISPATCHER_INTERVAL:1 minute}}",
     },
     action: {
       type: "shell",
-      command: "node <<'RUNNER_EOF'\n" + runner + "RUNNER_EOF",
+      command: "node <<'DISPATCHER_EOF'\n" + dispatcher + "DISPATCHER_EOF",
     },
   };
 
-  fs.writeFileSync(path.join(out, "runner.automation.json"), JSON.stringify(runnerPayload, null, 2) + "\n");
-  console.log("runner.automation.json written");
+  fs.writeFileSync(path.join(out, "dispatcher.automation.json"), JSON.stringify(dispatcherPayload, null, 2) + "\n");
+  console.log("dispatcher.automation.json written");
 }
 
 if (require.main === module) build();

@@ -1,4 +1,4 @@
-// runner - runs as a shell automation every minute.
+// dispatcher - runs as a shell automation every minute.
 //
 // It drains the poller queue without any model: read the poller automation
 // state through the OpenCode API, start one full session per queued item and
@@ -24,20 +24,22 @@ function isNotFound(err) {
   return /\b404\b/.test(text) || text.indexOf("NotFound") !== -1;
 }
 
-// Every automation named poller-<service> feeds the queue; the runner drains
-// all of them, so adding GitLab (poller-gitlab) needs no runner change.
+// Every automation named poller-<service> feeds the queue; the dispatcher drains
+// all of them, so adding GitLab (poller-gitlab) needs no dispatcher change.
 const POLLER_PREFIX = "poller-";
 // The operations console session; it is never cleaned or treated as a worker.
 const SYSTEM_SESSION = "{{SYSTEM_SESSION_ID:ses_system}}";
 // The workspace root: sessions only ever start in a subdirectory of it.
-// Parameterized so the integration suite can point the runner at a sandbox.
+// Parameterized so the integration suite can point the dispatcher at a sandbox.
 const WORKSPACE_ROOT = "{{DISPATCH_WORKSPACE_ROOT:/srv}}";
 // The dedicated automation location: outside the workspace so project
 // sessions can unload when idle, while this location stays pinned loaded.
 const AUTOMATION_LOCATION = "{{SYSTEM_SESSION_DIRECTORY:/home/node/opencode-automations}}";
-// Durable state (ledger and lock). Overridable so the runner can be tested
+// Durable state (ledger and lock). Overridable so the dispatcher can be tested
 // without touching the real home directory.
 const STATE_DIR = "{{DISPATCH_STATE_DIR:/home/node/.local/state}}";
+// Historical file name kept for in-place upgrades: the delivery ledger must
+// survive the runner-to-dispatcher rename.
 const LEDGER = STATE_DIR + "/runner.json";
 // Preserve deployed recovery state, prompt IDs and retry limits across upgrades.
 const RECOVERY_LEDGER = STATE_DIR + "/nudger.json";
@@ -51,15 +53,15 @@ const UNBLOCK_MARKER = "[DISPATCH:UNBLOCKED]";
 const BLOCK_WATCH_PREFIX = "block-watch-";
 // The mechanical watcher template embedded in the recovery prompt: the
 // blocked session creates it with its own tools.automation.create.
-const BLOCK_WATCH_CODE = /* RUNNER_TEXT:watcher */ null;
+const BLOCK_WATCH_CODE = /* DISPATCHER_TEXT:watcher */ null;
 const MAX_BLOCKERS = 16;
 const OWNED_SESSION_PATTERN = /^ses_[a-z0-9_]+_(issue|pr)_\d+_[0-9a-f]{8}$/;
 // The common execution contract heading; also identifies legacy assignments
 // that predate the dispatch metadata tag.
 const EXECUTION_CONTRACT_HEADING = "Execution contract:";
 const DRY = fs.existsSync("/tmp/opencode/nudger-dry-run");
-const NUDGE = /* RUNNER_TEXT:recovery */ null;
-const EXHAUSTED = /* RUNNER_TEXT:exhausted */ null;
+const NUDGE = /* DISPATCHER_TEXT:recovery */ null;
+const EXHAUSTED = /* DISPATCHER_TEXT:exhausted */ null;
 
 // Sessions started per pass; the next pass continues the queue.
 const MAX_START = 3;
@@ -70,23 +72,23 @@ const MAX_START = 3;
 // session every minute.
 const QUEUE_WARNING_RATIO = 0.8;
 const QUEUE_CRITICAL_RATIO = 0.9;
-const EXECUTION_INSTRUCTIONS = /* RUNNER_TEXT:instructions */ null;
+const EXECUTION_INSTRUCTIONS = /* DISPATCHER_TEXT:instructions */ null;
 // Extra guidance per event source, on top of the common execution contract.
-const SOURCE_INSTRUCTIONS = /* RUNNER_TEXT:sources */ null;
+const SOURCE_INSTRUCTIONS = /* DISPATCHER_TEXT:sources */ null;
 // Worktrees live under the OpenCode worktree root in the home directory.
 const WORKTREE_ROOT = "{{DISPATCH_WORKTREE_ROOT:/home/node/.local/share/opencode/worktree/dispatch}}";
 // The automation location project config pins the automation location
 // loaded. Both automations execute their code actions in AUTOMATION_LOCATION;
 // when OpenCode unloads an idle location, its permission service closes and a
 // code action that overlaps the unload fails with Permission.DeclinedError.
-// Runner owns the file so a fresh deployment and a changed requirement
+// Dispatcher owns the file so a fresh deployment and a changed requirement
 // converge without host setup. The workspace project config is left to the
 // deployment, so project sessions follow their normal idle timeout.
 const AUTOMATION_CONFIG_FILE = AUTOMATION_LOCATION + "/opencode.jsonc";
 const AUTOMATION_CONFIG = [
   "{",
   '  "$schema": "https://opencode.ai/config.json",',
-  "  // The poller and runner automations execute their code actions in this",
+  "  // The poller and dispatcher automations execute their code actions in this",
   "  // location. Keep its services loaded so an idle unload cannot race an",
   "  // automation run and close the permission service mid-run.",
   '  "experimental": {',
@@ -101,10 +103,10 @@ const AUTOMATION_CONFIG = [
 // and only the holder can close it. The names are fixed: the environment
 // guard forbids environment lookups in shell automation commands.
 //
-// - the pass lock serializes runner passes (ledger writes, item starts);
+// - the pass lock serializes dispatcher passes (ledger writes, item starts);
 // - the worktree lock guards the worktree lifecycle (cleanup and
 //   provisioning) inside a pass; it nests inside the pass lock.
-const LOCK_NAME = "\0{{RUNNER_LOCK_NAME:opencode-runner-lock}}";
+const LOCK_NAME = "\0{{DISPATCHER_LOCK_NAME:opencode-runner-lock}}";
 const WORKTREE_LOCK_NAME = "\0{{WORKTREE_LOCK_NAME:opencode-worktree-lock}}";
 
 // Genuine failures are delivered to the system session as one actionable
@@ -114,7 +116,7 @@ const WORKTREE_LOCK_NAME = "\0{{WORKTREE_LOCK_NAME:opencode-worktree-lock}}";
 // deduplicated across passes.
 const REPORT_LIMIT = 100;
 // Keep existing pending reports and deduplication keys in their original files.
-const { reportFailure, flushFailures } = reporter("runner");
+const { reportFailure, flushFailures } = reporter("dispatcher", false, "runner");
 const recoveryReports = reporter("nudger", DRY);
 
 // Remove credentials and collapse whitespace before a diagnostic leaves the
@@ -129,8 +131,8 @@ function sanitize(value) {
     .slice(0, 400);
 }
 
-function reporter(source, dryRun = false) {
-  const file = STATE_DIR + "/" + source + "-reports.json";
+function reporter(source, dryRun = false, fileSource = source) {
+  const file = STATE_DIR + "/" + fileSource + "-reports.json";
   const failures = {};
 
   // Collect one failure; the same operation with the same message is reported
@@ -200,9 +202,9 @@ function reporter(source, dryRun = false) {
         continue;
       }
       const failure = reports.pending[key];
-      const text = (source === "nudger" ? "runner recovery" : source) + " automation failure: " + failure.operation + ": " + failure.message +
+      const text = (source === "nudger" ? "dispatcher recovery" : source) + " automation failure: " + failure.operation + ": " + failure.message +
         (failure.context ? "\nContext: " + failure.context : "") +
-        "\nInvestigate the dispatch runner and fix it or report it.";
+        "\nInvestigate the dispatch dispatcher and fix it or report it.";
       try {
         api("post", "/api/session/" + SYSTEM_SESSION + "/prompt", { text, resume: true });
       } catch (err) {
@@ -240,10 +242,10 @@ function sessionIdFor(pollerName, entry) {
 }
 
 // ---- worktree lifecycle ----------------------------------------------------
-// The runner is the only owner of worktrees: it creates them and, at the
+// The dispatcher is the only owner of worktrees: it creates them and, at the
 // start of every pass, removes the ones no session owns any more. Owning both
 // ends in one process removes the provisioning/cleanup race.
-// Every worktree the runner creates lives under WORKTREE_ROOT.
+// Every worktree the dispatcher creates lives under WORKTREE_ROOT.
 const WORKTREE_ROOTS = [WORKTREE_ROOT, "/tmp/opencode/worktrees/"];
 
 // The base of a fresh ticket branch is the repository's own default branch,
@@ -541,14 +543,14 @@ function bindLock(lockName, busyMessage, errorLabel, onAcquired) {
 // The worktree lock nests inside the pass lock: a pass keeps its ledger
 // exclusive and keeps cleanup away while it provisions.
 function main() {
-  bindLock(LOCK_NAME, "another runner pass is active", "runner lock failed", (passLock) => {
+  bindLock(LOCK_NAME, "another dispatcher pass is active", "dispatcher lock failed", (passLock) => {
     if (!passLock) return;
     bindLock(WORKTREE_LOCK_NAME, "worktree coordination lock is busy", "worktree lock failed", (worktreeLock) => {
       try {
         if (worktreeLock) pass();
       } catch (err) {
-        fail("runner failed: " + (err && err.message ? err.message : err));
-        reportFailure("runner pass", err);
+        fail("dispatcher failed: " + (err && err.message ? err.message : err));
+        reportFailure("dispatcher pass", err);
         // A failed pass must not look successful: the ledger commit may be
         // the thing that failed.
         throw err;
@@ -635,7 +637,7 @@ function cleanupBlockWatchers(automations, skip, inventory) {
 
 // Queue contract v2 supplies a source-neutral ticket type. v3 additionally
 // moves the poller's source policy out of each entry into the poller state, so
-// the same policy is not repeated per queued ticket; the runner appends it
+// the same policy is not repeated per queued ticket; the dispatcher appends it
 // when it delivers. Keep the existing session ID format so a rollout does not
 // abandon existing sessions.
 function validTicket(entry) {
@@ -730,7 +732,7 @@ function validateWorktree(repo, directory, sessionID, ownWorktree) {
 }
 
 // The source-scoped worktree of an item: derived from the session identity, so
-// the runner knows which checkout belongs to a session before it looks at the
+// the dispatcher knows which checkout belongs to a session before it looks at the
 // filesystem, and a guest sharing that checkout never looks like its owner.
 function sourceScopedWorktree(entry, sessionID) {
   const token = crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
@@ -962,7 +964,7 @@ function pages(endpoint, stop) {
 }
 
 function owned(session) {
-  // Runner's deterministic ID includes service, repository, kind, number and digest.
+  // Dispatcher's deterministic ID includes service, repository, kind, number and digest.
   return session.id !== SYSTEM_SESSION && !session.parentID && !session.fork &&
     !session.time?.archived && OWNED_SESSION_PATTERN.test(session.id);
 }
@@ -985,7 +987,7 @@ function recoveryMessage(message) {
   return message.metadata?.nudgerRecovery === true;
 }
 
-// Assignments are tagged by the runner, with an execution-contract fallback
+// Assignments are tagged by the dispatcher, with an execution-contract fallback
 // for prompts delivered before the tag existed.
 function dispatchedMessage(metadata) {
   return Boolean(metadata && typeof metadata === "object" && metadata.dispatch);
@@ -1073,8 +1075,8 @@ function canonicalPath(directory) {
   }
 }
 
-// A dispatcher-owned session runs in one of the runner's worktree roots. Only
-// such a checkout carries work the runner is responsible for; a legacy shared
+// A dispatcher-owned session runs in one of the dispatcher's worktree roots. Only
+// such a checkout carries work the dispatcher is responsible for; a legacy shared
 // checkout (or a directory that escaped its root) is not inspected. The path
 // is attributed even when it cannot be resolved: a missing worktree belongs to
 // its root, and its unreadable state is decided by the caller.
@@ -1120,7 +1122,7 @@ function undeliveredCommits(git, count) {
 //   "delivered"   - every commit of HEAD is reachable from a known remote ref;
 //   "undelivered" - at least one commit is reachable from no remote ref;
 //   "unknown"     - the managed worktree could not be read.
-// null means the session has no runner-managed worktree (for example a legacy
+// null means the session has no dispatcher-managed worktree (for example a legacy
 // shared checkout): the marker decision is then message-shape only, as before.
 //
 // `rev-list --count HEAD --not --remotes` is a contradiction check against the
@@ -1155,7 +1157,7 @@ function worktreeEvidence(directory) {
   return evidence;
 }
 
-// Replace {name} placeholders of a runner text template. Unknown placeholders
+// Replace {name} placeholders of a dispatcher text template. Unknown placeholders
 // stay visible instead of being silently dropped.
 function fillPlaceholders(template, values) {
   return template.replace(/\{(\w+)\}/g, (match, key) =>
@@ -1184,7 +1186,7 @@ function recoveryEvidence(session, messages, task, markerState, evidence) {
     "- Last assistant reply: " + (reply ? sanitize(reply).slice(0, 300) : "none")
   ];
   if (!evidence) {
-    lines.push("- Worktree: no runner-managed git worktree to inspect");
+    lines.push("- Worktree: no dispatcher-managed git worktree to inspect");
   } else if (evidence.state === "unknown") {
     lines.push("- Worktree " + evidence.directory + (evidence.branch === "unknown" ? "" : " on branch " + evidence.branch) +
       ": git state unreadable (" + evidence.reason + ")");
@@ -1497,10 +1499,10 @@ function dispatch(list, active, skip) {
     // Never start work when the delivered stamps are unknown: that would
     // duplicate everything the ledger already acknowledged.
     log(err.message + "; skipping pass");
-    reportFailure("read runner ledger", err);
+    reportFailure("read dispatcher ledger", err);
     return null;
   }
-  const queue = new RunnerQueue(pollers, ledger);
+  const queue = new DispatcherQueue(pollers, ledger);
   // One poller with a corrupt queue is reported and left untouched; the others
   // keep draining.
   for (const name of queue.problems()) reportFailure("read poller queue", "pending is not an array", name);

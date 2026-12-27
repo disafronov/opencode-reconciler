@@ -15,7 +15,7 @@ WORKDIR /build
 COPY build-payload.js ./
 COPY lib ./lib
 COPY poller ./poller
-COPY runner ./runner
+COPY dispatcher ./dispatcher
 
 RUN node build-payload.js
 

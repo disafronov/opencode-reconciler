@@ -11,7 +11,7 @@ const {
 } = require("./opencode-harness.js");
 const { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN } = require("../identity.js");
 
-test("upgrade replaces Runner, retires the managed Nudger and converges", { timeout: 90000 }, async t => {
+test("upgrade replaces Dispatcher, retires the managed Nudger and converges", { timeout: 90000 }, async t => {
   const box = sandbox(t);
   const server = await startServer(t, box);
   const session = await createSession(server, {
@@ -20,14 +20,14 @@ test("upgrade replaces Runner, retires the managed Nudger and converges", { time
   });
   const trigger = { type: "every", every: "1 hour" };
   const legacy = "node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nNUDGER_EOF";
-  for (const [name, command] of [["nudger", legacy], ["runner", "true"]]) {
+  for (const [name, command] of [["nudger", legacy], ["dispatcher", "true"]]) {
     await createAutomation(server, {
       name, trigger, sessionID: session.id, action: { type: "shell", command }
     });
   }
 
   const root = path.resolve(__dirname, "../..");
-  const file = "runner.automation.json";
+  const file = "dispatcher.automation.json";
   fs.copyFileSync(path.join(root, "dist", file), path.join(box.root, file));
   const reconcile = () => execFileSync(process.execPath, [path.join(root, "reconciler.js"), "--once"], {
     env: {
@@ -39,7 +39,7 @@ test("upgrade replaces Runner, retires the managed Nudger and converges", { time
   });
   reconcile();
   const list = await listAutomations(server);
-  assert.deepEqual(list.map(a => a.name), ["runner"]);
+  assert.deepEqual(list.map(a => a.name), ["dispatcher"]);
   assert.equal(list[0].status, "active");
   assert.match(list[0].action.command, /function recoverSessions\(/);
   reconcile();
@@ -55,16 +55,16 @@ test("moves the system session out of the workspace and relocates its automation
     permissions: [{ action: "shell", resource: "*", effect: "allow" }]
   });
   const payload = {
-    name: "runner",
+    name: "dispatcher",
     trigger: { type: "every", every: "1 minute" },
-    action: { type: "shell", command: "echo runner" }
+    action: { type: "shell", command: "echo dispatcher" }
   };
   const old = await createAutomation(server, { ...payload, sessionID: session.id });
   assert.equal(old.directory, box.workspace, "the automation starts in the old location");
 
   const dispatch = path.join(box.root, "dispatch");
   fs.mkdirSync(dispatch);
-  fs.writeFileSync(path.join(dispatch, "runner.automation.json"), JSON.stringify(payload));
+  fs.writeFileSync(path.join(dispatch, "dispatcher.automation.json"), JSON.stringify(payload));
   const root = path.resolve(__dirname, "../..");
   const reconcile = () => execFileSync(process.execPath, [path.join(root, "reconciler.js"), "--once"], {
     env: {
@@ -82,7 +82,7 @@ test("moves the system session out of the workspace and relocates its automation
   for (let attempt = 0; attempt < 20; attempt += 1) {
     reconcile();
     const moved = await sessionInfo(server, session.id);
-    located = (await listAutomations(server)).find(a => a.name === "runner");
+    located = (await listAutomations(server)).find(a => a.name === "dispatcher");
     if (moved.location.directory === box.automationLocation &&
         located && located.directory === box.automationLocation) break;
     await sleep(200);

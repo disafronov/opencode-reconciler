@@ -23,7 +23,7 @@ const { loadCommand } = require("../helpers.js");
 // OPENCODE_PASSWORD, exactly like a deployment.
 const { OPENCODE_PASSWORD: PASSWORD } = require("../identity.js");
 
-// The exact completion and blocked markers the runner accepts from a session.
+// The exact completion and blocked markers the dispatcher accepts from a session.
 const MARKER = "[DISPATCH:COMPLETED]";
 const BLOCKED = "[DISPATCH:BLOCKED]";
 
@@ -350,11 +350,11 @@ function renderParameters(source, parameters) {
   });
 }
 
-// Run the real Runner shell automation, extracted from the generated payload,
+// Run the real Dispatcher shell automation, extracted from the generated payload,
 // with its deployment parameters pointed at the sandbox. This is exactly what
 // the OpenCode runtime executes.
-function runRunner(box, server, options = {}) {
-  const command = loadCommand("runner.automation.json");
+function runDispatcher(box, server, options = {}) {
+  const command = loadCommand("dispatcher.automation.json");
   const worktrees = options.worktreeRoot || path.join(box.root, "worktrees");
   fs.mkdirSync(worktrees, { recursive: true });
   const rendered = renderParameters(command, {
@@ -367,7 +367,7 @@ function runRunner(box, server, options = {}) {
     DISPATCH_WORKSPACE_ROOT: box.workspace,
     SYSTEM_SESSION_DIRECTORY: options.automationLocation || box.automationLocation,
     SYSTEM_SESSION_ID: options.systemSessionID || "ses_system",
-    RUNNER_LOCK_NAME: "opencode-runner-" + path.basename(box.root),
+    DISPATCHER_LOCK_NAME: "opencode-dispatcher-" + path.basename(box.root),
     WORKTREE_LOCK_NAME: "opencode-worktree-" + path.basename(box.root),
   })
     // The payload logs to the container journal (pid 1). In the sandbox that
@@ -399,7 +399,7 @@ function readLedger(box, name = "nudger.json") {
   }
 }
 
-// A dispatcher-owned session ID: the runner's deterministic shape.
+// A dispatcher-owned session ID: the dispatcher's deterministic shape.
 function ownedSessionID(kind, number, digest = "deadbeef") {
   return "ses_dispatch_" + kind + "_" + number + "_" + digest;
 }
@@ -449,7 +449,7 @@ function recoveryPromptID(sessionID, taskID, attempt) {
   return "msg_" + crypto.createHash("sha256").update([sessionID, taskID, attempt].join("|")).digest("hex").slice(0, 26);
 }
 
-// A system session the runner reports failures to.
+// A system session the dispatcher reports failures to.
 async function createSystemSession(server, id = "ses_system") {
   return createSession(server, { id, title: "System (DO NOT TOUCH)" });
 }
@@ -556,7 +556,7 @@ module.exports = {
   recoveryPromptID,
   renderParameters,
   runAutomationNow,
-  runRunner,
+  runDispatcher,
   sandbox,
   sessionInfo,
   sleep,
