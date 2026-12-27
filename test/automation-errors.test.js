@@ -1124,6 +1124,283 @@ test("nudger resets a blocked assignment when a new task arrives", () => {
   assert.equal(record.recoveryPrompts, 1);
 });
 
+// ---- mechanical block watching ---------------------------------------------
+
+// The watcher template is embedded in the runner payload and shown to the
+// model in the recovery prompt. Extract the deployed text for execution.
+// The template ships a future sample timestamp so a forgotten replacement
+// fails closed (no wake) instead of looping. Tests substitute the real block
+// time before executing it.
+const WATCH_SAMPLE_TIME = 'Date.parse("2099-01-01T00:00:00.000Z")';
+function blockWatchTemplate(env = {}, blockedAt = "2026-01-01T00:00:00.000Z") {
+  const rendered = render(shellScript("runner.automation.json", "RUNNER_EOF"), { ...RUNNER_ENV, ...env });
+  const match = /const BLOCK_WATCH_CODE = ("(?:[^"\\]|\\.)*");/.exec(rendered);
+  assert.ok(match, "the runner embeds the block-watch template");
+  const code = JSON.parse(match[1]);
+  if (blockedAt === null) return code;
+  assert.ok(code.includes(WATCH_SAMPLE_TIME), "the template carries the sample timestamp");
+  return code.replace(WATCH_SAMPLE_TIME, 'Date.parse("' + blockedAt + '")');
+}
+function runBlockWatch(code, tools, state) {
+  const fn = new Function("tools", "state", "return (async () => {\n" + code + "\n})();");
+  return fn(tools, state);
+}
+function githubIssueTool(responder) {
+  return { github: { issue_read: async (args) => responder(args) } };
+}
+function syntheticWake(id = "msg_wake", overrides = {}) {
+  return {
+    id,
+    type: "synthetic",
+    text: "[DISPATCH:UNBLOCKED]\nBlocked item(s) are now closed: owner/repo#123",
+    metadata: { source: "automation", automation: { id: "aut_watch", name: "block-watch-1", run: 1 } },
+    time: { created: 8 },
+    ...overrides
+  };
+}
+function recoveryAfterWake(reply, wake = syntheticWake()) {
+  return [
+    { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 10 } },
+    { id: "msg_reply", type: "assistant", time: { created: 9, completed: 9 }, content: [{ type: "text", text: reply }] },
+    wake,
+    { id: "msg_task", type: "user", text: "task", metadata: { dispatch: true }, time: { created: 1 } }
+  ];
+}
+function blockedFiles() {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: BLOCKED_MESSAGES }));
+  return files;
+}
+
+test("block-watch template wakes once when every listed item closed after the block", async () => {
+  const calls = [];
+  const tools = githubIssueTool((args) => {
+    calls.push(args);
+    return { issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } };
+  });
+  const result = await runBlockWatch(blockWatchTemplate(), tools, null);
+  assert.deepEqual(calls, [{ owner: "OWNER", repo: "REPO", issue_number: 123, method: "get" }]);
+  assert.equal(result.done, true);
+  assert.match(result.send.prompt, /^\[DISPATCH:UNBLOCKED\]/);
+  assert.match(result.send.prompt, /OWNER\/REPO#123/);
+  assert.match(result.send.prompt, /\[DISPATCH:COMPLETED\]/);
+  assert.match(result.send.prompt, /\[DISPATCH:BLOCKED\]/);
+});
+test("block-watch template waits while an item is still open", async () => {
+  const result = await runBlockWatch(blockWatchTemplate(),
+    githubIssueTool(() => ({ issue: { state: "open" } })), null);
+  assert.deepEqual(result, { state: { runs: 1 } });
+});
+test("block-watch template ignores a closure that predates the block", async () => {
+  const result = await runBlockWatch(blockWatchTemplate(),
+    githubIssueTool(() => ({ issue: { state: "closed", closed_at: "1999-12-31T00:00:00Z" } })), null);
+  assert.equal(result.done, true);
+  assert.equal(result.send, undefined);
+  assert.deepEqual(result.state, { alreadyClosed: true });
+});
+test("block-watch template fails closed when the sample timestamp is left unreplaced", async () => {
+  const result = await runBlockWatch(blockWatchTemplate({}, null),
+    githubIssueTool(() => ({ issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } })), null);
+  assert.equal(result.done, true);
+  assert.equal(result.send, undefined);
+  assert.deepEqual(result.state, { alreadyClosed: true });
+});
+test("block-watch template requires every item and tolerates an item already closed", async () => {
+  const code = blockWatchTemplate().replace(/const items = \[[\s\S]*?\];/,
+    'const items = [{ owner: "a", repo: "b", number: 1 }, { owner: "c", repo: "d", number: 2 }];');
+  const after = { issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } };
+  const before = { issue: { state: "closed", closed_at: "1999-12-31T00:00:00Z" } };
+  const open = { issue: { state: "open" } };
+  let responses = [after, open];
+  let result = await runBlockWatch(code, githubIssueTool(() => responses.shift()), null);
+  assert.deepEqual(result, { state: { runs: 1 } }, "one open item keeps the wake waiting");
+  responses = [before, after];
+  result = await runBlockWatch(code, githubIssueTool(() => responses.shift()), null);
+  assert.equal(result.done, true);
+  assert.match(result.send.prompt, /a\/b#1, c\/d#2/);
+});
+test("the recovery prompt documents the block-watch contract and the configured MCP name", () => {
+  const result = runNudger(new Map(), nudgerApi(), { POLLER_GITHUB_MCP_SERVER: "gh_custom" });
+  const text = recoveryCalls(result.calls)[0].payload.text;
+  assert.match(text, /blocked-by: owner\/repo#123/);
+  assert.match(text, /tools\.automation\.create/);
+  assert.match(text, /block-watch-/);
+  assert.match(text, /every: "10 minutes"/);
+  assert.match(text, /expires: "in 7 days"/);
+  assert.match(text, /tools\["gh_custom"\]\.issue_read/);
+  assert.doesNotMatch(text, /tools\["github"\]\.issue_read/);
+  assert.match(text, /\[DISPATCH:UNBLOCKED\]/);
+  assert.match(text, /Current time:/);
+  const defaults = runNudger(new Map(), nudgerApi());
+  assert.match(recoveryCalls(defaults.calls)[0].payload.text, /tools\["github"\]\.issue_read/);
+  const customInterval = runNudger(new Map(), nudgerApi(), { BLOCK_WATCH_INTERVAL: "30 minutes" });
+  const intervalText = recoveryCalls(customInterval.calls)[0].payload.text;
+  assert.match(intervalText, /every: "30 minutes"/);
+  assert.doesNotMatch(intervalText, /every: "10 minutes"/);
+});
+test("nudger accepts blocked-by lines and stores them", () => {
+  const files = new Map();
+  const messages = [
+    { type: "idle", outcome: "succeeded" },
+    { type: "assistant", time: { completed: 3 }, content: [{ type: "text", text: "[DISPATCH:BLOCKED]\nblocked-by: owner/repo#123\nblocked-by: owner/repo#456" }] },
+    { type: "user", id: "msg_task", text: "task", metadata: { dispatch: true } }
+  ];
+  const result = runNudger(files, nudgerApi({}, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+  assert.equal(record.status, "blocked");
+  assert.deepEqual(record.blockers, ["owner/repo#123", "owner/repo#456"]);
+});
+test("nudger rejects malformed blocked-by lines instead of accepting a broken block", () => {
+  for (const text of [
+    "[DISPATCH:BLOCKED]\nblocked-by: not-an-item",
+    "[DISPATCH:BLOCKED]\nblocked-by: owner/repo#123 extra",
+    "[DISPATCH:BLOCKED]\nblocked-by: owner/repo#0",
+    "[DISPATCH:BLOCKED]\nsomething else",
+    "[DISPATCH:BLOCKED] owner/repo#123"
+  ]) {
+    const messages = [
+      { type: "idle", outcome: "succeeded" },
+      { type: "assistant", time: { completed: 3 }, content: [{ type: "text", text }] },
+      { type: "user", id: "msg_task", text: "task", metadata: { dispatch: true } }
+    ];
+    const result = runNudger(new Map(), nudgerApi({}, { messages }));
+    assert.equal(recoveryCalls(result.calls).length, 1, JSON.stringify(text));
+    assert.match(recoveryCalls(result.calls)[0].payload.text, /present in the final reply but not accepted/);
+  }
+});
+test("nudger resumes a blocked session when the block watcher sends its prompt", () => {
+  const files = blockedFiles();
+  const messages = recoveryAfterWake("[DISPATCH:COMPLETED]");
+  const result = runNudger(files, nudgerApi({}, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+  assert.equal(record.status, "tracking");
+  assert.equal(record.lastWake, "msg_wake");
+  assert.equal(record.blockers, undefined);
+});
+test("nudger continues recovery after a block watcher prompt when work is unfinished", () => {
+  const files = blockedFiles();
+  const accept = { ["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } }) };
+  const result = runNudger(files, nudgerApi(accept, { messages: recoveryAfterWake("still working") }));
+  assert.equal(recoveryCalls(result.calls).length, 1);
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+  assert.equal(record.status, "tracking");
+  assert.equal(record.recoveryPrompts, 1);
+});
+test("nudger consumes a block watcher prompt once even if the session blocks again", () => {
+  const files = blockedFiles();
+  const messages = recoveryAfterWake("[DISPATCH:BLOCKED]\nblocked-by: owner/repo#123");
+  let result = runNudger(files, nudgerApi({}, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+  let record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+  assert.equal(record.status, "blocked");
+  assert.equal(record.lastWake, "msg_wake");
+  assert.deepEqual(record.blockers, ["owner/repo#123"]);
+  result = runNudger(files, nudgerApi({}, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+  record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+  assert.equal(record.status, "blocked");
+});
+test("nudger ignores synthetic messages that are not block watcher prompts", () => {
+  for (const wake of [
+    syntheticWake("msg_other", { metadata: { source: "other" } }),
+    syntheticWake("msg_note", { text: "just a synthetic note" }),
+    syntheticWake("msg_plain", { metadata: {} })
+  ]) {
+    const files = blockedFiles();
+    const result = runNudger(files, nudgerApi({}, { messages: recoveryAfterWake("still working", wake) }));
+    assert.equal(recoveryCalls(result.calls).length, 0, JSON.stringify(wake.id));
+    assert.deepEqual(reportPrompts(result.calls), []);
+    const record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+    assert.equal(record.status, "blocked");
+    assert.equal(record.lastWake, undefined);
+  }
+});
+test("nudger ignores a synthetic prompt older than the assignment", () => {
+  const files = blockedFiles();
+  const messages = [
+    { id: "msg_idle", type: "idle", outcome: "succeeded" },
+    { id: "msg_reply", type: "assistant", time: { completed: 9 }, content: [{ type: "text", text: "[DISPATCH:BLOCKED]" }] },
+    { id: "msg_task", type: "user", text: "task", metadata: { dispatch: true } },
+    syntheticWake("msg_old")
+  ];
+  const result = runNudger(files, nudgerApi({}, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[NUDGER_ID];
+  assert.equal(record.status, "blocked");
+  assert.equal(record.lastWake, undefined);
+});
+test("nudger keeps an active block watcher while the session stays blocked", () => {
+  const files = blockedFiles();
+  const automation = watcherAutomation("aut_keep");
+  const handler = nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [automation] }),
+    ["delete /api/experimental/automation/" + automation.id]: () => ({})
+  }, { messages: BLOCKED_MESSAGES });
+  const result = runNudger(files, handler);
+  assert.equal(result.calls.some((call) => call.method === "delete"), false);
+});
+function watcherAutomation(id, overrides = {}) {
+  return { id, name: "block-watch-" + id, sessionID: NUDGER_ID, status: "active", ...overrides };
+}
+test("nudger deletes a block watcher once the block is consumed", () => {
+  const files = blockedFiles();
+  const automation = watcherAutomation("aut_done", { status: "done" });
+  const deleted = [];
+  const handler = nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [automation] }),
+    ["delete /api/experimental/automation/" + automation.id]: () => { deleted.push(automation.id); return {}; }
+  }, { messages: recoveryAfterWake("[DISPATCH:COMPLETED]") });
+  runNudger(files, handler);
+  assert.deepEqual(deleted, [automation.id]);
+});
+test("nudger deletes a finished block watcher even while the session is blocked", () => {
+  const files = blockedFiles();
+  const automation = watcherAutomation("aut_finished", { status: "done" });
+  const deleted = [];
+  const handler = nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [automation] }),
+    ["delete /api/experimental/automation/" + automation.id]: () => { deleted.push(automation.id); return {}; }
+  }, { messages: BLOCKED_MESSAGES });
+  runNudger(files, handler);
+  assert.deepEqual(deleted, [automation.id]);
+});
+test("nudger deletes block watchers when the stale session is removed", () => {
+  const files = blockedFiles();
+  const automation = watcherAutomation("aut_stale");
+  const deleted = [];
+  const old = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  const handler = nudgerApi({
+    "get /api/session": () => ({ data: [{ id: NUDGER_ID, title: "owner/repo#1: work", time: { created: 1, updated: old } }] }),
+    ["delete /api/session/" + NUDGER_ID]: () => ({}),
+    "get /api/experimental/automation": () => ({ data: [automation] }),
+    ["delete /api/experimental/automation/" + automation.id]: () => { deleted.push(automation.id); return {}; }
+  }, { messages: BLOCKED_MESSAGES });
+  runNudger(files, handler);
+  assert.deepEqual(deleted, [automation.id]);
+});
+test("nudger leaves foreign or non-dispatcher block watchers alone", () => {
+  const files = blockedFiles();
+  const automations = [
+    watcherAutomation("aut_foreign", { sessionID: "ses_system" }),
+    watcherAutomation("aut_user", { sessionID: "ses_plain_user_session" }),
+    { id: "aut_other", name: "user-automation", sessionID: NUDGER_ID, status: "done" }
+  ];
+  const handler = nudgerApi({
+    "get /api/experimental/automation": () => ({ data: automations }),
+    "delete /api/experimental/automation/aut_foreign": () => ({}),
+    "delete /api/experimental/automation/aut_user": () => ({}),
+    "delete /api/experimental/automation/aut_other": () => ({})
+  }, { messages: BLOCKED_MESSAGES });
+  const result = runNudger(files, handler);
+  assert.equal(result.calls.some((call) => call.method === "delete"), false);
+});
+
 // ---------------------------------------------------------------------------
 // GitHub poller
 // ---------------------------------------------------------------------------

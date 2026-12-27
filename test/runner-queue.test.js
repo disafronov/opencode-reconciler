@@ -640,6 +640,27 @@ test("runner relocates a session that shares its legacy worktree with another se
   assert.ok(fs.existsSync(legacy), "the other session's worktree is untouched");
 });
 
+test("runner deletes a block watcher when a new task is delivered to its session", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const id = workerId(entry);
+  const result = run(box, fixture(box, {
+    automations: [
+      { name: "poller-github", state: { pending: [entry] } },
+      { id: "aut_watch", name: "block-watch-" + id, sessionID: id, status: "active" }
+    ],
+    routes: { ["delete /api/experimental/automation/aut_watch"]: { data: {} } }
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(workPrompts(result).length, 1);
+  assert.equal(
+    result.calls.some((call) => call.method === "delete" && call.endpoint === "/api/experimental/automation/aut_watch"),
+    true,
+    "the old block watcher must not wake the session while it works on the new task"
+  );
+});
+
 test("runner delivers to a verified existing legacy worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));

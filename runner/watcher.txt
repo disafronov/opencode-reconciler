@@ -1,0 +1,32 @@
+const items = [
+  { owner: "OWNER", repo: "REPO", number: 123 }
+];
+const blockedAt = Date.parse("2099-01-01T00:00:00.000Z");
+const refs = items.map(function (item) {
+  return item.owner + "/" + item.repo + "#" + item.number;
+}).join(", ");
+const wakePrompt = "[DISPATCH:UNBLOCKED]\nBlocked item(s) are now closed: " + refs +
+  ". Re-read the original assignment and its current discussion, verify the blocker is actually resolved, and continue." +
+  " If and only if the assignment is fully and correctly completed, return exactly:\n[DISPATCH:COMPLETED]" +
+  "\nIf it still cannot proceed until an external action or a human reply happens, return exactly:\n[DISPATCH:BLOCKED]" +
+  " and follow the blocked-marker instructions from the previous verification prompt." +
+  "\nThe final response must contain nothing else. Otherwise explain the unresolved blockers; do not emit either marker.";
+let allClosed = true;
+let resolvedAfterBlock = false;
+for (const item of items) {
+  const response = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
+    owner: item.owner,
+    repo: item.repo,
+    issue_number: item.number,
+    method: "get"
+  });
+  const issue = response && response.issue ? response.issue : response;
+  if (!issue || issue.state !== "closed" || !issue.closed_at) {
+    allClosed = false;
+    break;
+  }
+  if (Date.parse(issue.closed_at) >= blockedAt) resolvedAfterBlock = true;
+}
+if (!allClosed) return { state: { runs: ((state && state.runs) || 0) + 1 } };
+if (!resolvedAfterBlock) return { done: true, state: { alreadyClosed: true } };
+return { done: true, state: { woke: true }, send: { prompt: wakePrompt } };

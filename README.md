@@ -48,7 +48,7 @@ do not cause automatic deletion.
 | `reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
 | `dist/` | The assembled automation payloads (build artifact, not committed; `reconciler.js` is deployed as it is). |
 | `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
-| `runner/` | Source of the queue runner (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`) and recovery templates. |
+| `runner/` | Source of the queue runner (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`), recovery templates and the mechanical block-watch template (`watcher.txt`). |
 | `lib/` | Shared automation helpers (logging, API, ledger, queue protocol). |
 | `build-payload.js` | Assembles `dist/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |
@@ -124,6 +124,12 @@ idle while the automations stay loaded; it must already exist and be writable
 on the OpenCode server. After upgrading from the old dispatcher identity, the
 old `ses_dispatcher` session may remain in the workspace: it is neither
 migrated nor deleted. The reconciler manages only the system session.
+
+### Block watching
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `BLOCK_WATCH_INTERVAL` | `10 minutes` | Interval of a session-created `block-watch-*` automation, rendered into the recovery prompt by the reconciler. |
 
 ### Poller work limits
 
@@ -284,7 +290,11 @@ execution and isolation; its common execution contract lives in
 prompt explicitly forbids unsolicited completion or blocked markers. Only
 Runner's separate verification prompt requests `[DISPATCH:COMPLETED]` or
 `[DISPATCH:BLOCKED]` after the agent checks the current assignment and actual
-results.
+results. A blocked reply may carry one `blocked-by: owner/repo#N` line per
+GitHub item the session is waiting for; the runner stores them in the ledger
+for observability. The block-watch interval comes from
+`BLOCK_WATCH_INTERVAL` (default `10 minutes`), substituted into the recovery
+prompt when the reconciler renders the runner payload.
 
 Contract v2 adds `contractVersion: 2` and `ticketType: "issue" | "pr"`. The
 existing key, stamp, event, repo, number, directory, title and text remain.
@@ -423,9 +433,37 @@ not verified absence either: the marker is not trusted, and the bounded
 recovery prompt shares the same budget, so exhaustion still ends the loop. A
 session with no attributable worktree keeps the message-shape decision. A
 blocked result claims no delivery, so it needs no worktree proof: it persists
-the assignment as `blocked` and ends recovery until a new assignment arrives,
-without reporting an automation failure. A turn
-the user interrupted deliberately is preserved:
+the assignment as `blocked` and ends recovery until a block watcher or a new
+assignment wakes the session, without reporting an automation failure.
+
+### Mechanical block watching
+
+A blocked session does not depend on the runner or the GitHub poller to notice
+its blocker: the verification prompt includes a code-action template and the
+session creates its own `block-watch-*` automation through its `execute` tool
+(`tools.automation.create`). The automation is anchored to that session and
+runs every 10 minutes with no model: it reads each listed item with the GitHub
+MCP `issue_read` tool (one call works for both issues and pull requests) and
+waits until every item has `state: "closed"`. A merged pull request is closed.
+A closure whose `closed_at` predates the block is ignored, so a session that
+blocks again on an already resolved item cannot loop; a later reopen and
+re-close updates `closed_at` and wakes again. The automation stops on its own
+after sending or ignores a block whose items were all closed before it.
+
+When every item is closed after the block, the automation returns
+`done: true` and `send` with a prompt starting `[DISPATCH:UNBLOCKED]`. The
+runtime delivers this as a synthetic message (`metadata.source: "automation"`)
+and starts the session's own model, which re-reads the assignment and decides
+whether the blocker is actually resolved. The runner does not inspect GitHub:
+it only treats a synthetic automation prompt with the unblock sentinel that is
+newer than the task as a consumed wake (once per message id, so a session that
+blocks again on the same prompt does not loop), returns the record to
+`tracking`, and deletes `block-watch-*` automations for dispatcher-owned
+sessions that are no longer blocked, finished, removed, or received a new task.
+The template uses the configured `POLLER_GITHUB_MCP_SERVER` name, rendered by
+the reconciler into the prompt.
+
+A turn the user interrupted deliberately is preserved:
 the interrupt settles the turn (outcome `interrupted`, idle newer than busy),
 which stays distinguishable from a crash or shutdown that leaves the execution
 unsettled - even though the stock server retains no durable execution events
@@ -446,7 +484,10 @@ The GitHub poller registers its core tools by default. Set
 `DISPATCH_GITHUB_NOTIFICATIONS=1` when the GitHub MCP server exposes both
 `list_notifications` and `dismiss_notification`. Set this flag in the Compose
 project environment and recreate the reconciler. OpenCode validates all
-referenced tools when it registers an automation.
+referenced tools when it registers an automation; a session-created
+`block-watch-*` automation references the GitHub MCP `issue_read` tool under
+`POLLER_GITHUB_MCP_SERVER` (default `github`) and the creation fails visibly
+in the session if that server is unavailable.
 
 ## Release
 

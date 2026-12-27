@@ -45,6 +45,15 @@ const MAX_RECOVERY_RAW = "{{NUDGER_MAX_RECOVERY_PROMPTS:3}}";
 const MAX_ACTIONS = 3;
 const MARKER = "[DISPATCH:COMPLETED]";
 const BLOCKED_MARKER = "[DISPATCH:BLOCKED]";
+// The block-watch automation sends this sentinel back to its session; its
+// message is synthetic (automation-sourced), not a user message.
+const UNBLOCK_MARKER = "[DISPATCH:UNBLOCKED]";
+const BLOCK_WATCH_PREFIX = "block-watch-";
+// The mechanical watcher template embedded in the recovery prompt: the
+// blocked session creates it with its own tools.automation.create.
+const BLOCK_WATCH_CODE = /* RUNNER_TEXT:watcher */ null;
+const MAX_BLOCKERS = 16;
+const OWNED_SESSION_PATTERN = /^ses_[a-z0-9_]+_(issue|pr)_\d+_[0-9a-f]{8}$/;
 // The common execution contract heading; also identifies legacy assignments
 // that predate the dispatch metadata tag.
 const EXECUTION_CONTRACT_HEADING = "Execution contract:";
@@ -582,6 +591,48 @@ function cleanupStaleSessions(sessions, active, skip) {
   return removed;
 }
 
+// A block-watch automation is created by a blocked session itself. It wakes
+// the session once with a synthetic prompt, then stops. Delete the ones that
+// can no longer act for the current block: the session was removed or received
+// a new task (skip), the record is no longer blocked, the watcher finished, or
+// its dispatcher-owned anchor session no longer exists.
+function cleanupBlockWatchers(automations, skip, inventory) {
+  if (!Array.isArray(automations)) return;
+  const candidates = automations.filter((entry) =>
+    entry && typeof entry.id === "string" && entry.id &&
+    typeof entry.name === "string" && entry.name.indexOf(BLOCK_WATCH_PREFIX) === 0 &&
+    typeof entry.sessionID === "string" && OWNED_SESSION_PATTERN.test(entry.sessionID));
+  if (candidates.length === 0) return;
+  let records;
+  try {
+    const ledger = readLedger(RECOVERY_LEDGER);
+    records = ledger.sessions === undefined ? {} : ledger.sessions;
+    if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error("sessions is not an object");
+  } catch (err) {
+    log("block watcher cleanup skipped: recovery ledger unreadable: " + sanitize(err && err.message ? err.message : err));
+    return;
+  }
+  const known = new Set();
+  const canCheckInventory = Boolean(inventory && inventory.ok === true && Array.isArray(inventory.sessions));
+  if (canCheckInventory) {
+    for (const session of inventory.sessions) if (session && typeof session.id === "string") known.add(session.id);
+  }
+  for (const entry of candidates) {
+    const record = records[entry.sessionID];
+    const remove = skip.has(entry.sessionID) ||
+      entry.status === "done" ||
+      !record || record.status !== "blocked" ||
+      (canCheckInventory && !known.has(entry.sessionID));
+    if (!remove) continue;
+    try {
+      api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
+      log("deleted block watcher " + entry.id + " for " + entry.sessionID);
+    } catch (err) {
+      reportFailure("delete block watcher", err, entry.name);
+    }
+  }
+}
+
 // Queue contract v2 supplies a source-neutral ticket type. v3 additionally
 // moves the poller's source policy out of each entry into the poller state, so
 // the same policy is not repeated per queued ticket; the runner appends it
@@ -913,7 +964,21 @@ function pages(endpoint, stop) {
 function owned(session) {
   // Runner's deterministic ID includes service, repository, kind, number and digest.
   return session.id !== SYSTEM_SESSION && !session.parentID && !session.fork &&
-    !session.time?.archived && /^ses_[a-z0-9_]+_(issue|pr)_\d+_[0-9a-f]{8}$/.test(session.id);
+    !session.time?.archived && OWNED_SESSION_PATTERN.test(session.id);
+}
+
+// A blocker reference declared in a blocked-by line.
+function validBlockerRef(ref) {
+  return typeof ref === "string" && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+#[1-9][0-9]*$/.test(ref);
+}
+
+// A block-watch automation wakes its session with a synthetic message whose
+// text starts with the unblock sentinel.
+function isUnblockWake(message) {
+  if (!message || message.type !== "synthetic") return false;
+  const metadata = message.metadata;
+  if (!metadata || typeof metadata !== "object" || metadata.source !== "automation") return false;
+  return typeof message.text === "string" && message.text.trimStart().startsWith(UNBLOCK_MARKER);
 }
 
 function recoveryMessage(message) {
@@ -949,7 +1014,23 @@ function isPendingTask(item) {
 
 // The accepted terminal reply of a settled assignment: "completed" or
 // "blocked". A final reply must contain only the exact marker, not tool output
-// or other text.
+// or other text. A blocked reply may continue on following lines with one
+// blocked-by line per GitHub item the session is waiting for.
+function parseBlockedMarker(text) {
+  const lines = text.split(/\r?\n/);
+  if (lines[0].trim() !== BLOCKED_MARKER) return null;
+  const blockers = [];
+  for (let index = 1; index < lines.length; index += 1) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    const match = /^blocked-by:\s*(\S+)$/.exec(line);
+    if (!match || !validBlockerRef(match[1])) return null;
+    if (!blockers.includes(match[1])) blockers.push(match[1]);
+  }
+  if (blockers.length > MAX_BLOCKERS) return null;
+  return blockers;
+}
+
 function finalMarker(messages, task) {
   const idle = messages.find(m => m.type === "idle");
   const assistant = messages.find(m => m.type === "assistant");
@@ -961,8 +1042,9 @@ function finalMarker(messages, task) {
   if (assistant.content.some(p => p.type === "tool")) return null;
   const parts = assistant.content.filter(p => p.type === "text");
   const text = parts.map(p => p.text || "").join("").trim();
-  if (text === MARKER) return "completed";
-  if (text === BLOCKED_MARKER) return "blocked";
+  if (text === MARKER) return { marker: "completed" };
+  const blockers = parseBlockedMarker(text);
+  if (blockers) return { marker: "blocked", blockers };
   return null;
 }
 
@@ -1098,6 +1180,7 @@ function recoveryEvidence(session, messages, task, markerState, evidence) {
   const lines = [
     "- Execution outcome: " + (session.outcome || "unknown"),
     "- Completion marker: " + marker,
+    "- Current time: " + new Date().toISOString(),
     "- Last assistant reply: " + (reply ? sanitize(reply).slice(0, 300) : "none")
   ];
   if (!evidence) {
@@ -1151,7 +1234,9 @@ function recoverSessions(sessions, active, skip) {
   if (!records || typeof records !== "object" || Array.isArray(records)) throw new Error("ledger corrupt: sessions");
   for (const record of Object.values(records)) {
     if (!record || typeof record.taskId !== "string" || !Number.isSafeInteger(record.recoveryPrompts) ||
-        record.recoveryPrompts < 0 || !["tracking", "blocked", "exhausted"].includes(record.status)) {
+        record.recoveryPrompts < 0 || !["tracking", "blocked", "exhausted"].includes(record.status) ||
+        (record.blockers !== undefined && (!Array.isArray(record.blockers) || !record.blockers.every(validBlockerRef))) ||
+        (record.lastWake !== undefined && (typeof record.lastWake !== "string" || !record.lastWake))) {
       throw new Error("ledger corrupt: recovery record");
     }
   }
@@ -1181,6 +1266,11 @@ function recoverSessions(sessions, active, skip) {
       // idle marker and the pending-prompt reconciliation never look older.
       const messages = pages(endpoint + "/message?limit=100&order=desc", isTask);
       const task = messages.find(isTask);
+      // A block-watch automation sends a synthetic prompt into the session
+      // when its watched items close. Only a message newer than the task can
+      // lift the current block.
+      const taskIndex = task ? messages.indexOf(task) : messages.length;
+      const wake = messages.slice(0, taskIndex).find(isUnblockWake) || null;
       // A newer non-recovery user message is direct human conversation, not a
       // dispatched assignment: leave the session to the human until the next
       // assignment arrives.
@@ -1197,7 +1287,16 @@ function recoverSessions(sessions, active, skip) {
         taskId, recoveryPrompts: 0, status: "tracking", nativeWake: null
       };
       records[session.id] = record;
-      if (record.status === "blocked") continue;
+      if (record.status === "blocked") {
+        // One consumed wake per blocked state: a session that blocks again on
+        // the same synthetic prompt stays blocked instead of looping.
+        if (!wake || wake.id === record.lastWake) continue;
+        record.status = "tracking";
+        record.lastWake = wake.id;
+        delete record.blockers;
+        save();
+        log("block-watch reported the blocker closed; resuming " + session.id);
+      }
       if (record.status === "exhausted") {
         // Persisted exhaustion is terminal for this assignment, even if the limit changes.
         if (!DRY) {
@@ -1225,18 +1324,19 @@ function recoverSessions(sessions, active, skip) {
       // annotate the prompt, never block. An unreadable managed worktree is
       // not verified absence either: it shares the recovery budget, which
       // bounds the loop. A blocked result claims nothing and ends recovery
-      // until a new assignment arrives.
+      // until a block watcher or a new assignment wakes the session.
       let markerState = null;
       const terminal = !inbox.length && settled && current.outcome === "succeeded" && task
         ? finalMarker(messages, task) : null;
-      if (terminal === "blocked") {
+      if (terminal && terminal.marker === "blocked") {
         record.status = "blocked";
+        record.blockers = terminal.blockers;
         delete record.pendingPrompt;
         save();
         log("session reported blocked: " + session.id);
         continue;
       }
-      if (terminal === "completed") {
+      if (terminal && terminal.marker === "completed") {
         const read = readEvidence();
         if (!read || read.state === "delivered") continue;
         markerState = read.state;
@@ -1317,7 +1417,10 @@ function recoverSessions(sessions, active, skip) {
       actions++;
       const accepted = data(api("post", endpoint + "/prompt", {
         id,
-        text: fillPlaceholders(NUDGE, { evidence: recoveryEvidence(current, messages, task, markerState, readEvidence()) }),
+        text: fillPlaceholders(NUDGE, {
+          evidence: recoveryEvidence(current, messages, task, markerState, readEvidence()),
+          watch_code: BLOCK_WATCH_CODE.trimEnd()
+        }),
         metadata: { nudgerRecovery: true, taskId }, resume: true
       }), "recovery prompt", false);
       if (accepted.id !== id) throw new Error("unexpected recovery prompt ID");
@@ -1373,6 +1476,7 @@ function pass() {
       recoveryReports.flushFailures();
     }
   }
+  cleanupBlockWatchers(list, skip, inventory);
   // The machine protocol is published last, after the delivery ledger is
   // durable: a lost acknowledgement only delays a prune, while the next pass
   // publishes the same entries again from the ledger. console.log is the
