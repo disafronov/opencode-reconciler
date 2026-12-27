@@ -50,14 +50,23 @@ const MAX_ACTIONS = 3;
 // A blocked session is woken by a synthetic message from its block-watch
 // automation (identified by the automation name prefix).
 const BLOCK_WATCH_PREFIX = "block-watch-";
-// The mechanical watcher template owned by the dispatcher. The session only
-// returns the structured JSON result; the dispatcher renders this template
-// into a per-session automation and manages its lifecycle.
-const BLOCK_WATCH_CODE = /* DISPATCHER_TEXT:watcher */ null;
+// The mechanical GitHub watcher template owned by the dispatcher. The session
+// only returns the structured JSON result; the dispatcher renders a backend
+// template into a per-session automation and manages its lifecycle.
+const BLOCK_WATCH_CODE = /* DISPATCHER_TEXT:watcher.github */ null;
 const WAKE_PROMPT = /* DISPATCHER_TEXT:wake */ null;
 const BLOCK_WATCH_INTERVAL = "{{BLOCK_WATCH_INTERVAL:10 minutes}}";
 const BLOCK_WATCH_EXPIRES = "in 7 days";
 const BLOCK_WATCH_MCP_SERVER = "{{POLLER_GITHUB_MCP_SERVER:github}}";
+// Watcher templates are selected by the blocker's MCP namespace prefix (a
+// backend namespace is the prefix or starts with prefix- or prefix_). The
+// configured GitHub MCP server name is also a GitHub namespace so a renamed
+// deployment keeps its template. Adding a backend needs only its template file
+// and one entry here.
+const BLOCK_WATCH_PREFIXES = [
+  { prefix: "github", template: BLOCK_WATCH_CODE },
+  { prefix: BLOCK_WATCH_MCP_SERVER, template: BLOCK_WATCH_CODE }
+];
 const MAX_BLOCKERS = 16;
 const OWNED_SESSION_PATTERN = /^ses_[a-z0-9_]+_(issue|pr)_\d+_[0-9a-f]{8}$/;
 // The common execution contract heading; also identifies legacy assignments
@@ -607,25 +616,35 @@ function watcherName(sessionID) {
   return BLOCK_WATCH_PREFIX + sessionID;
 }
 
+// The watcher template whose MCP namespace prefix matches the blocker's
+// namespace, or null for an unknown backend. The longest matching prefix wins.
+function watcherTemplate(mcp) {
+  let best = null;
+  for (const entry of BLOCK_WATCH_PREFIXES) {
+    if (!entry.template) continue;
+    if (mcp !== entry.prefix && !mcp.startsWith(entry.prefix + "-") && !mcp.startsWith(entry.prefix + "_")) continue;
+    if (!best || entry.prefix.length > best.prefix.length) best = entry;
+  }
+  return best ? best.template : null;
+}
+
 function watcherCode(sessionID, record) {
-  if (!BLOCK_WATCH_CODE) throw new Error("block watcher template missing");
   if (!Array.isArray(record.blockers) || record.blockers.length === 0) {
     throw new Error("blocked record has no blockers");
   }
-  const items = record.blockers.map((blocker) => {
-    const [owner, repo] = blocker.path.split("/");
-    return {
-      owner,
-      repo,
-      number: blocker.number,
-      display: blocker.mcp + ":" + blocker.path + "#" + blocker.type + "/" + blocker.number
-    };
-  });
   const mcp = record.blockers[0].mcp;
   if (!record.blockers.every((blocker) => blocker.mcp === mcp)) {
     throw new Error("blocked record mixes MCP servers");
   }
-  const code = BLOCK_WATCH_CODE
+  const template = watcherTemplate(mcp);
+  if (!template) throw new Error("block watcher template missing for MCP server " + mcp);
+  const items = record.blockers.map((blocker) => ({
+    path: blocker.path,
+    type: blocker.type,
+    number: blocker.number,
+    display: blocker.mcp + ":" + blocker.path + "#" + blocker.type + "/" + blocker.number
+  }));
+  const code = template
     .replace("__ITEMS__", JSON.stringify(items))
     .replace("__BLOCKED_AT__", String(Number.isFinite(record.blockedAtMs) ? record.blockedAtMs : Date.now()))
     .replace("__MCP__", JSON.stringify(mcp))
@@ -1200,12 +1219,12 @@ function parseDispatcherResult(text) {
     }
     if (!validBlocker(raw)) {
       if (typeof raw.mcp !== "string" || !/^[A-Za-z0-9_.-]+$/.test(raw.mcp)) return fail("mcp must be an MCP server name");
-      if (raw.mcp !== BLOCK_WATCH_MCP_SERVER) return fail("mcp is not a configured MCP server (" + BLOCK_WATCH_MCP_SERVER + ")");
+      if (!watcherTemplate(raw.mcp)) return fail("mcp is not a configured MCP server");
       if (typeof raw.path !== "string" || !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(raw.path)) return fail("path must be owner/repo");
       if (typeof raw.type !== "string" || raw.type.length === 0 || raw.type.length > 128 || /[\s\u0000-\u001f]/.test(raw.type)) return fail("type must be a non-empty token");
       if (!Number.isSafeInteger(raw.number) || raw.number < 1) return fail("number must be a positive integer");
     }
-    if (raw.mcp !== BLOCK_WATCH_MCP_SERVER) return fail("mcp is not a configured MCP server (" + BLOCK_WATCH_MCP_SERVER + ")");
+    if (!watcherTemplate(raw.mcp)) return fail("mcp is not a configured MCP server");
     const key = [raw.mcp, raw.path, raw.type, raw.number].join("|");
     if (seen.has(key)) continue;
     seen.add(key);

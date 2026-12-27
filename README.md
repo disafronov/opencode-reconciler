@@ -48,7 +48,7 @@ do not cause automatic deletion.
 | `reconciler.js` | One reconciliation pass (supports `--dry-run`, `--once`, `--rebuild-session`). |
 | `dist/` | The assembled automation payloads (build artifact, not committed; `reconciler.js` is deployed as it is). |
 | `poller/github/` | Source of the GitHub work poller (`code.js`) and its task policy (`instructions.txt`); poller backends live in their own subdirectories. |
-| `dispatcher/` | Source of the queue dispatcher (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`), nudge and wake prompts (`nudge.txt`, `exhausted.txt`, `wake.txt`) and the mechanical block-watch template (`watcher.js`). |
+| `dispatcher/` | Source of the queue dispatcher (`code.js`), its common execution contract (`instructions.txt`), per-event-source guidance (`sources.json`), nudge and wake prompts (`nudge.txt`, `exhausted.txt`, `wake.txt`) and the backend-specific mechanical block-watch templates (`watcher.github.js`, selected by MCP namespace prefix). |
 | `lib/` | Shared automation helpers (logging, API, ledger, queue protocol). |
 | `build-payload.js` | Assembles `dist/` from the sources. |
 | `poller-harness.js` | Mock-based poller scenarios (loop avoidance, queueing). |
@@ -464,14 +464,17 @@ The dispatcher creates and owns the `block-watch-*` automations from the
 validated `dispatcher.blocked` list; sessions only return data and never
 generate automation code. One watcher is created per blocked session, anchored
 to that session, with a deterministic `block-watch-<sessionID>` name and a
-static mechanical code-action template rendered with the configured MCP server
-name (`POLLER_GITHUB_MCP_SERVER`, default `github`), the watch interval
-(`BLOCK_WATCH_INTERVAL`, default `10 minutes`) and the baseline block time.
-The watcher runs with no model: it reads each item through the GitHub MCP
-`issue_read` tool and waits until every item has `state: "closed"` with
-`closed_at` at or after the baseline. A merged pull request is closed; a
-closure before the block is ignored, so re-blocking on an already resolved item
-cannot loop.
+backend-specific static mechanical code-action template selected by the
+blocker's MCP namespace prefix. The template is rendered with the configured
+MCP server name (`POLLER_GITHUB_MCP_SERVER`, default `github`), the watch
+interval (`BLOCK_WATCH_INTERVAL`, default `10 minutes`) and the baseline block
+time. The GitHub template (`dispatcher/watcher.github.js`) runs with no model:
+it derives `owner`/`repo` from each generic blocker item, reads each item
+through the GitHub MCP `issue_read` tool and waits until every item has
+`state: "closed"` with `closed_at` at or after the baseline. A merged pull
+request is closed; a closure before the block is ignored, so re-blocking on an
+already resolved item cannot loop. Adding another MCP backend requires only its
+watcher template file and one entry in the dispatcher's prefix mapping.
 
 When every item closes after the baseline, the watcher sends one synthetic
 synthetic wake prompt to its session and stops. The session re-reads

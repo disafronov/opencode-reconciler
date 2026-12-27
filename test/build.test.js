@@ -31,6 +31,14 @@ test("a text template becomes a string and a json template an object", (t) => {
   assert.match(code, /const B = \{"ci":"x"\};/);
 });
 
+test("a dotted template name is embedded", (t) => {
+  const file = program(t,
+    "const W = /* DISPATCHER_TEXT:watcher.github */ null;\n",
+    { "watcher.github.js": "const github = true;\n" });
+  const code = embedTexts(file, "dispatcher", ["watcher.github"]);
+  assert.match(code, /const W = "const github = true;";/);
+});
+
 test("a missing required marker fails the build", (t) => {
   const file = program(t, "const A = 1;\n", { "instructions.txt": "x" });
   assert.throws(() => embedTexts(file, "dispatcher", ["instructions"]),

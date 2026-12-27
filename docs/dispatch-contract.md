@@ -155,11 +155,13 @@ machine-readable result on an inactive session means a nudge.
   generate automation code.
 - From a validated `blocked` list the dispatcher creates one watcher automation
   for the blocked record, anchored to the blocked session, with a
-  deterministic name and a static mechanical code-action template (no model
-  call).
+  deterministic name and a backend-specific static mechanical code-action
+  template (no model call), selected by the blocker's MCP namespace prefix.
 - Template parameters come from deployment rendering: MCP server name
   (`POLLER_GITHUB_MCP_SERVER`, etc.), watch interval
-  (`BLOCK_WATCH_INTERVAL`, default `10 minutes`), expiry.
+  (`BLOCK_WATCH_INTERVAL`, default `10 minutes`), expiry. The common
+  dispatcher passes generic blocker items; each backend template knows how to
+  read its item state.
 - The watcher reads item state through the named MCP adapter and wakes the
   session with one synthetic wake prompt from its block-watch automation when every item is
   closed after the baseline time; then it stops.
