@@ -3,13 +3,8 @@ const blockedAt = __BLOCKED_AT__;
 const refs = items.map(function (item) {
   return item.display;
 }).join(", ");
-const wakePrompt = "[DISPATCH:UNBLOCKED]\nBlocked item(s) are now closed: " + refs +
-  ". Re-read the original assignment and its current discussion, verify the blocker is actually resolved, and continue." +
-  " Your final reply must be only the dispatcher JSON object with root key dispatcher:" +
-  " {\"dispatcher\":{\"status\":\"completed\"}} if the assignment is fully and correctly completed, or" +
-  " {\"dispatcher\":{\"status\":\"blocked\",\"blocked\":[{\"mcp\":\"...\",\"path\":\"...\",\"type\":\"...\",\"number\":0}]}}" +
-  " with a non-empty machine blocker list if still blocked. Use OpenCode's question/form mechanism when waiting for a human." +
-  " Otherwise explain the unresolved blockers without returning a dispatcher result.";
+const wakePrompt = "Blocked item(s) are now closed: " + refs +
+  ". Re-read the task and its discussion, verify the blocker is resolved, and continue.";
 let allClosed = true;
 let resolvedAfterBlock = false;
 for (const item of items) {

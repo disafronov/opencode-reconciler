@@ -725,7 +725,7 @@ test("dispatcher ignores the turn outcome when a valid result is present", () =>
 });
 test("dispatcher nudges every inactive session without a valid result", () => {
   for (const outcome of ["succeeded", "failed", "interrupted"]) {
-    for (const reply of ["still working", "[DISPATCH:COMPLETED]", "[DISPATCH:BLOCKED]"]) {
+    for (const reply of ["still working", "DISPATCH:COMPLETED", "DISPATCH:BLOCKED"]) {
       const messages = resultMessages(reply, { outcome });
       const accept = {["post " + DISPATCH_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })};
       const result = runNudger(new Map(), nudgerApi(accept, { messages, session: { outcome } }));
@@ -754,8 +754,9 @@ test("dispatcher accepts the structured blocked result and creates its own watch
   assert.match(payload.action.code, /tools\["github"\]\.issue_read/);
   assert.match(payload.action.code, /"owner":"owner","repo":"repo","number":123/);
   assert.match(payload.action.code, /blockedAt = 3;/);
-  assert.match(payload.action.code, /\[DISPATCH:UNBLOCKED\]/);
-  assert.match(payload.action.code, /dispatcher/);
+  assert.match(payload.action.code, /Blocked item\(s\) are now closed/);
+  assert.doesNotMatch(payload.action.code, /DISPATCH:/);
+  assert.doesNotMatch(payload.action.code, /"dispatcher"|"completed"|"blocked"/);
 });
 test("dispatcher uses the configured MCP server name and watch interval", () => {
   const reply = JSON.stringify({ dispatcher: { status: "blocked", blocked: [{ mcp: "mygh", path: "owner/repo", type: "issue", number: 123 }] } });
@@ -813,11 +814,23 @@ test("the recovery prompt documents the JSON result contract in fenced blocks", 
   const result = runNudger(new Map(), nudgerApi());
   const text = recoveryCalls(result.calls)[0].payload.text;
   assert.match(text, /Current time:/);
+  assert.match(text, /exactly two dispatcher results: completed or blocked/);
+  assert.match(text, /No other outcomes, explanations or edge cases are checked/);
+  assert.match(text, /nudged again with the validation error/);
+  assert.doesNotMatch(text, /Otherwise explain/);
+  assert.match(text, /Return only one JSON object with the root key "dispatcher" and nothing else/);
   assert.match(text, /```json/);
   assert.match(text, /"dispatcher": \{ "status": "completed" \}/);
   assert.match(text, /"status": "blocked"/);
   assert.match(text, /"mcp": "<configured MCP server>"/);
+  assert.match(text, /"path": "<owner\/repo>"/);
+  assert.match(text, /"type": "<item type from MCP>"/);
+  assert.match(text, /"number": <positive integer>/);
+  assert.match(text, /<possible second and more object with the same fields for another blocking item>/);
+  assert.doesNotMatch(text, /"number": 0\b/);
+  assert.match(text, /blocked is a non-empty array, one object per blocking item/);
   assert.doesNotMatch(text, /tools\.automation\.create/);
+  assert.doesNotMatch(text, /question\/form|Waiting for a human|external action/);
   assert.match(text, /Result validation error: the final reply is not valid JSON/);
 });
 test("dispatcher deletes its watcher when the assignment completes", () => {
@@ -880,7 +893,7 @@ test("dispatcher ignores a blocked result that is superseded by a wake and new r
   const first = runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
   const watcher = { ...automationCreates(first.calls)[0].payload, id: "aut_watch", status: "done" };
   const wake = {
-    id: "msg_wake", type: "synthetic", text: "[DISPATCH:UNBLOCKED]\nBlocked item(s) are now closed: github:owner/repo#issue/123",
+    id: "msg_wake", type: "synthetic", text: "Blocked item(s) are now closed: github:owner/repo#issue/123",
     metadata: { source: "automation", automation: { id: "aut_watch", name: "block-watch-1", run: 1 } }, time: { created: 8 }
   };
   const messages = [
@@ -902,7 +915,7 @@ test("dispatcher nudges when a wake produced no new assistant result", () => {
   const files = new Map();
   runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
   const wake = {
-    id: "msg_wake", type: "synthetic", text: "[DISPATCH:UNBLOCKED]\nBlocked item(s) are now closed",
+    id: "msg_wake", type: "synthetic", text: "Blocked item(s) are now closed",
     metadata: { source: "automation", automation: { id: "aut_watch", name: "block-watch-1", run: 1 } }, time: { created: 8 }
   };
   const messages = [
@@ -962,6 +975,17 @@ test("dispatcher reports corrupt ledger", () => {
 test("dispatcher migrates legacy blocked-by ledger records back to tracking", () => {
   const files = new Map([["/state/nudger.json", JSON.stringify({ sessions: { [DISPATCH_ID]: {
     taskId: "msg_task", recoveryPrompts: 0, status: "blocked", nativeWake: null, blockers: ["owner/repo#1"]
+  } } })]]);
+  const accept = {["post " + DISPATCH_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })};
+  const result = runNudger(files, nudgerApi(accept));
+  assert.equal(recoveryCalls(result.calls).length, 1);
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
+  assert.equal(record.status, "tracking");
+  assert.equal(record.blockers, undefined);
+});
+test("dispatcher migrates a blocked record with an empty blocker list back to tracking", () => {
+  const files = new Map([["/state/nudger.json", JSON.stringify({ sessions: { [DISPATCH_ID]: {
+    taskId: "msg_task", recoveryPrompts: 0, status: "blocked", nativeWake: null, blockers: []
   } } })]]);
   const accept = {["post " + DISPATCH_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })};
   const result = runNudger(files, nudgerApi(accept));
@@ -1127,11 +1151,10 @@ test("block watcher wakes once when every listed item closed after the block", a
   const result = await runBlockWatch(watcherCode([WATCH_ITEM], Date.parse("2026-01-01T00:00:00Z")), tools);
   assert.deepEqual(calls, [{ owner: "owner", repo: "repo", issue_number: 123, method: "get" }]);
   assert.equal(result.done, true);
-  assert.match(result.send.prompt, /^\[DISPATCH:UNBLOCKED\]/);
+  assert.match(result.send.prompt, /^Blocked item\(s\) are now closed:/);
   assert.match(result.send.prompt, /github:owner\/repo#issue\/123/);
-  assert.match(result.send.prompt, /"dispatcher"/);
-  assert.match(result.send.prompt, /"completed"/);
-  assert.match(result.send.prompt, /"blocked"/);
+  assert.doesNotMatch(result.send.prompt, /"completed"|"blocked"|dispatcher/i);
+  assert.doesNotMatch(result.send.prompt, /DISPATCH:/);
 });
 test("block watcher waits while an item is still open", async () => {
   const result = await runBlockWatch(watcherCode([WATCH_ITEM], Date.parse("2026-01-01T00:00:00Z")),

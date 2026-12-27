@@ -161,7 +161,7 @@ machine-readable result on an inactive session means a nudge.
   (`POLLER_GITHUB_MCP_SERVER`, etc.), watch interval
   (`BLOCK_WATCH_INTERVAL`, default `10 minutes`), expiry.
 - The watcher reads item state through the named MCP adapter and wakes the
-  session with one synthetic `[DISPATCH:UNBLOCKED]` message when every item is
+  session with one synthetic wake prompt from its block-watch automation when every item is
   closed after the baseline time; then it stops.
 - The synthetic wake starts a normal session turn that must return a new
   dispatcher JSON result. The dispatcher validates it again; an unchanged
