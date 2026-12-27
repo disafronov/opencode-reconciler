@@ -10,14 +10,17 @@ const { test } = require("node:test");
 
 const {
   cli,
+  createAutomation,
   createSession,
   drain,
   inbox,
+  listAutomations,
   messages,
   mockProvider,
   ownedSessionID,
   readLedger,
   recoveryMessages,
+  runAutomationNow,
   runRunner,
   sandbox,
   sessionInfo,
@@ -220,6 +223,48 @@ test("a blocked reply stops recovery without a failure report", { timeout: 18000
 
   runRunner(box, server);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
+});
+
+test("a block watcher synthetic prompt resumes a blocked session and is cleaned up", { timeout: 180000 }, async (t) => {
+  const box = sandbox(t);
+  const mock = await mockProvider(t);
+  writeConfig(box, mock.url);
+  const server = await startServer(t, box);
+  await createSystemSession(server);
+  mock.script((body, index) => ({
+    text: index === 0 ? "blocked on upstream" : index === 1 ? BLOCKED : MARKER,
+  }));
+
+  const { session } = await ownedSession(server);
+  const sinceRecovery = Date.now();
+  runRunner(box, server);
+  await drain(server, session.id, { since: sinceRecovery });
+  runRunner(box, server);
+  assert.equal(readLedger(box).sessions[session.id].status, "blocked");
+
+  // What the blocked session creates for itself: a code automation anchored to
+  // its session that sends one unblocking prompt and stops. Only its delivery
+  // mechanism is exercised here; the template itself is pinned by unit tests.
+  const watcher = await createAutomation(server, {
+    name: "block-watch-test",
+    sessionID: session.id,
+    trigger: { type: "every", every: "15 seconds" },
+    action: {
+      type: "code",
+      code: "return { done: true, state: { woke: true }, send: { prompt: \"[DISPATCH:UNBLOCKED]\\nBlocked item closed\" } };",
+    },
+  });
+  const sinceWake = Date.now();
+  await runAutomationNow(server, watcher.id);
+  await drain(server, session.id, { since: sinceWake });
+  runRunner(box, server);
+
+  const record = readLedger(box).sessions[session.id];
+  assert.equal(record.status, "tracking");
+  assert.ok(record.lastWake && record.lastWake.startsWith("msg_aut_"), "the synthetic automation message was consumed");
+  assert.equal(recoveryMessages(await messages(server, session.id)).length, 1, "no extra recovery prompt was sent");
+  const remaining = await listAutomations(server);
+  assert.equal(remaining.some((entry) => entry.id === watcher.id), false, "the finished watcher is deleted");
 });
 
 test("a direct interactive message pauses recovery nudges", { timeout: 120000 }, async (t) => {

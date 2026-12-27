@@ -4,6 +4,13 @@ Observed evidence at the time of this prompt:
 {evidence}
 If and only if the assignment is fully and correctly completed, return exactly:
 [DISPATCH:COMPLETED]
-If the assignment cannot proceed until an external action or a human reply happens, return exactly:
-[DISPATCH:BLOCKED]
-The final response must contain nothing else. Otherwise explain the unresolved blockers; do not emit either marker.
+If the assignment cannot proceed until an external action or a human reply happens:
+- When waiting for one or more GitHub issues or pull requests to close, first create one mechanical block-watch automation for this session with the execute tool. It must run without a model, check whether every listed item is closed, and send one prompt back to this session when they are:
+  1. Call tools.automation.create with trigger { type: "every", every: "{{BLOCK_WATCH_INTERVAL:10 minutes}}" }, expires: "in 7 days", a unique name starting with "block-watch-", and action.code copied from the template below. Replace the sample items, replace the sample blockedAt timestamp with the Current time from the evidence above (leaving the sample timestamp disables the wake), and keep the tool name exactly as shown.
+  2. Verify the create call succeeded and returned an automation id before replying. If it failed, report the failure in the task thread and do not claim the blocker is watched.
+  3. Return [DISPATCH:BLOCKED] followed by one blocked-by line per watched item:
+blocked-by: owner/repo#123
+- When the block is not waiting for a GitHub item to close (for example a human reply in this thread), do not create an automation: return only [DISPATCH:BLOCKED].
+The final response must contain nothing else besides the marker and those blocked-by lines. Otherwise explain the unresolved blockers; do not emit either marker.
+Block-watch action.code template:
+{watch_code}
