@@ -1,0 +1,187 @@
+# Dispatch contract and invariants
+
+Status: draft / brainstorming record. This file records agreed requirements
+and anti-requirements for the OpenCode ticket dispatch system; it does not by
+itself change the deployed automations.
+
+## Scope
+
+- Primary requirement: work on tickets from external hostings (GitHub, GitLab
+  and similar), with a source adapter per hosting.
+- No external dispatcher service: dispatch state and logic stay inside
+  OpenCode. The reconciler only converges the system session and automation
+  definitions.
+- No business-logic plugin that owns queues or session state. Any OpenCode
+  plugin is at most a thin local hook/tool layer.
+- Ownership stays with OpenCode-native components:
+  - `reconciler` converges desired state only;
+  - `poller-<forge>` turns external events into queued work;
+  - `runner` is the dispatcher: sessions, worktrees, delivery, recovery,
+    cleanup and block-watch automations;
+  - sessions execute ticket work and report a structured result.
+
+## Dispatcher state machine
+
+For a dispatcher-owned session there are exactly three states:
+
+1. **active** (present in `/api/session/active`) -> skip. Never touch it.
+2. **completed** (valid `dispatcher` result with `status: "completed"`) ->
+   accept and stop touching the session for this assignment. The dispatcher
+   does not verify whether the work is actually complete: the session/model is
+   responsible for verifying its own work before emitting `completed`;
+   acceptance is structural only.
+3. **blocked** (valid `dispatcher` result with `status: "blocked"` and a
+   non-empty machine blocker list) -> the runner itself creates and owns the
+   watchers; recovery pauses until a wake, then the state machine runs again.
+
+Anything else is not a state: no result, malformed JSON, validation failure,
+empty/invalid blocker list, failed or interrupted run without a valid result,
+or any other unacceptable outcome -> the model is nudged with a recovery
+prompt naming the problem and showing the expected JSON. Repeated failures
+consume the recovery budget and end in exhaustion/reporting.
+
+There is no fourth state. `failed`, `interrupted`, waiting for a human,
+unfinished work and invalid output are not dispatcher states: an inactive
+session without a valid `dispatcher` result is simply nudged.
+
+## Active-session invariant (hard)
+
+- The dispatcher never touches an active session.
+- A session is active when it is present in `GET /api/session/active`.
+- The reason for activity does not matter: running turn, tool calls, retry,
+  pending permission, or a pending human question/form.
+- While a session is active, the dispatcher performs none of:
+  - recovery nudges;
+  - accepting or rejecting a result;
+  - ledger status transitions;
+  - creating or deleting block-watch automations;
+  - prompt delivery, relocation, worktree or session cleanup.
+- Active state is checked immediately before any mutation, not only from the
+  start-of-pass snapshot. If a session became active, it is deferred.
+- Dispatcher work happens only on inactive sessions (absent from
+  `/api/session/active`).
+
+### Human questions are OpenCode-native
+
+- Waiting for a human is not a dispatcher status and has no blocker object.
+- The session uses OpenCode's own question/form mechanism. A pending question
+  keeps the session active; the dispatcher simply ignores it until the human
+  answers or cancels and the session becomes inactive again.
+
+### Observed runtime behavior (OpenCode 2.6.6)
+
+- Settled session outcomes are exactly `succeeded`, `failed`, `interrupted`
+  (no `completed` outcome in OpenCode; `completed` is the dispatcher result
+  status).
+- A pending `question` leaves the session in `/api/session/active` as
+  `{"type":"running"}`, with no `outcome`, no idle message, and a pending form
+  at `GET /api/session/{sessionID}/form` (`metadata.kind: "question"`). The
+  outcome appears only after the question is answered or cancelled and the
+  turn settles.
+
+### Inactive state and machine-readable result
+
+"Inactive" is defined by absence from `GET /api/session/active`. The
+dispatcher only works with inactive sessions; active sessions are never
+touched.
+
+For an inactive session the dispatcher does not branch on why it stopped
+(`succeeded`, `failed`, `interrupted` are informational only). The only rule
+that matters:
+
+- If the session produced a valid machine-readable `dispatcher` JSON result,
+  apply it (`completed`, or `blocked` with machine blockers).
+- If it did not produce one (missing, invalid, or no result at all),
+  regardless of the OpenCode turn outcome (succeeded, failed, interrupted,
+  crash), the session is nudged again through the normal recovery prompt,
+  bounded by the existing recovery budget/exhaustion rules.
+
+The turn outcome, settlement state and structured error may be stored in the
+ledger for diagnostics, but they do not change the decision: no
+machine-readable result on an inactive session means a nudge.
+
+## Session result contract
+
+- Only when the dispatcher explicitly asks for a result, the final assistant
+  reply is one JSON object.
+- The root object has exactly one key: `dispatcher`.
+- Allowed statuses: `completed` and `blocked` only.
+- `completed` has no `blocked` field:
+
+```json
+{ "dispatcher": { "status": "completed" } }
+```
+
+- `blocked` requires a non-empty `blocked` array. An empty list or a missing
+  field is invalid. Each element has exactly four required fields:
+
+```json
+{
+  "dispatcher": {
+    "status": "blocked",
+    "blocked": [
+      { "mcp": "github", "path": "disafronov/pitlane", "type": "issue", "number": 4 }
+    ]
+  }
+}
+```
+
+- Field rules:
+  - `mcp`: configured MCP server namespace, as used in `tools["<mcp>"]`;
+    unknown adapters are rejected.
+  - `path`: project path in that hosting (GitHub `owner/repo`, GitLab nested
+    path allowed).
+  - `type`: opaque non-empty string; the dispatcher does not normalize or
+    interpret it, the MCP/adapter decides what it means. No enum.
+  - `number`: positive integer.
+- The list contains machine-checkable blockers only. There is no human
+  blocker type and no prose parsing.
+- Several blockers use AND semantics: the block clears when every item
+  matches its closing condition after the result acceptance time.
+- Invalid results (including a `blocked` that fails validation: malformed
+  JSON, missing/empty `blocked`, unknown `mcp`, bad `path`/`number`, etc.) are
+  not accepted. The inactive session is nudged again with the validation error
+  and the contract example shown in a markdown code block, so it can correct
+  its result. Repeated invalid results consume the normal recovery budget and
+  end in exhaustion/report.
+- The dispatcher's goal is to drive the session to consciously emit
+  `completed`. Once a valid `completed` result is accepted for the assignment,
+  the dispatcher leaves the session alone: no further nudges, no watcher, no
+  recovery for that assignment. A `blocked` result only pauses recovery while
+  its machine watchers wait; after a wake the same rule applies again.
+
+## Blocker watching (agreed direction, not yet implemented)
+
+- The runner-dispatcher owns all `block-watch-*` automations. Sessions do not
+  generate automation code.
+- From a validated `blocked` list the runner creates one watcher automation
+  for the blocked record, anchored to the blocked session, with a
+  deterministic name and a static mechanical code-action template (no model
+  call).
+- Template parameters come from deployment rendering: MCP server name
+  (`POLLER_GITHUB_MCP_SERVER`, etc.), watch interval
+  (`BLOCK_WATCH_INTERVAL`, default `10 minutes`), expiry.
+- The watcher reads item state through the named MCP adapter and wakes the
+  session with one synthetic `[DISPATCH:UNBLOCKED]` message when every item is
+  closed after the baseline time; then it stops.
+- The runner consumes a wake once per message id, returns the record to
+  tracking, and reports automation failures to the system session.
+- Cleanup deletes watchers when the assignment is replaced (new task
+  delivered), the session is removed, the watcher is done, the record is
+  exhausted, or it expires. Cleanup never deletes an active watcher merely
+  because the record is tracking or the session is active.
+
+## Anti-requirements
+
+- No external dispatcher service or second state owner.
+- No plugin that owns queues, sessions or dispatch state.
+- No `blocked` status without machine-checkable blockers.
+- No human/external blocker objects or separate waiting status in the
+  dispatcher contract.
+- No parsing of prose or free-form markers for dispatch decisions; the
+  structured `dispatcher` JSON is the only result input.
+- No session-generated watcher code and no watcher deletion based only on
+  `status == tracking`.
+- The dispatcher does not verify completion evidence (git/worktree/PR); the
+  model verifies its own work and the dispatcher only validates the result
+  shape.
