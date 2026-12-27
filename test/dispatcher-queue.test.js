@@ -376,6 +376,49 @@ test("an acknowledgement-only pass persists the ledger atomically", (t) => {
   assert.deepEqual(fs.readdirSync(box.state).sort(), ["runner.json"]);
 });
 
+test("a delivered pass records timing metrics at the ledger root", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const before = Date.now();
+  const result = run(box, fixture(box));
+  const after = Date.now();
+  const ledger = JSON.parse(result.ledgerText);
+  assert.equal(ledger.processed[LEDGER_KEY], entry.stamp);
+  assert.equal(typeof ledger.lastPassStartedAt, "number");
+  assert.ok(ledger.lastPassStartedAt >= before && ledger.lastPassStartedAt <= after);
+  assert.equal(typeof ledger.lastPassDurationMs, "number");
+  assert.ok(Number.isFinite(ledger.lastPassDurationMs));
+  assert.ok(ledger.lastPassDurationMs >= 0);
+  // Only pass timing is added: no per-session duration data.
+  assert.deepEqual(Object.keys(ledger).sort(), ["ackCursor", "lastPassDurationMs", "lastPassStartedAt", "processed"]);
+});
+
+test("a legacy ledger migrates without losing delivered stamps", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const result = run(box, fixture(box), { ledger: { processed: { [LEDGER_KEY]: entry.stamp } } });
+  const ledger = JSON.parse(result.ledgerText);
+  assert.equal(ledger.processed[LEDGER_KEY], entry.stamp);
+  assert.equal(typeof ledger.lastPassStartedAt, "number");
+  assert.equal(typeof ledger.lastPassDurationMs, "number");
+  assert.ok(ledger.lastPassDurationMs >= 0);
+});
+
+test("an existing ledger records each pass even without new work", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  const entry = item(box);
+  const result = run(box, fixture(box), { ledger: { processed: { [LEDGER_KEY]: entry.stamp } } });
+  const ledger = JSON.parse(result.ledgerText);
+  assert.equal(workPrompts(result).length, 0, "nothing is delivered again");
+  assert.equal(ledger.processed[LEDGER_KEY], entry.stamp);
+  assert.equal(typeof ledger.lastPassStartedAt, "number");
+  assert.equal(typeof ledger.lastPassDurationMs, "number");
+  assert.ok(ledger.lastPassDurationMs >= 0);
+});
+
 test("a restart keeps delivered stamps from re-waking an item", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));

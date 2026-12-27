@@ -167,7 +167,11 @@ starve one channel forever. When a pass leaves work deferred, it records an
 explicit `state.incomplete` marker (`reason`, readable `message`, `at`,
 `elapsedMs`, `budgetMs`) and reports the same reason in its log and status
 document; the next complete pass clears the marker. A complete pass carries no
-marker at all.
+marker at all. Every run also records bounded timing fields in the state:
+`lastRunStartedAt` (epoch milliseconds), `lastRunDurationMs`, `runBudgetMs` and
+`budgetExhausted` (true when the pass was cut short). They are a few small
+numbers with no history, and a cut-short run reports `budgetExhausted=true` in
+its `incomplete` marker, status document and failure-report prompt.
 
 Comment mentions are found by an incremental scan with one `updated_at`
 cursor per searched user scope, instead of a wall-clock overlap window. Each
@@ -249,7 +253,10 @@ delivered stamp. Delivery is **at-least-once**: the stamp is committed only
 after the prompt was accepted, so a crash in between re-delivers that activity
 on the next pass (the API has no idempotency key). A missing ledger is a fresh
 start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
-being silently replaced.
+being silently replaced. The ledger root also records the last pass timing
+(`lastPassStartedAt` in epoch milliseconds and `lastPassDurationMs`) without
+per-session duration data; an existing ledger keeps its delivered stamps while
+these fields are added on the next pass.
 
 The same bounded retention that keeps notification-origin work also keeps any
 queued work the current pass did not inspect - for example search-origin work
@@ -288,9 +295,10 @@ It carries only what the dispatcher needs from the poller: `ok` describes the pa
 itself (a deliberate stop is not a failure), `stopped` means the poller
 stopped itself, and `queueBudget` is its queue admission budget. A pass that
 left work deferred also carries `incomplete` with the reason (for example
-`"run budget exhausted"` or `"queue admission budget full"`), so the pressure
-report explains why the backlog was not drained; a normal complete pass omits
-the field. The dispatcher reads it for the budget and the health of the
+`"run budget exhausted"` or `"queue admission budget full"`) and
+`budgetExhausted: true`, so the pressure report explains why the backlog was
+not drained; a normal complete pass omits both fields. The dispatcher reads it
+for the budget and the health of the
 poller's last pass (a failed, stopped or incomplete pass is noted in the
 pressure report context); the poller's state stays authoritative for the queue
 itself.

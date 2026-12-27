@@ -56,7 +56,18 @@ function incompleteMarker() {
   const message = reason === RUN_BUDGET_REASON
     ? "run budget exhausted after " + elapsedMs + "ms of " + RUN_BUDGET_MS + "ms; remaining work is deferred to the next run"
     : reason + "; remaining work is deferred to the next run";
-  return { reason, message, at: new Date().toISOString(), elapsedMs, budgetMs: RUN_BUDGET_MS };
+  return { reason, message, at: new Date().toISOString(), elapsedMs, budgetMs: RUN_BUDGET_MS, budgetExhausted: true };
+}
+// Bounded per-run timing telemetry kept in the state (no history): it tells
+// whether the run budget fits real passes without competing with queued work
+// for the output budget.
+function runMetrics() {
+  return {
+    lastRunStartedAt: RUN_STARTED_AT,
+    lastRunDurationMs: Math.max(0, Date.now() - RUN_STARTED_AT),
+    runBudgetMs: RUN_BUDGET_MS,
+    budgetExhausted: runIncomplete
+  };
 }
 // The first GitHub rate limit detected in this pass, or null. Detected limits
 // stop the pass from making more calls and schedule a bounded backoff.
@@ -449,7 +460,9 @@ function reportPrompt(reports) {
   const intro = reports.length === 1
     ? AUTOMATION + " automation failure: "
     : AUTOMATION + " automation failures (" + reports.length + "):\n";
-  return intro + body + "\nInvestigate the " + AUTOMATION + " automation and fix it or report it.";
+  // A failure report from a pass cut short says so explicitly.
+  const budget = runIncomplete ? "\nbudgetExhausted=true" : "";
+  return intro + body + budget + "\nInvestigate the " + AUTOMATION + " automation and fix it or report it.";
 }
 
 // Move the next queued report into the handoff and remember it as delivered:
@@ -551,6 +564,15 @@ function fitOutput(state) {
     if (allowHandoff && state.pendingReports.length > 0) return handoffReport(state, handed);
     if (dropOldest(state.notifications.ack, (record) => record && record.stamp)) return true;
     if (dropOldest(state.seen, (entry, key) => (trackedKeys[key] ? "~" : "") + ((entry && entry.u) || ""))) return true;
+    // Timing telemetry is optional: drop it before failing the pass.
+    if (state.lastRunStartedAt !== undefined || state.lastRunDurationMs !== undefined ||
+        state.runBudgetMs !== undefined || state.budgetExhausted !== undefined) {
+      delete state.lastRunStartedAt;
+      delete state.lastRunDurationMs;
+      delete state.runBudgetMs;
+      delete state.budgetExhausted;
+      return true;
+    }
     return false;
   };
   let allowHandoff = true;
@@ -860,7 +882,8 @@ function publishStatus(result, error) {
     stopped: result.done === true,
     queueBudget: queue.budget,
     // Only a pass that cut work short names why its backlog was not drained.
-    incomplete: incomplete ? incomplete.reason : ""
+    incomplete: incomplete ? incomplete.reason : "",
+    budgetExhausted: runIncomplete
   }));
 }
 
@@ -892,7 +915,8 @@ if (Number.isFinite(backoffUntilMs) && backoffUntilMs > Date.now()) {
     pending: previous.pending,
     rateLimit: previousRateLimit,
     reported: report.reported,
-    pendingReports: report.pendingReports
+    pendingReports: report.pendingReports,
+    ...runMetrics()
   });
   publishStatus(result, null);
   return result;
@@ -1189,7 +1213,8 @@ if (error) {
     lastError: clip(error, 400),
     rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
     reported: report.reported,
-    pendingReports: report.pendingReports
+    pendingReports: report.pendingReports,
+    ...runMetrics()
   };
   // A marker from an earlier pass must not outlive the pass that replaced the
   // state; this pass records its own marker only when it also left work
@@ -1832,6 +1857,7 @@ const result = fitOutput({
   lastNotificationsError: lastNotificationsError ? clip(lastNotificationsError, 400) : null,
   reported: report.reported,
   pendingReports: report.pendingReports,
+  ...runMetrics(),
   // The explicit marker of a pass that did not inspect everything; omitted on
   // a complete pass.
   ...(incomplete ? { incomplete } : {})
