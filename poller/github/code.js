@@ -58,7 +58,16 @@ function incompleteMarker() {
     : reason + "; remaining work is deferred to the next run";
   return { reason, message, at: new Date().toISOString(), elapsedMs, budgetMs: RUN_BUDGET_MS };
 }
+// The first GitHub rate limit detected in this pass, or null. Detected limits
+// stop the pass from making more calls and schedule a bounded backoff.
+let rateLimitHit = null;
 const failures = [];
+// GitHub rate limits (HTTP 429 and secondary/abuse limits) are transient: back
+// off across runs instead of queueing a failure report. The delay doubles per
+// consecutive limit up to one hour and the attempt counter is bounded.
+const RATE_LIMIT_BASE_DELAY_MS = 5 * 60 * 1000;
+const RATE_LIMIT_MAX_DELAY_MS = 60 * 60 * 1000;
+const RATE_LIMIT_MAX_ATTEMPTS = 6;
 
 // ---- output budget ---------------------------------------------------------
 // The automation runtime serializes the returned value and rejects it above
@@ -301,6 +310,91 @@ function clip(text, limit) {
   return value.length > limit ? value.slice(0, Math.max(0, limit - 3)) + "..." : value;
 }
 
+// ---- GitHub rate limits ----------------------------------------------------
+// A rate-limited call must not be treated as an ordinary failure: the pass
+// stops issuing GitHub MCP calls, preserves its progress and persists a bounded
+// backoff state for the next runs.
+const RATE_LIMIT_PATTERN = /\b429\b|too many requests|rate[\s-]*limit|secondary rate|abuse detection/i;
+const RATE_LIMITED = { rateLimited: true };
+
+function responseHeader(err, name) {
+  const headers = err && err.response && err.response.headers;
+  if (!headers) return null;
+  if (typeof headers.get === "function") return headers.get(name);
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === name) return headers[key];
+  }
+  return null;
+}
+
+function isRateLimitError(err) {
+  if (err === undefined || err === null) return false;
+  if (typeof err === "string") return RATE_LIMIT_PATTERN.test(err);
+  const status = Number(err.status || err.statusCode || (err.response && err.response.status));
+  if (status === 429) return true;
+  if (String(responseHeader(err, "x-ratelimit-remaining") || "") === "0") return true;
+  const data = err.response && err.response.data ? describeResult(err.response.data) : "";
+  const message = [err.message, err.code, data].filter(Boolean).join(" ") || describeResult(err);
+  return RATE_LIMIT_PATTERN.test(message);
+}
+
+function rateLimitMessage(err) {
+  if (err === undefined || err === null) return "";
+  if (typeof err === "string") return err;
+  const status = err.status || err.statusCode || (err.response && err.response.status);
+  const parts = [];
+  if (err.message) parts.push(String(err.message));
+  if (status) parts.push("status " + status);
+  if (err.response && err.response.data) parts.push(describeResult(err.response.data));
+  return parts.length ? parts.join(" ") : describeResult(err);
+}
+
+function noteRateLimit(err) {
+  if (rateLimitHit) return;
+  rateLimitHit = { message: clip(sanitize(rateLimitMessage(err)), REPORT_MESSAGE_LIMIT) };
+  console.error("GitHub rate limit detected: " + rateLimitHit.message + "; backing off");
+}
+
+// Run one GitHub MCP call through the rate-limit gate. Once a limit is seen
+// the pass makes no further calls at all; an error envelope is normalized into
+// an error so every call path detects a 429/secondary limit the same way.
+async function githubCall(call) {
+  if (rateLimitHit) return RATE_LIMITED;
+  let result;
+  try {
+    result = await call();
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      noteRateLimit(err);
+      return RATE_LIMITED;
+    }
+    throw err;
+  }
+  if (result && typeof result === "object" && result.isError) {
+    const err = new Error(mcpText(result) || "MCP tool error");
+    if (isRateLimitError(err)) {
+      noteRateLimit(err);
+      return RATE_LIMITED;
+    }
+    throw err;
+  }
+  return result;
+}
+
+function rateLimitStateFor(previousState, hit) {
+  if (!hit) return null;
+  const previousAttempts = previousState && Number.isInteger(previousState.attempts) && previousState.attempts > 0
+    ? previousState.attempts
+    : 0;
+  const attempts = Math.min(previousAttempts + 1, RATE_LIMIT_MAX_ATTEMPTS);
+  const delayMs = Math.min(RATE_LIMIT_BASE_DELAY_MS * Math.pow(2, attempts - 1), RATE_LIMIT_MAX_DELAY_MS);
+  return {
+    attempts,
+    nextAttemptAt: new Date(Date.now() + delayMs).toISOString(),
+    lastError: hit.message
+  };
+}
+
 // Merge this run's failures into the queue kept in the state. Nothing is
 // handed off here: fitOutput decides how many reports the output can carry
 // (one normally, more when the state would otherwise exceed the limit).
@@ -503,13 +597,14 @@ async function latestActivity(item) {
 
   if (!hasBudget()) return WORK_DEFERRED;
   try {
-    const thread = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
+    const thread = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
       owner,
       repo,
       issue_number: item.number,
       method: "get_comments",
       perPage: 100
-    });
+    }));
+    if (thread === RATE_LIMITED) return RATE_LIMITED;
     for (const comment of thread.comments || []) {
       events.push({ at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "comment" });
     }
@@ -521,13 +616,14 @@ async function latestActivity(item) {
   if (isPullRequest(item)) {
     if (!hasBudget()) return WORK_DEFERRED;
     try {
-      const reviews = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
+      const reviews = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
         method: "get_reviews",
         perPage: 100
-      });
+      }));
+      if (reviews === RATE_LIMITED) return RATE_LIMITED;
       for (const review of reviews || []) {
         events.push({ at: review.submitted_at || "", author: review.user ? review.user.login : null, source: "review" });
       }
@@ -539,13 +635,14 @@ async function latestActivity(item) {
     try {
       // Inline review comments carry mentions too; a submitted review alone
       // does not reveal them.
-      const threads = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
+      const threads = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
         method: "get_review_comments",
         perPage: 100
-      });
+      }));
+      if (threads === RATE_LIMITED) return RATE_LIMITED;
       for (const thread of threads.review_threads || []) {
         for (const comment of thread.comments || []) {
           events.push({ at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "review_comment" });
@@ -557,13 +654,14 @@ async function latestActivity(item) {
     }
     if (!hasBudget()) return WORK_DEFERRED;
     try {
-      const commits = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
+      const commits = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
         method: "get_commits",
         perPage: 100
-      });
+      }));
+      if (commits === RATE_LIMITED) return RATE_LIMITED;
       for (const commit of commits || []) {
         const author = commit.author || {};
         events.push({
@@ -596,13 +694,14 @@ async function hasRecentMention(item, sinceIso) {
   const events = [];
   if (!hasBudget()) return WORK_DEFERRED;
   try {
-    const thread = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
+    const thread = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
       owner,
       repo,
       issue_number: item.number,
       method: "get_comments",
       perPage: 100
-    });
+    }));
+    if (thread === RATE_LIMITED) return RATE_LIMITED;
     for (const comment of thread.comments || []) {
       events.push({ at: comment.created_at || "", by: comment.user ? comment.user.login : "", body: comment.body || "" });
     }
@@ -613,13 +712,14 @@ async function hasRecentMention(item, sinceIso) {
   if (isPullRequest(item)) {
     if (!hasBudget()) return WORK_DEFERRED;
     try {
-      const threads = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
+      const threads = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
         owner,
         repo,
         pullNumber: item.number,
         method: "get_review_comments",
         perPage: 100
-      });
+      }));
+      if (threads === RATE_LIMITED) return RATE_LIMITED;
       for (const thread of threads.review_threads || []) {
         for (const comment of thread.comments || []) {
           events.push({ at: comment.created_at || "", by: comment.user ? comment.user.login : "", body: comment.body || "" });
@@ -672,6 +772,9 @@ const previous = { ...previousState, pending: (previousState.pending || []).map(
 // failure reports - untouched, so no fingerprint or pending work changes.
 delete previous.invitations;
 delete previous.invitationsError;
+const previousRateLimit = previous.rateLimit && typeof previous.rateLimit === "object" && !Array.isArray(previous.rateLimit)
+  ? previous.rateLimit
+  : null;
 
 // ---- queue acknowledgement ------------------------------------------------
 // The dispatcher is the only writer of the delivery ledger, so its last output is
@@ -732,6 +835,27 @@ function policyState(pending) {
   return policies;
 }
 
+const trackedKeys = {};
+const backoffUntilMs = previousRateLimit && typeof previousRateLimit.nextAttemptAt === "string"
+  ? Date.parse(previousRateLimit.nextAttemptAt)
+  : NaN;
+if (Number.isFinite(backoffUntilMs) && backoffUntilMs > Date.now()) {
+  console.log("GitHub rate limit backoff active until " + previousRateLimit.nextAttemptAt + "; skipping this pass");
+  const report = takeReport(previous);
+  const result = fitOutput({
+    ...previous,
+    policy: GITHUB_INSTRUCTIONS,
+    policies: policyState(previous.pending),
+    queueBudget: queue.budget,
+    pending: previous.pending,
+    rateLimit: previousRateLimit,
+    reported: report.reported,
+    pendingReports: report.pendingReports
+  });
+  publishStatus(result, null);
+  return result;
+}
+
 // Notifications are the primary trigger: they natively carry mentions,
 // assignments and review requests. The search channel is only a fallback -
 // when notification listing fails, or optionally when the first page is empty.
@@ -765,9 +889,17 @@ let notificationThreads = null;
         nextNotificationPage = notificationStartPage;
         break;
       }
-      const pageItems = notificationItems(
-        await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].list_notifications({ page, perPage: NOTIFICATION_PAGE_SIZE })
+      const pageResult = await githubCall(() =>
+        tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].list_notifications({ page, perPage: NOTIFICATION_PAGE_SIZE })
       );
+      if (pageResult === RATE_LIMITED) {
+        // The remaining pages are not retried now: the backoff covers them.
+        notificationThreads = null;
+        nextNotificationPage = notificationStartPage;
+        runIncomplete = true;
+        break;
+      }
+      const pageItems = notificationItems(pageResult);
       notificationThreads.push(...pageItems);
       if (pageItems.length < NOTIFICATION_PAGE_SIZE) {
         // The last page: the next run starts over at the newest threads.
@@ -777,19 +909,21 @@ let notificationThreads = null;
       page += 1;
       nextNotificationPage = page;
     }
-    lastNotificationsError = null;
+    if (!rateLimitHit) lastNotificationsError = null;
   } catch (err) {
     lastNotificationsError = String(err && err.message ? err.message : err);
     notificationThreads = null;
     console.error("notifications failed: " + lastNotificationsError + "; falling back to search");
-    reportFailure("list notifications", err);
+    if (!rateLimitHit) reportFailure("list notifications", err);
   }
 }
 // An empty later page only means the rotating window reached the end.
 // Wait for the next pass to confirm that the inbox itself is empty.
 const emptyNotificationFallback = SEARCH_ON_EMPTY_NOTIFICATIONS && notificationStartPage === 1 &&
   notificationThreads !== null && notificationThreads.length === 0;
-const searchFallback = notificationThreads === null || emptyNotificationFallback;
+// A rate-limited listing must not trigger the search fallback: the same limit
+// would only fail more calls.
+const searchFallback = !rateLimitHit && (notificationThreads === null || emptyNotificationFallback);
 if (emptyNotificationFallback) console.log("notification inbox empty; falling back to search");
 
 const seen = {};
@@ -803,7 +937,6 @@ const seen = {};
 // (notifications): "skipped" (already tracked this run), "unchanged" (nothing
 // new), "ignored" (only bot activity), "deferred" (out of run budget) or
 // "queued".
-const trackedKeys = {};
 async function trackItem(item, kind) {
   if (!item.number) return "skipped";
   const key = keyOf(item);
@@ -830,7 +963,7 @@ async function trackItem(item, kind) {
   }
   trackedKeys[key] = true;
   const latest = await latestActivity(item);
-  if (latest === WORK_DEFERRED) {
+  if (latest === WORK_DEFERRED || latest === RATE_LIMITED) {
     // Nothing is cached or queued from a partial activity view.
     markIncomplete(RUN_BUDGET_REASON);
     return "deferred";
@@ -963,7 +1096,13 @@ async function searchItems(query) {
     markIncomplete(RUN_BUDGET_REASON);
     return null;
   }
-  const result = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({ query, fields, perPage: 100 });
+  const result = await githubCall(() =>
+    tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({ query, fields, perPage: 100 })
+  );
+  if (result === RATE_LIMITED) {
+    runIncomplete = true;
+    return null;
+  }
   return result.items || [];
 }
 try {
@@ -971,7 +1110,7 @@ try {
     const index = (searchCursor + offset) % SEARCH_CHANNELS.length;
     const channel = SEARCH_CHANNELS[index][0];
     const items = await searchItems(SEARCH_CHANNELS[index][1]);
-    // No budget: the next run resumes at this channel.
+    // No budget or a rate limit: the next run resumes at this channel.
     if (items === null) break;
     if (channel === "assigned") assigned = items;
     else if (channel === "reviews") reviews = items;
@@ -980,8 +1119,12 @@ try {
     nextSearchCursor = (index + 1) % SEARCH_CHANNELS.length;
   }
 } catch (err) {
-  error = String(err && err.message ? err.message : err);
-  reportFailure("search issues", err);
+  if (rateLimitHit) {
+    runIncomplete = true;
+  } else {
+    error = String(err && err.message ? err.message : err);
+    reportFailure("search issues", err);
+  }
 }
 }
 
@@ -1001,6 +1144,7 @@ if (error) {
     // against the real number instead of a copy.
     queueBudget: queue.budget,
     lastError: clip(error, 400),
+    rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
     reported: report.reported,
     pendingReports: report.pendingReports
   };
@@ -1033,17 +1177,24 @@ if (searchFallback) {
         markIncomplete(RUN_BUDGET_REASON);
         break;
       }
-      const result = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({
-        query: scope + " is:open updated:>=" + sinceIso + " sort:updated-desc",
-        fields,
-        perPage: MAX_SCAN
-      });
+      const result = await githubCall(() =>
+        tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({
+          query: scope + " is:open updated:>=" + sinceIso + " sort:updated-desc",
+          fields,
+          perPage: MAX_SCAN
+        })
+      );
+      if (result === RATE_LIMITED) {
+        scanFailed = true;
+        runIncomplete = true;
+        break;
+      }
       recentlyUpdated.push(...(result.items || []));
     }
   } catch (err) {
     // Keep the previous window; the scan is retried on the next run.
     scanFailed = true;
-    reportFailure("scan recently updated items", err);
+    if (!rateLimitHit) reportFailure("scan recently updated items", err);
   }
 }
 for (const item of assigned) {
@@ -1067,7 +1218,7 @@ for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
     break;
   }
   const mentionedRecently = await hasRecentMention(item, sinceIso);
-  if (mentionedRecently === WORK_DEFERRED) {
+  if (mentionedRecently === WORK_DEFERRED || mentionedRecently === RATE_LIMITED) {
     // The item was not classified: the window is retried on the next run.
     markIncomplete(RUN_BUDGET_REASON);
     break;
@@ -1202,7 +1353,15 @@ function notificationKind(reason, pull) {
       }
       try {
         // A 204/empty result is success; an MCP error envelope is not.
-        checkToolSuccess(await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" }));
+        const dismissed = await githubCall(() =>
+          tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" })
+        );
+        if (dismissed === RATE_LIMITED) {
+          runIncomplete = true;
+          sweepIncomplete = true;
+          break;
+        }
+        checkToolSuccess(dismissed);
         ackedThisRun[threadId] = true;
         notificationSeen[threadId] = record.stamp || threadStamp || notificationSeen[threadId] || "";
         delete notificationAck[threadId];
@@ -1230,7 +1389,15 @@ function notificationKind(reason, pull) {
     async function markThreadRead(threadId, threadStamp) {
       if (ackedThisRun[threadId]) return true;
       try {
-        checkToolSuccess(await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" }));
+        const dismissed = await githubCall(() =>
+          tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" })
+        );
+        if (dismissed === RATE_LIMITED) {
+          runIncomplete = true;
+          sweepIncomplete = true;
+          return false;
+        }
+        checkToolSuccess(dismissed);
         notificationSeen[threadId] = threadStamp;
         return true;
       } catch (err) {
@@ -1241,6 +1408,12 @@ function notificationKind(reason, pull) {
       }
     }
     for (const thread of threads) {
+      if (rateLimitHit) {
+        // The remaining threads are left unread for the next run after backoff.
+        runIncomplete = true;
+        sweepIncomplete = true;
+        break;
+      }
       if (!hasBudget()) {
         // The rest stays unread (and unseen).
         markIncomplete(RUN_BUDGET_REASON);
@@ -1269,12 +1442,19 @@ function notificationKind(reason, pull) {
         let ciDeferred = false;
         if (runId && /fail/i.test(String(subject.title || "")) && parts.length === 2) {
           try {
-            const runResult = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].actions_get({
-              method: "get_workflow_run",
-              owner: parts[0],
-              repo: parts[1],
-              resource_id: runId
-            });
+            const runResult = await githubCall(() =>
+              tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].actions_get({
+                method: "get_workflow_run",
+                owner: parts[0],
+                repo: parts[1],
+                resource_id: runId
+              })
+            );
+            if (runResult === RATE_LIMITED) {
+              runIncomplete = true;
+              sweepIncomplete = true;
+              break;
+            }
             const runData = JSON.parse(JSON.stringify(runResult)).workflow_run;
             const runInfo = (runData && runData.workflow_run) || runData;
             const branch = runInfo && runInfo.conclusion === "failure" ? runInfo.head_branch : null;
@@ -1283,7 +1463,14 @@ function notificationKind(reason, pull) {
               // the next run instead of dismissing it unprocessed.
               ciDeferred = true;
             } else if (branch) {
-              const openPrs = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].list_pull_requests({ owner: parts[0], repo: parts[1], state: "open", perPage: 100 });
+              const openPrs = await githubCall(() =>
+                tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].list_pull_requests({ owner: parts[0], repo: parts[1], state: "open", perPage: 100 })
+              );
+              if (openPrs === RATE_LIMITED) {
+                runIncomplete = true;
+                sweepIncomplete = true;
+                break;
+              }
               const pull = (openPrs || []).find((entry) => entry.head && entry.head.ref === branch);
               if (pull) {
                 ciKey = repoFull + "#" + pull.number;
@@ -1313,7 +1500,15 @@ function notificationKind(reason, pull) {
         } else {
           // Nothing to dispatch (no failed run or no open PR): clear it.
           try {
-            checkToolSuccess(await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" }));
+            const cleared = await githubCall(() =>
+              tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].dismiss_notification({ threadID: threadId, state: "read" })
+            );
+            if (cleared === RATE_LIMITED) {
+              runIncomplete = true;
+              sweepIncomplete = true;
+              break;
+            }
+            checkToolSuccess(cleared);
             notificationSeen[threadId] = threadStamp;
           } catch (err) {
             // Retried on the next run.
@@ -1336,12 +1531,19 @@ function notificationKind(reason, pull) {
       }
       let issue = null;
       try {
-        const read = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
-          owner: target.owner,
-          repo: target.repo,
-          issue_number: target.number,
-          method: "get"
-        });
+        const read = await githubCall(() =>
+          tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].issue_read({
+            owner: target.owner,
+            repo: target.repo,
+            issue_number: target.number,
+            method: "get"
+          })
+        );
+        if (read === RATE_LIMITED) {
+          runIncomplete = true;
+          sweepIncomplete = true;
+          break;
+        }
         issue = read && read.issue ? read.issue : read;
       } catch (err) {
         // Left unread and unacknowledged: retried on the next run.
@@ -1467,29 +1669,38 @@ for (const entry of pending) {
     continue;
   }
   try {
+    let reactionResult;
     if (entry.commentId && entry.commentSource === "comment") {
       // React on the comment that caused the work, not only on the item.
-      await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
+      reactionResult = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
         owner: parts[0],
         repo: parts[1],
         issue_number: entry.number,
         comment_id: entry.commentId,
         reaction: "eyes"
-      });
+      }));
     } else if (entry.commentId && entry.commentSource === "review_comment") {
-      await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_reply_to_pull_request_comment({
+      reactionResult = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_reply_to_pull_request_comment({
         owner: parts[0],
         repo: parts[1],
         commentId: entry.commentId,
         reaction: "eyes"
-      });
+      }));
     } else {
-      await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
+      reactionResult = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
         owner: parts[0],
         repo: parts[1],
         issue_number: entry.number,
         reaction: "eyes"
-      });
+      }));
+    }
+    if (reactionResult === RATE_LIMITED) {
+      // The marker is optional and retried after the backoff. Mark every
+      // skipped entry: once rate limited the gate short-circuits the rest
+      // without making another call.
+      entry.reactionPending = true;
+      runIncomplete = true;
+      continue;
     }
   } catch (err) {
     // The marker is optional; the queue is not.
@@ -1523,6 +1734,7 @@ const result = fitOutput({
   reviewEpoch,
   pending,
   lastError: null,
+  rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
   lastPoll: nextPoll,
   // Where the round-robin discovery resumes on the next run, and the
   // candidates it found but could not process yet.

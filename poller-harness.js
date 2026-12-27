@@ -996,6 +996,56 @@ async function scenario(name, fixture, state, check) {
     (pending, sent) => (pending.length === 1 && sent === 1 ? null : "expected one queued activity")
   );
 
+  // ---- rate limits --------------------------------------------------------
+  // A GitHub 429/secondary limit is transient: the pass backs off instead of
+  // queueing a failure report, and later runs make no MCP calls until due.
+  const rateLimited = {
+    notifications: [],
+    notificationsError: "429 Too Many Requests",
+    dismiss: [],
+    assigned: [item(90)]
+  };
+  const afterRateLimit = await scenario(
+    "a rate limit schedules a backoff instead of reporting a failure",
+    rateLimited,
+    null,
+    (pending, sent, state, prompt, report) =>
+      sent === 0 &&
+      report === "" &&
+      state.rateLimit &&
+      state.rateLimit.attempts === 1 &&
+      callCount(rateLimited, "search_issues") === 0
+        ? null
+        : "expected a rate limit backoff with no fallback calls and no report"
+  );
+  const skippedFixture = {
+    notifications: [[{
+      id: "91",
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item 91", type: "Issue", url: "https://api.github.com/repos/o/r/issues/91" }
+    }]],
+    items: {
+      91: { number: 91, title: "item 91", html_url: "https://github.com/o/r/issues/91", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } }
+    },
+    dismiss: []
+  };
+  await scenario(
+    "a backed-off poller makes no GitHub MCP calls",
+    skippedFixture,
+    { ...afterRateLimit, rateLimit: { ...afterRateLimit.rateLimit, nextAttemptAt: new Date(Date.now() + 60 * 1000).toISOString() } },
+    (pending, sent, state) =>
+      pending.length === 0 &&
+      sent === 0 &&
+      state.rateLimit.attempts === 1 &&
+      callCount(skippedFixture, "list_notifications") === 0 &&
+      callCount(skippedFixture, "issue_read") === 0 &&
+      callCount(skippedFixture, "dismiss_notification") === 0
+        ? null
+        : "expected no MCP calls while backed off"
+  );
+
   if (failures) {
     console.log(failures + " scenario(s) failed");
     process.exitCode = 1;

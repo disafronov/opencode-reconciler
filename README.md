@@ -175,6 +175,15 @@ call; that pass persists nothing and is simply repeated. A read whose calls
 cost more than the budget keeps being deferred while latency stays that high,
 but it never corrupts state, and short reads keep progressing.
 
+A GitHub MCP rate limit (HTTP 429 or a secondary/abuse limit, whether thrown or
+returned as an MCP error envelope) is an expected transient condition, not a
+failure: the pass stops issuing GitHub MCP calls, keeps its progress and
+persists a bounded backoff state (`rateLimit`: attempts, nextAttemptAt,
+lastError). Later passes skip every GitHub MCP call until `nextAttemptAt`; the
+delay doubles from 5 minutes up to 1 hour and the attempt counter is capped,
+and a successful pass clears the state. No failure report is queued for a rate
+limit.
+
 ## Failure reporting
 
 The system session is the self-diagnosis console. Each automation reports its
