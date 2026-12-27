@@ -1281,6 +1281,29 @@ test("poller delivers every queued report instead of dropping the oldest", async
   assert.equal(extra.result.send, undefined);
 });
 
+test("poller backs off on a rate limit without reporting a failure", async () => {
+  let calls = 0;
+  const tools = pollerTools({
+    github: Object.assign(pollerTools().github, {
+      list_notifications: async () => {
+        calls += 1;
+        return { content: [{ type: "text", text: "Error: 429 Too Many Requests" }], isError: true };
+      }
+    })
+  });
+
+  const first = await runPoller(tools, null);
+  assert.equal(first.result.send, undefined, "a rate limit is not reported as a failure");
+  assert.equal(first.result.state.rateLimit.attempts, 1);
+  assert.match(first.result.state.rateLimit.lastError, /429/);
+  assert.equal(calls, 1);
+
+  const second = await runPoller(tools, first.result.state);
+  assert.equal(second.result.send, undefined);
+  assert.equal(second.result.state.rateLimit.attempts, 1);
+  assert.equal(calls, 1, "a backed-off poller makes no repeated MCP call");
+});
+
 test("Dispatcher keeps dispatch progress when recovery state is corrupt", () => {
   const files = new Map([["/state/nudger.json", "broken"]]);
   const result = runNudger(files, nudgerApi({

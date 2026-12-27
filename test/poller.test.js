@@ -1404,3 +1404,139 @@ test("a discovery candidate trimmed by the budget is rediscovered instead of los
   const second = await poll(fixture(), first.state);
   assert.ok(second.state.pending.some((entry) => entry.key === "o/r#42"), "the item is queued on rediscovery");
 });
+
+// ---- GitHub rate limits ----------------------------------------------------
+
+test("a rate-limited notification listing backs off without reporting or falling back", async () => {
+  const fixture = {
+    notifications: [],
+    notificationsError: "Request failed with status code 429: Too Many Requests",
+    dismiss: [],
+    assigned: [item(1)]
+  };
+  await withClock(async () => {
+    const now = Date.now();
+    const { result, lines } = await pollWithOutput(fixture, null);
+    assert.equal(result.send, undefined, "a rate limit is not reported as a failure");
+    assert.equal(result.state.rateLimit.attempts, 1);
+    assert.equal(result.state.rateLimit.nextAttemptAt, new Date(now + 5 * 60 * 1000).toISOString());
+    assert.match(result.state.rateLimit.lastError, /429/);
+    assert.equal(
+      (fixture.calls || []).filter((call) => call.tool === "search_issues").length,
+      0,
+      "no useless search fallback while rate limited"
+    );
+    const status = JSON.parse(lines[lines.length - 1]);
+    assert.equal(status.ok, true, "a backed-off pass is not a failed pass");
+  });
+});
+
+test("a backed-off rate limit skips GitHub calls until the retry time", async () => {
+  const fixture = { notifications: [[]], dismiss: [], assigned: [item(1)] };
+  await withClock(async (advance) => {
+    const now = Date.now();
+    const state = {
+      pending: [],
+      seen: {},
+      notifications: { seen: {}, ack: {}, page: 1, pageSize: 3 },
+      rateLimit: { attempts: 2, nextAttemptAt: new Date(now + 60 * 1000).toISOString(), lastError: "429" }
+    };
+    const skipped = await poll(fixture, state);
+    assert.equal(fixture.calls, undefined, "no GitHub MCP call is made during backoff");
+    assert.equal(skipped.send, undefined);
+    assert.equal(skipped.state.rateLimit.attempts, 2);
+    assert.equal(skipped.state.rateLimit.nextAttemptAt, state.rateLimit.nextAttemptAt);
+
+    // Past the deadline the pass polls normally and clears the backoff.
+    advance(61 * 1000);
+    const recovered = await poll(fixture, skipped.state);
+    assert.ok((fixture.calls || []).some((call) => call.tool === "list_notifications"));
+    assert.equal(recovered.state.rateLimit, null);
+  });
+});
+
+test("a secondary rate limit MCP error envelope starts the backoff", async () => {
+  const fixture = {
+    notifications: [],
+    notificationsEnvelopeError: "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
+    dismiss: [],
+    assigned: [item(1)]
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.send, undefined);
+  assert.equal(result.state.rateLimit.attempts, 1);
+  assert.match(result.state.rateLimit.lastError, /secondary rate limit/i);
+  assert.equal((fixture.calls || []).filter((call) => call.tool === "search_issues").length, 0);
+});
+
+test("a rate limit during search stops further search channels and keeps progress", async () => {
+  const fixture = { notifications: [], notificationsError: "listing failed", dismiss: [], assigned: [item(1)] };
+  const tools = toolsFor(fixture);
+  let searchCalls = 0;
+  tools.github.search_issues = async () => {
+    searchCalls += 1;
+    return mcpError("API rate limit exceeded for user ID 1");
+  };
+  const result = await runPoller(tools, null, { pending: [], seen: {}, lastPoll: "2026-12-11T09:00:00Z" });
+  assert.equal(searchCalls, 1, "only the first search call is made");
+  assert.equal(result.state.rateLimit.attempts, 1);
+  assert.equal(result.state.lastPoll, "2026-12-11T09:00:00Z", "the mention window is preserved");
+  assert.equal(result.send && /rate limit/i.test(result.send.prompt), false, "the rate limit is not reported as a failure");
+});
+
+test("a rate limit while reading activity defers the item without other calls", async () => {
+  const fixture = { assigned: [item(1, { pr: true })], comments: {} };
+  const tools = toolsFor(fixture);
+  let issueReads = 0;
+  let pullReads = 0;
+  tools.github.issue_read = async () => {
+    issueReads += 1;
+    return mcpError("429 Too Many Requests");
+  };
+  tools.github.pull_request_read = async () => {
+    pullReads += 1;
+    return {};
+  };
+  const result = await runPoller(tools, null, { pending: [], seen: {}, lastPoll: "2026-12-11T09:00:00Z" });
+  assert.equal(issueReads, 1, "the first rate-limited read stops the activity read");
+  assert.equal(pullReads, 0, "no further PR reads are attempted");
+  assert.deepEqual(result.state.pending, [], "nothing is queued from an incomplete classification");
+  assert.equal(result.state.seen["o/r#1"], undefined, "nothing is cached from an incomplete classification");
+  assert.equal(result.state.rateLimit.attempts, 1);
+});
+
+test("the rate limit backoff grows exponentially and stays bounded", async () => {
+  await withClock(async () => {
+    let state = { pending: [], seen: {} };
+    const attempts = [];
+    const delays = [];
+    for (let index = 0; index < 8; index += 1) {
+      if (state.rateLimit) {
+        state = {
+          ...state,
+          rateLimit: { ...state.rateLimit, nextAttemptAt: new Date(Date.now() - 1000).toISOString() }
+        };
+      }
+      const now = Date.now();
+      const result = await poll({
+        notifications: [],
+        notificationsEnvelopeError: "429 Too Many Requests",
+        dismiss: []
+      }, state);
+      state = result.state;
+      attempts.push(state.rateLimit.attempts);
+      delays.push(Date.parse(state.rateLimit.nextAttemptAt) - now);
+    }
+    assert.deepEqual(attempts, [1, 2, 3, 4, 5, 6, 6, 6]);
+    assert.deepEqual(delays, [
+      5 * 60 * 1000,
+      10 * 60 * 1000,
+      20 * 60 * 1000,
+      40 * 60 * 1000,
+      60 * 60 * 1000,
+      60 * 60 * 1000,
+      60 * 60 * 1000,
+      60 * 60 * 1000
+    ]);
+  });
+});
