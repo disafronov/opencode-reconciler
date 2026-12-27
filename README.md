@@ -156,7 +156,7 @@ The limits bound the work, they cannot guarantee it fits the runtime's hard
 therefore also enforces a soft run budget: once it is spent, the pass stops
 starting new work and returns its progress instead - inspected items are
 queued and acknowledged, the notification window is retried from its first
-page, the queue is not pruned, an unobserved review epoch or mention window is
+page, the queue is not pruned, an unobserved review epoch or scan cursor is
 kept, and a thread is never acknowledged or marked read before its work is
 durable. An activity read is only started when the remaining budget can
 plausibly pay for all of its calls; it is then deferred whole, never
@@ -168,6 +168,14 @@ explicit `state.incomplete` marker (`reason`, readable `message`, `at`,
 `elapsedMs`, `budgetMs`) and reports the same reason in its log and status
 document; the next complete pass clears the marker. A complete pass carries no
 marker at all.
+
+Comment mentions are found by an incremental scan with one `updated_at`
+cursor per searched user scope, instead of a wall-clock overlap window. Each
+processed item advances its scope cursor, so a backlog drains across passes
+within the run budget, and an item at the cursor boundary is skipped without
+another MCP read unless its comment count changed. Retained state migrates a
+legacy `lastPoll` watermark into the per-scope cursors without dropping queued
+or cached work.
 
 Residual limitation: a single MCP call has no timeout of its own and cannot be
 cancelled from Code Mode, so the hard cap can still kill a pass inside one

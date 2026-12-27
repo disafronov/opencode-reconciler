@@ -598,12 +598,15 @@ async function scenario(name, fixture, state, check) {
     (ciNoPrFixture.dismissed || []).indexOf("96") !== -1 ? null : "expected the notification to be marked read"
   );
 
-  const lastPollState = {
+  const scanState = {
     seen: {},
     reviewEpoch: {},
     pending: [],
     lastError: null,
-    lastPoll: "2026-12-11T09:50:00Z"
+    scan: {
+      maintainer: { cursor: "2026-12-11T09:50:00Z", seen: {} },
+      bot: { cursor: "2026-12-11T09:50:00Z", seen: {} }
+    }
   };
 
   const commentMentionFixture = {
@@ -621,9 +624,11 @@ async function scenario(name, fixture, state, check) {
   const commentMentionSeen = await scenario(
     "mention inside a recent comment wakes",
     commentMentionFixture,
-    lastPollState,
+    scanState,
     (pending, sent, state) =>
-      sent === 1 && state.lastPoll ? null : "expected one send and an advanced lastPoll"
+      sent === 1 && state.scan.maintainer.cursor === "2026-12-11T10:05:00Z"
+        ? null
+        : "expected one send and an advanced scan cursor"
   );
 
   await scenario(
@@ -641,7 +646,13 @@ async function scenario(name, fixture, state, check) {
         16: [{ created_at: "2026-12-11T09:45:00Z", user: { login: "human" }, body: "@" + BOT + " old" }]
       }
     },
-    { ...lastPollState, lastPoll: "2026-12-11T10:04:00Z" },
+    {
+      ...scanState,
+      scan: {
+        maintainer: { cursor: "2026-12-11T10:04:00Z", seen: {} },
+        bot: { cursor: "2026-12-11T10:04:00Z", seen: {} }
+      }
+    },
     (pending, sent) => (sent === 0 ? null : "expected no send")
   );
 
@@ -653,7 +664,7 @@ async function scenario(name, fixture, state, check) {
         17: [{ created_at: "2026-12-11T10:06:00Z", user: { login: BOT }, body: "cc @" + BOT }]
       }
     },
-    lastPollState,
+    scanState,
     (pending, sent) => (sent === 0 ? null : "expected no send")
   );
 
