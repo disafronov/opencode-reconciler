@@ -95,7 +95,7 @@ function build() {
   fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
   console.log("poller-github.automation.json written");
 
-  const source = embedTexts(path.join(here, "dispatcher", "code.js"), "dispatcher", ["instructions", "recovery", "exhausted", "sources", "watcher", "wake"]);
+  const source = embedTexts(path.join(here, "dispatcher", "code.js"), "dispatcher", ["instructions", "nudge", "exhausted", "sources", "watcher", "wake"]);
   const dispatcher = bundle(["log", "api", "ledger", "queue"], source);
   const dispatcherPayload = {
     name: "dispatcher",
