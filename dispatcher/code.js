@@ -64,7 +64,7 @@ const OWNED_SESSION_PATTERN = /^ses_[a-z0-9_]+_(issue|pr)_\d+_[0-9a-f]{8}$/;
 // that predate the dispatch metadata tag.
 const EXECUTION_CONTRACT_HEADING = "Execution contract:";
 const DRY = fs.existsSync("/tmp/opencode/nudger-dry-run");
-const NUDGE = /* DISPATCHER_TEXT:recovery */ null;
+const NUDGE = /* DISPATCHER_TEXT:nudge */ null;
 const EXHAUSTED = /* DISPATCHER_TEXT:exhausted */ null;
 
 // Sessions started per pass; the next pass continues the queue.
