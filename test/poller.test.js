@@ -1123,7 +1123,7 @@ function queuedEntry(number, overrides) {
     queuedAt: stamp,
     contractVersion: 3,
     ticketType: "issue",
-    text: "- [issue assigned] item " + number + " (" + repo + "): https://github.com/" + repo + "/issues/" + number + " [opened by human]",
+    text: "- [issue assigned] item " + number + ": https://github.com/" + repo + "/issues/" + number + " [opened by human]",
     ...overrides
   };
 }
@@ -1788,7 +1788,7 @@ test("a bare v3 entry inherits the previous policy id and rebuilds its text", as
   assert.equal(result.state.policies[policyIds[0]], oldPolicy);
   assert.equal(
     migrated.text,
-    "- [issue assigned] item 1 (o/r): https://github.com/o/r/issues/1 [opened by human]",
+    "- [issue assigned] item 1: https://github.com/o/r/issues/1 [opened by human]",
     "the missing ticket text is rebuilt"
   );
   assert.equal(migrated.key, bare.key);

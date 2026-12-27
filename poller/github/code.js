@@ -110,7 +110,7 @@ const GITHUB_INSTRUCTIONS = /* POLLER_TEXT:instructions */ null;
 // once per state (`policy`) and appended by the dispatcher at delivery time, so it
 // is not repeated inside every queued entry.
 function itemText(entry) {
-  return "- [" + entry.kind + "] " + entry.title + " (" + entry.repo + "): " + entry.url +
+  return "- [" + entry.kind + "] " + entry.title + ": " + entry.url +
     (entry.author ? " [opened by " + entry.author + "]" : "");
 }
 
