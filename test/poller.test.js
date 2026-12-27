@@ -884,6 +884,59 @@ test("legacy queue migration preserves task identity, stamp and event even on se
   assert.doesNotMatch(entry.text,/old mixed policy|worktree/);
   assert.match(result.state.policy,/Closes #N/);
 });
+test("a PR is classified from its own MCP field even with an unusual URL",async()=>{
+  const pull={...item(84,{pr:true}),html_url:"https://example.test/o/r/tickets/84"};
+  const first=await poll({assigned:[pull],comments:{84:[HUMAN]}},null);
+  assert.equal(first.state.pending[0].ticketType,"pr");
+  assert.equal(first.state.pending[0].kind,"PR assigned");
+  // An explicit type label is also honoured when pull_request is absent.
+  const typed={...item(85),html_url:"https://example.test/o/r/tickets/85",issue_type:"PullRequest"};
+  const second=await poll({assigned:[typed],comments:{85:[HUMAN]}},null);
+  assert.equal(second.state.pending[0].ticketType,"pr");
+  assert.equal(second.state.pending[0].kind,"PR assigned");
+});
+test("an existing queued entry takes its ticket type from the item MCP field without changing its prompt",async()=>{
+  const pull={...item(86,{pr:true}),html_url:"https://example.test/o/r/tickets/86"};
+  const first=await poll({assigned:[pull],comments:{86:[HUMAN]}},null);
+  const legacy={...first.state.pending[0],kind:"issue mentioned",text:"old prompt kept"};
+  delete legacy.ticketType;
+  // The item is unchanged in this pass: no new entry is built, only its own
+  // MCP field corrects the type of the retained one.
+  const result=await poll({assigned:[pull]},{...first.state,pending:[legacy]});
+  const entry=result.state.pending[0];
+  assert.equal(entry.key,legacy.key);
+  assert.equal(entry.stamp,legacy.stamp);
+  assert.deepEqual(entry.event,legacy.event);
+  assert.equal(entry.text,"old prompt kept");
+  assert.equal(entry.ticketType,"pr");
+});
+test("a notification target takes its ticket type from the issue MCP field",async()=>{
+  const fixture={
+    notifications:[[{
+      id:"57",
+      unread:true,
+      reason:"assign",
+      updated_at:"2026-12-11T10:05:00Z",
+      subject:{title:"item 93",type:"Issue",url:"https://api.github.com/repos/o/r/issues/93"}
+    }]],
+    items:{
+      93:{
+        number:93,
+        title:"item 93",
+        html_url:"https://example.test/o/r/tickets/93",
+        updated_at:"2026-12-11T10:05:00Z",
+        comments:0,
+        user:{login:"human"},
+        pull_request:{url:"https://api.github.com/repos/o/r/pulls/93"}
+      }
+    },
+    dismiss:[]
+  };
+  const result=await poll(fixture,null);
+  const entry=result.state.pending[0];
+  assert.equal(entry.ticketType,"pr");
+  assert.equal(entry.kind,"PR assigned");
+});
 
 // ---- output budget ---------------------------------------------------------
 

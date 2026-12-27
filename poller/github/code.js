@@ -92,6 +92,42 @@ const POLICY_SUFFIX = "\n\n" + GITHUB_INSTRUCTIONS;
 // a policy update never rewrites the prompt of already queued work.
 const CURRENT_POLICY_ID = fingerprint(GITHUB_INSTRUCTIONS);
 
+// The ticket type an MCP payload reports itself: the `pull_request` field of
+// an issue-shaped result, or an explicit type label when a server provides
+// one. Returns null when the payload carries no type information, so the
+// caller can fall back to the historical URL/kind heuristic.
+function mcpTicketType(item) {
+  if (!item || typeof item !== "object") return null;
+  if (item.pull_request) return "pr";
+  for (const field of ["type", "issue_type"]) {
+    const value = item[field];
+    if (typeof value !== "string" || !value) continue;
+    const normalized = value.toLowerCase().replace(/[_\s-]+/g, "");
+    if (normalized === "pullrequest" || normalized === "pr") return "pr";
+    if (normalized === "issue") return "issue";
+  }
+  // An explicit null or false is the API saying "not a pull request".
+  if (item.pull_request === null || item.pull_request === false) return "issue";
+  return null;
+}
+
+// Ticket type for an item or a retained entry: prefer its own MCP field, and
+// fall back to the URL shape or `PR` kind prefix for entries whose item is not
+// available. Hosts and URL templates are never assumed in the contract.
+function ticketTypeOf(subject, fallback) {
+  const fromField = mcpTicketType(subject);
+  if (fromField) return fromField;
+  const source = subject || {};
+  const hint = fallback || source;
+  const url = hint.url !== undefined ? hint.url : source.html_url;
+  const kind = hint.kind !== undefined ? hint.kind : source.kind;
+  return /\/pull\/\d+/.test(url || "") || /^PR\b/.test(kind || "") ? "pr" : "issue";
+}
+
+function isPullRequest(item) {
+  return ticketTypeOf(item) === "pr";
+}
+
 // Upgrade a retained entry without changing its identity, stamp or event.
 // A v2 entry whose text carries exactly the current policy becomes v3; one
 // carrying different text keeps its complete prompt and stays v2 (the dispatcher
@@ -103,7 +139,7 @@ function versionEntry(entry, previousPolicyId) {
   if (!entry) return entry;
   const migrated = { ...entry };
   if (!migrated.ticketType) {
-    migrated.ticketType = /\/pull\/\d+/.test(migrated.url || "") || /^PR\b/.test(migrated.kind || "") ? "pr" : "issue";
+    migrated.ticketType = ticketTypeOf(migrated);
   }
   if (migrated.contractVersion === CONTRACT_VERSION) {
     // A v3 entry always carries its ticket text and the policy it was
@@ -461,7 +497,7 @@ async function latestActivity(item) {
     reportFailure("read activity for " + keyOf(item), err);
   }
 
-  if (item.pull_request) {
+  if (isPullRequest(item)) {
     if (!hasBudget()) return WORK_DEFERRED;
     try {
       const reviews = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
@@ -553,7 +589,7 @@ async function hasRecentMention(item, sinceIso) {
     // Fail open: the window is retried on the next run.
     reportFailure("read mention activity for " + keyOf(item), err);
   }
-  if (item.pull_request) {
+  if (isPullRequest(item)) {
     if (!hasBudget()) return WORK_DEFERRED;
     try {
       const threads = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].pull_request_read({
@@ -632,6 +668,15 @@ try {
 }
 const queue = new PollerQueue(AUTOMATION, previous, dispatcherOutput);
 if (queue.pruned > 0) console.log("pruned " + queue.pruned + " acknowledged queue entr(ies)");
+// An existing queued entry whose type came from the fallback heuristic is
+// corrected from the item's own MCP field when the item is seen, keeping its
+// identity, stamp and prompt unchanged.
+function reconcileTicketType(item) {
+  const type = mcpTicketType(item);
+  if (!type) return;
+  const entry = queue.get(keyOf(item));
+  if (entry && entry.ticketType !== type) entry.ticketType = type;
+}
 // The error return spreads `previous`: it must carry the pruned queue, not
 // resurrect the acknowledged entries for one more run.
 previous.pending = queue.all();
@@ -738,6 +783,7 @@ const trackedKeys = {};
 async function trackItem(item, kind) {
   if (!item.number) return "skipped";
   const key = keyOf(item);
+  reconcileTicketType(item);
   // The same item can match several searches; the first (highest-priority)
   // kind wins and the item is tracked once per run.
   if (trackedKeys[key]) return "skipped";
@@ -754,7 +800,7 @@ async function trackItem(item, kind) {
   // A deferred item records nothing at all - no seen stamp, no queue entry -
   // so the next run inspects it again from scratch. A pull request read is
   // four sequential calls, an issue read one.
-  if (!canStartRead(item.pull_request ? 4 : 1)) {
+  if (!canStartRead(isPullRequest(item) ? 4 : 1)) {
     runIncomplete = true;
     return "deferred";
   }
@@ -798,7 +844,7 @@ async function trackItem(item, kind) {
     // bounded time so a slow dispatcher can still deliver it.
     queuedAt: (queue.get(key) && queue.get(key).queuedAt) || new Date().toISOString(),
     contractVersion: CONTRACT_VERSION,
-    ticketType: item.pull_request ? "pr" : "issue",
+    ticketType: ticketTypeOf(item, { url: item.html_url, kind }),
     // The policy version this task was queued under; it is never rewritten.
     policyId: CURRENT_POLICY_ID
   };
@@ -834,6 +880,10 @@ function discoveredItem(item) {
     updated_at: item.updated_at || "",
     comments: item.comments || 0,
     pull_request: item.pull_request ? true : undefined,
+    // Preserve the server's own type markers so a carried candidate keeps its
+    // classification when its URL shape is not recognised.
+    type: typeof item.type === "string" ? item.type : undefined,
+    issue_type: typeof item.issue_type === "string" ? item.issue_type : undefined,
     user: item.user && item.user.login ? { login: item.user.login } : undefined
   };
 }
@@ -967,7 +1017,7 @@ if (searchFallback) {
   }
 }
 for (const item of assigned) {
-  const kind = item.pull_request ? "PR assigned" : "issue assigned";
+  const kind = isPullRequest(item) ? "PR assigned" : "issue assigned";
   if ((await trackItem(item, kind)) === "deferred") rememberDiscovered(item, kind);
 }
 // Own PRs need review feedback too: a human review or comment wakes the worker.
@@ -976,7 +1026,7 @@ for (const item of authored) {
 }
 // Mentions are an explicit ask; track them after the higher-priority kinds.
 for (const item of mentioned) {
-  const kind = item.pull_request ? "PR mentioned" : "issue mentioned";
+  const kind = isPullRequest(item) ? "PR mentioned" : "issue mentioned";
   if ((await trackItem(item, kind)) === "deferred") rememberDiscovered(item, kind);
 }
 // Mentions written in comments cannot be found by search; use the scan.
@@ -993,7 +1043,7 @@ for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
     break;
   }
   if (mentionedRecently) {
-    await trackItem(item, item.pull_request ? "PR mentioned in comment" : "issue mentioned in comment");
+    await trackItem(item, isPullRequest(item) ? "PR mentioned in comment" : "issue mentioned in comment");
   }
 }
 // The mention window only advances when the scan and every mention in it were
@@ -1016,6 +1066,7 @@ if (runIncomplete) {
 for (const item of reviews) {
   if (!item.number) continue;
   const key = keyOf(item);
+  reconcileTicketType(item);
   reviewEpoch[key] = true;
   if ((previous.reviewEpoch || {})[key]) continue;
   const repo = repoOf(item);
@@ -1032,7 +1083,7 @@ for (const item of reviews) {
     directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0 ? "/srv" : "/srv/github.com/" + repo,
     queuedAt: (queue.get(key) && queue.get(key).queuedAt) || new Date().toISOString(),
     contractVersion: CONTRACT_VERSION,
-    ticketType: item.pull_request ? "pr" : "issue",
+    ticketType: ticketTypeOf(item, { url: item.html_url, kind: "PR review requested" }),
     // The policy version this task was queued under; it is never rewritten.
     policyId: CURRENT_POLICY_ID
   };
@@ -1207,6 +1258,10 @@ function notificationKind(reason, pull) {
               if (pull) {
                 ciKey = repoFull + "#" + pull.number;
                 pull.repository_url = "https://api.github.com/repos/" + repoFull;
+                // The endpoint returns pull requests by definition: keep the
+                // marker even if the response has no pull_request field or an
+                // unusual URL.
+                if (!pull.pull_request) pull.pull_request = { html_url: pull.html_url || "" };
                 ciDeferred = (await trackItem(pull, "CI failed")) === "deferred";
               }
             }
@@ -1267,9 +1322,13 @@ function notificationKind(reason, pull) {
         await markThreadRead(threadId, threadStamp);
         continue;
       }
+      // Prefer the issue's own MCP field when it reports a type; the
+      // notification URL/type is only a fallback.
+      const issueType = mcpTicketType(issue);
+      const isPull = issueType ? issueType === "pr" : target.pull;
       const htmlUrl =
         issue.html_url ||
-        "https://github.com/" + target.owner + "/" + target.repo + (target.pull ? "/pull/" : "/issues/") + target.number;
+        "https://github.com/" + target.owner + "/" + target.repo + (isPull ? "/pull/" : "/issues/") + target.number;
       // The same shape the search API returns, so the same trackItem logic
       // (stamps, bot attribution, queueing) applies to both channels.
       const item = {
@@ -1280,12 +1339,12 @@ function notificationKind(reason, pull) {
         updated_at: issue.updated_at || threadStamp,
         comments: issue.comments || 0,
         user: issue.user,
-        pull_request: target.pull ? { html_url: htmlUrl } : undefined
+        pull_request: isPull ? { html_url: htmlUrl } : undefined
       };
       // Whether the search already tracks this item this run (then normal
       // pruning applies); a notification-only entry is retained below.
       const searchTracked = !!trackedKeys[key];
-      const status = await trackItem(item, notificationKind(reason, target.pull));
+      const status = await trackItem(item, notificationKind(reason, isPull));
       if (status === "deferred") {
         // Out of budget: nothing was queued for this thread, so it must stay
         // unread and unacknowledged, and the window is retried, for the next
