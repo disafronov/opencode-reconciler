@@ -66,6 +66,9 @@ const EXECUTION_CONTRACT_HEADING = "Execution contract:";
 const DRY = fs.existsSync("/tmp/opencode/nudger-dry-run");
 const NUDGE = /* DISPATCHER_TEXT:nudge */ null;
 const EXHAUSTED = /* DISPATCHER_TEXT:exhausted */ null;
+// Start of this dispatcher pass. The last completed pass timing is kept at the
+// ledger root (no per-session data and no separate metrics subsystem).
+const PASS_STARTED_AT = Date.now();
 
 // Sessions started per pass; the next pass continues the queue.
 const MAX_START = 3;
@@ -1538,11 +1541,34 @@ function pass() {
     }
   }
   reconcileBlockWatchers(active, skip, inventory);
+  recordPassMetrics();
   // The machine protocol is published last, after the delivery ledger is
   // durable: a lost acknowledgement only delays a prune, while the next pass
   // publishes the same entries again from the ledger. console.log is the
   // automation's stdout; everything else goes to the journal or stderr.
   if (ack) console.log(ack);
+}
+
+// Persist the pass timing at the ledger root. A missing ledger stays missing
+// (nothing has been acknowledged yet); a corrupt or unreadable one is never
+// replaced, since keeping it is what protects the delivered stamps.
+function recordPassMetrics() {
+  if (!fs.existsSync(LEDGER)) return;
+  let ledger;
+  try {
+    ledger = readLedger(LEDGER);
+  } catch (err) {
+    return;
+  }
+  const metrics = {
+    lastPassStartedAt: PASS_STARTED_AT,
+    lastPassDurationMs: Math.max(0, Date.now() - PASS_STARTED_AT)
+  };
+  try {
+    writeLedgerAtomic(LEDGER, { ...ledger, ...metrics });
+  } catch (err) {
+    reportFailure("write dispatcher pass metrics", err);
+  }
 }
 
 function dispatch(list, active, skip) {
@@ -1673,7 +1699,7 @@ function dispatch(list, active, skip) {
   const output = queue.toOutput();
   // The ledger is durable before the acknowledgement is published: a crash in
   // between loses only the ACK, which the next pass rebuilds from the ledger.
-  if (queue.changed) writeLedgerAtomic(LEDGER, queue.toLedger());
+  if (queue.changed) writeLedgerAtomic(LEDGER, { ...ledger, ...queue.toLedger() });
   return output;
 }
 

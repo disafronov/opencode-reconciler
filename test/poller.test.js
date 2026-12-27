@@ -462,6 +462,46 @@ test("the poller publishes only the state the dispatcher needs as its last outpu
   assert.equal(result.state.incomplete, undefined, "a complete pass has no deferred marker");
 });
 
+test("the poller records run timing metrics in state", async () => {
+  const result = await withClock((advance) => {
+    const tools = chargeTools(toolsFor({ notifications: [], dismiss: [] }), () => advance(250));
+    return runPoller(tools, null, null);
+  });
+  assert.equal(typeof result.state.lastRunStartedAt, "number");
+  assert.equal(Number.isFinite(result.state.lastRunStartedAt), true);
+  assert.equal(typeof result.state.lastRunDurationMs, "number");
+  assert.equal(Number.isFinite(result.state.lastRunDurationMs), true);
+  assert.ok(result.state.lastRunDurationMs >= 250, "the elapsed time is recorded");
+  assert.equal(result.state.runBudgetMs, 15000);
+  assert.equal(result.state.budgetExhausted, false);
+});
+
+test("a legacy state without run metrics migrates without losing queued or cached work", async () => {
+  const pending = queuedEntry(1);
+  const seen = { "o/r#1": { u: "2026-12-11T10:00:00Z", c: 1, e: "2026-12-11T10:00:00Z|human" } };
+  const result = await poll({ notifications: [], dismiss: [] }, { pending: [pending], seen });
+  assert.equal(result.state.pending.length, 1);
+  assert.equal(result.state.pending[0].key, pending.key);
+  assert.equal(result.state.pending[0].stamp, pending.stamp);
+  assert.deepEqual(result.state.seen["o/r#1"], seen["o/r#1"]);
+  assert.equal(typeof result.state.lastRunStartedAt, "number");
+  assert.equal(typeof result.state.lastRunDurationMs, "number");
+  assert.ok(result.state.lastRunDurationMs >= 0);
+  assert.equal(result.state.runBudgetMs, 15000);
+  assert.equal(result.state.budgetExhausted, false);
+});
+
+test("a failed run records current timing metrics in the failed state", async () => {
+  const result = await poll({ searchError: true }, null);
+  assert.equal(result.state.lastError, "search failed");
+  assert.equal(typeof result.state.lastRunStartedAt, "number");
+  assert.equal(Number.isFinite(result.state.lastRunStartedAt), true);
+  assert.equal(typeof result.state.lastRunDurationMs, "number");
+  assert.ok(result.state.lastRunDurationMs >= 0);
+  assert.equal(result.state.runBudgetMs, 15000);
+  assert.equal(result.state.budgetExhausted, false);
+});
+
 test("the poller status reports deferred work and its reason only when incomplete", async () => {
   const fixture = {
     notifications: [[{
@@ -509,6 +549,43 @@ test("the poller status reports deferred work and its reason only when incomplet
   const status = JSON.parse(lines[lines.length - 1]);
   assert.equal(status.ok, true, "an incomplete pass is not a failed pass");
   assert.equal(status.incomplete, "run budget exhausted");
+  assert.equal(status.budgetExhausted, true);
+  assert.equal(result.state.budgetExhausted, true);
+  assert.equal(result.state.runBudgetMs, 15000);
+  assert.ok(result.state.lastRunDurationMs >= 15000);
+  assert.equal(result.state.incomplete.budgetExhausted, true);
+});
+
+test("a failure report from a budget-cut run includes budgetExhausted", async () => {
+  const fixture = {
+    notifications: [[{
+      id: "105",
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item 105", type: "Issue", url: "https://api.github.com/repos/o/r/issues/105" }
+    }]],
+    items: {
+      105: {
+        number: 105,
+        title: "item 105",
+        html_url: "https://github.com/o/r/issues/105",
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 0,
+        user: { login: "human" }
+      }
+    },
+    comments: {},
+    dismiss: [],
+    dismissed: []
+  };
+  const state = { pendingReports: [{ key: "scan|boom", operation: "scan", message: "boom" }] };
+  const result = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(20000)), null, state)
+  );
+  assert.equal(result.state.budgetExhausted, true);
+  assert.ok(result.send, "the queued failure is handed off");
+  assert.match(result.send.prompt, /budgetExhausted=true/);
 });
 
 test("the poller status reports a failed pass", async () => {
@@ -630,7 +707,11 @@ test("an exhausted run budget stops the sweep and keeps the rest for the next ru
   assert.deepEqual(fixture.dismissed, ["101"]);
   assert.deepEqual(second.state.pending.map((entry) => entry.key).sort(), ["o/r#101", "o/r#102", "o/r#103"]);
   assert.equal(first.state.incomplete.reason, "run budget exhausted");
+  assert.equal(first.state.budgetExhausted, true);
+  assert.equal(first.state.runBudgetMs, 15000);
+  assert.ok(first.state.lastRunDurationMs >= 15000);
   assert.equal(second.state.incomplete, undefined, "the next complete pass clears the marker");
+  assert.equal(second.state.budgetExhausted, false, "the next complete pass records a fresh value");
 });
 
 test("a budget-cut run keeps the previous queue instead of pruning it", async () => {
