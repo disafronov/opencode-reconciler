@@ -47,7 +47,8 @@ const MAX_RECOVERY_RAW = "{{NUDGER_MAX_RECOVERY_PROMPTS:3}}";
 const MAX_ACTIONS = 3;
 // The block-watch automation sends this sentinel back to its session; its
 // message is synthetic (automation-sourced), not a user message.
-const UNBLOCK_MARKER = "[DISPATCH:UNBLOCKED]";
+// A blocked session is woken by a synthetic message from its block-watch
+// automation (identified by the automation name prefix).
 const BLOCK_WATCH_PREFIX = "block-watch-";
 // The mechanical watcher template owned by the dispatcher. The session only
 // returns the structured JSON result; the dispatcher renders this template
@@ -1094,7 +1095,9 @@ function isUnblockWake(message) {
   if (!message || message.type !== "synthetic") return false;
   const metadata = message.metadata;
   if (!metadata || typeof metadata !== "object" || metadata.source !== "automation") return false;
-  return typeof message.text === "string" && message.text.trimStart().startsWith(UNBLOCK_MARKER);
+  const automation = metadata.automation;
+  return Boolean(automation && typeof automation === "object" &&
+    typeof automation.name === "string" && automation.name.indexOf(BLOCK_WATCH_PREFIX) === 0);
 }
 
 function recoveryMessage(message) {
@@ -1287,6 +1290,16 @@ function loadRecoveryRecords() {
         (record.resultMessageId !== undefined && (typeof record.resultMessageId !== "string" || !record.resultMessageId)) ||
         (record.blockedAtMs !== undefined && (typeof record.blockedAtMs !== "number" || !Number.isFinite(record.blockedAtMs)))) {
       throw new Error("ledger corrupt: recovery record");
+    }
+    if (record.status === "blocked" && (!Array.isArray(record.blockers) || record.blockers.length === 0)) {
+      // A blocked state without a machine blocker list is not a valid
+      // dispatcher state; drop legacy/empty data and nudge the assignment.
+      delete record.blockers;
+      delete record.blockedAtMs;
+      delete record.resultMessageId;
+      record.status = "tracking";
+      migrated = true;
+      continue;
     }
     if (record.blockers === undefined) continue;
     if (Array.isArray(record.blockers) && record.blockers.every(validBlocker)) continue;

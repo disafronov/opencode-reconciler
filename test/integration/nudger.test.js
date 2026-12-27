@@ -247,7 +247,7 @@ test("a block watcher synthetic prompt leads to a new dispatcher result and is c
     trigger: { type: "every", every: "15 seconds" },
     action: {
       type: "code",
-      code: "return { done: true, state: { woke: true }, send: { prompt: \"[DISPATCH:UNBLOCKED]\\nBlocked item closed\" } };",
+      code: "return { done: true, state: { woke: true }, send: { prompt: \"Blocked item closed\" } };",
     },
   });
   const sinceWake = Date.now();

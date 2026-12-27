@@ -293,8 +293,8 @@ ends automatic recovery for that assignment; the dispatcher does not verify
 worktree or forge evidence (the session verifies its own work). A `blocked`
 result must carry a non-empty `blocked` list of machine-checkable items, each
 object `{ mcp, path, type, number }`, with `type` kept opaque for the MCP
-adapter. Waiting for a human uses OpenCode's own question/form mechanism and is
-not a blocker object. Missing or invalid results on inactive sessions are
+adapter. Waiting for a human keeps the session active through OpenCode's own
+question/form mechanism, so it never reaches the inactive-session result path. Missing or invalid results on inactive sessions are
 nudged with the validation error and the contract example, regardless of the
 turn outcome (`succeeded`, `failed`, `interrupted`).
 
@@ -441,7 +441,7 @@ closure before the block is ignored, so re-blocking on an already resolved item
 cannot loop.
 
 When every item closes after the baseline, the watcher sends one synthetic
-`[DISPATCH:UNBLOCKED]` prompt to its session and stops. The session re-reads
+synthetic wake prompt to its session and stops. The session re-reads
 the assignment and returns the next dispatcher JSON result. The dispatcher
 converges watcher automations against the recovery ledger: it keeps a matching
 active watcher, replaces mismatched or finished ones, deletes watchers for

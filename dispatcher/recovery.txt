@@ -1,27 +1,24 @@
-Critically review the original assignment and actual results. Do not assume a successful execution or previous claim means the assignment was completed correctly.
-Re-read the current task and its relevant discussion, including comments and reviews added since the last work turn. Verify all requirements, identify mistakes and incomplete work, and correct them where possible. Do not repeat actions already verified as successful.
-Observed evidence at the time of this prompt:
+Review the assignment, the current task discussion and actual results; verify every requirement and fix incomplete work. Do not repeat verified actions.
+Evidence:
 {evidence}
-Your final reply must be a single machine-readable dispatcher result: a JSON object with the root key "dispatcher" and nothing else. Do not wrap it in prose or a markdown fence.
-If the assignment is fully and correctly completed, return exactly:
+An inactive session has exactly two dispatcher results: completed or blocked. No other outcomes, explanations or edge cases are checked; a missing, non-JSON, fenced or field-invalid reply is nudged again with the validation error.
+Return only one JSON object with the root key "dispatcher" and nothing else.
+Completed, only if the assignment is fully and correctly completed:
 ```json
 { "dispatcher": { "status": "completed" } }
 ```
-If the assignment cannot proceed because of one or more machine-checkable items (issues, pull requests or merge requests), return exactly:
+Blocked, only for machine-checkable items:
 ```json
 {
   "dispatcher": {
     "status": "blocked",
     "blocked": [
-      { "mcp": "<configured MCP server>", "path": "<owner/repo>", "type": "<type as reported by MCP>", "number": 0 }
+      { "mcp": "<configured MCP server>", "path": "<owner/repo>", "type": "<item type from MCP>", "number": <positive integer> },
+      <possible second and more object with the same fields for another blocking item>
     ]
   }
 }
 ```
-Rules for a blocked result:
-- blocked must be a non-empty array; each object contains mcp, path, type and number.
-- mcp is the configured MCP server namespace used to read the item; path is the project path; type is the item type exactly as understood from that MCP; number is a positive integer.
-- Several blockers mean all must resolve.
-- Waiting for a human or an external action is not a blocker object: use OpenCode's own question/form mechanism instead of returning a blocked result.
-The dispatcher does not verify completion; verify your own work before returning completed.
-Otherwise explain the unresolved blockers without returning a dispatcher result.
+- blocked is a non-empty array, one object per blocking item; all items must resolve.
+- Replace every <...> placeholder, including <positive integer>, with actual MCP values: mcp is the configured MCP server namespace, path the project path, type the item type from that MCP, number the actual positive item number (never 0).
+- Verify your own work before returning completed; the dispatcher checks no completion evidence.
