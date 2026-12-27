@@ -752,11 +752,22 @@ test("dispatcher accepts the structured blocked result and creates its own watch
   assert.equal(payload.expires, "in 7 days");
   assert.equal(payload.action.type, "code");
   assert.match(payload.action.code, /tools\["github"\]\.issue_read/);
-  assert.match(payload.action.code, /"owner":"owner","repo":"repo","number":123/);
+  assert.match(payload.action.code, /"path":"owner\/repo","type":"issue","number":123/);
+  assert.match(payload.action.code, /item\.path\.split\("\/"\)/);
   assert.match(payload.action.code, /blockedAt = 3;/);
   assert.match(payload.action.code, /Blocked item\(s\) are now closed/);
   assert.doesNotMatch(payload.action.code, /DISPATCH:/);
   assert.doesNotMatch(payload.action.code, /"dispatcher"|"completed"|"blocked"/);
+});
+test("dispatcher selects the watcher template by the MCP namespace prefix", () => {
+  const reply = JSON.stringify({
+    dispatcher: { status: "blocked", blocked: [{ mcp: "github-enterprise", path: "owner/repo", type: "issue", number: 123 }] }
+  });
+  const result = runNudger(new Map(), nudgerApi({}, { messages: resultMessages(reply) }));
+  const creates = automationCreates(result.calls);
+  assert.equal(creates.length, 1);
+  assert.match(creates[0].payload.action.code, /tools\["github-enterprise"\]\.issue_read/);
+  assert.doesNotMatch(creates[0].payload.action.code, /tools\["github"\]\.issue_read/);
 });
 test("dispatcher uses the configured MCP server name and watch interval", () => {
   const reply = JSON.stringify({ dispatcher: { status: "blocked", blocked: [{ mcp: "mygh", path: "owner/repo", type: "issue", number: 123 }] } });
@@ -1148,7 +1159,7 @@ function runBlockWatch(code, tools) {
 function githubIssueTool(responder) {
   return { github: { issue_read: async (args) => responder(args) } };
 }
-const WATCH_ITEM = { owner: "owner", repo: "repo", number: 123, display: "github:owner/repo#issue/123" };
+const WATCH_ITEM = { path: "owner/repo", type: "issue", number: 123, display: "github:owner/repo#issue/123" };
 test("block watcher wakes once when every listed item closed after the block", async () => {
   const calls = [];
   const tools = githubIssueTool((args) => {
@@ -1177,8 +1188,8 @@ test("block watcher ignores a closure that predates the block", async () => {
 });
 test("block watcher requires every item and tolerates an item already closed", async () => {
   const items = [
-    { owner: "a", repo: "b", number: 1, display: "github:a/b#issue/1" },
-    { owner: "c", repo: "d", number: 2, display: "github:c/d#issue/2" }
+    { path: "a/b", type: "issue", number: 1, display: "github:a/b#issue/1" },
+    { path: "c/d", type: "issue", number: 2, display: "github:c/d#issue/2" }
   ];
   const after = { issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } };
   const before = { issue: { state: "closed", closed_at: "1999-12-31T00:00:00Z" } };

@@ -20,7 +20,7 @@ function embedTexts(file, marker, required) {
   const source = fs.readFileSync(file, "utf8");
   const directory = path.dirname(file);
   const seen = {};
-  const embedded = source.replace(new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:([a-z]+) \\*/ null", "g"), (match, name) => {
+  const embedded = source.replace(new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:([a-z][a-z0-9.]*) \\*/ null", "g"), (match, name) => {
     seen[name] = (seen[name] || 0) + 1;
     for (const extension of [".txt", ".js", ".json"]) {
       const template = path.join(directory, name + extension);
@@ -68,6 +68,16 @@ function bundle(libs, program) {
   return HEADER + "\n" + stripComments(body);
 }
 
+// Backend block-watch templates use the watcher.<type>.js naming convention.
+// Discovering them here keeps adding a backend to its template file and the
+// dispatcher's prefix mapping only.
+function watcherTemplates(directory) {
+  return fs.readdirSync(directory)
+    .filter((name) => /^watcher\.[a-z][a-z0-9.]*\.js$/.test(name))
+    .map((name) => name.slice(0, -".js".length))
+    .sort();
+}
+
 // The complete deployment bundle.
 function build() {
   // The assembled payloads are shipped in the runtime image next to the
@@ -95,7 +105,15 @@ function build() {
   fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
   console.log("poller-github.automation.json written");
 
-  const source = embedTexts(path.join(here, "dispatcher", "code.js"), "dispatcher", ["instructions", "nudge", "exhausted", "sources", "watcher", "wake"]);
+  const dispatcherDirectory = path.join(here, "dispatcher");
+  const source = embedTexts(path.join(dispatcherDirectory, "code.js"), "dispatcher", [
+    "instructions",
+    "nudge",
+    "exhausted",
+    "sources",
+    "wake",
+    ...watcherTemplates(dispatcherDirectory)
+  ]);
   const dispatcher = bundle(["log", "api", "ledger", "queue"], source);
   const dispatcherPayload = {
     name: "dispatcher",
