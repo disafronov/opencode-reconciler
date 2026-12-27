@@ -7,10 +7,10 @@ const BOT_LOGIN = "{{BOT_LOGIN}}";
 const BOT_EMAIL = "{{BOT_EMAIL}}";
 // The maintainer whose repositories are scanned for comment mentions.
 const MAINTAINER_LOGIN = "{{MAINTAINER_LOGIN}}";
-// Overlap for the incremental comment scan (index lag and clock skew).
-const MENTION_OVERLAP_MS = 10 * 60 * 1000;
-// Upper bound of recently updated items scanned per run.
+// Page size and per-run bound of the incremental comment scan.
 const MAX_SCAN = 20;
+// Lookback for the incremental comment scan on a fresh state (no cursor yet).
+const INITIAL_SCAN_LOOKBACK_MS = 15 * 60 * 1000;
 // Notification channel (declared early: the listing runs before the search).
 const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_mention"];
 // Keep a pass small: an actionable PR can require six sequential MCP calls.
@@ -685,8 +685,10 @@ async function latestActivity(item) {
 }
 
 // Comment mentions are invisible to the GitHub search index (comment text is
-// not indexed), so recently updated items are read directly.
-async function hasRecentMention(item, sinceIso) {
+// not indexed), so recently updated items are read directly. The cursor
+// boundary includes events at the cursor itself when the item was not
+// inspected at that timestamp yet.
+async function hasRecentMention(item, sinceIso, inclusive) {
   const parts = repoOf(item).split("/");
   if (parts.length !== 2) return false;
   const owner = parts[0];
@@ -731,7 +733,10 @@ async function hasRecentMention(item, sinceIso) {
     }
   }
   const mention = new RegExp("@" + BOT_LOGIN + "\\b", "i");
-  return events.some((event) => event.at >= sinceIso && event.by && event.by !== BOT_LOGIN && mention.test(event.body));
+  return events.some((event) =>
+    (inclusive ? event.at >= sinceIso : event.at > sinceIso) &&
+    event.by && event.by !== BOT_LOGIN && mention.test(event.body)
+  );
 }
 
 const fields = ["number", "title", "html_url", "updated_at", "comments", "repository_url", "pull_request", "user"];
@@ -740,6 +745,34 @@ const reviewQuery = "review-requested:@me is:open -author:" + BOT_LOGIN;
 const authoredQuery = "author:@me is:pr is:open";
 // A mention is an explicit request for the bot, in the body or a comment.
 const mentionQuery = "mentions:@me is:open -author:" + BOT_LOGIN;
+
+// The incremental comment scan keeps one updated_at cursor per user scope: a
+// page limit in one scope must never advance the other past unseen items.
+// `seen` holds the keys already inspected at exactly the cursor timestamp, so
+// the inclusive search boundary does not re-read them on the next pass.
+const SCAN_SCOPES = [
+  ["maintainer", "user:" + MAINTAINER_LOGIN],
+  ["bot", "user:" + BOT_LOGIN]
+];
+
+function scanEntry(source, legacyCursor, initialCursor) {
+  const value = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const cursor = typeof value.cursor === "string" && value.cursor ? value.cursor : legacyCursor || initialCursor;
+  const seen = {};
+  if (value.seen && typeof value.seen === "object" && !Array.isArray(value.seen)) {
+    for (const key of Object.keys(value.seen)) {
+      if (typeof value.seen[key] === "string" && value.seen[key]) seen[key] = value.seen[key];
+    }
+  }
+  return { cursor, seen };
+}
+
+function initialScanState(source, legacyCursor, initialCursor) {
+  const base = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const result = {};
+  for (const entry of SCAN_SCOPES) result[entry[0]] = scanEntry(base[entry[0]], legacyCursor, initialCursor);
+  return result;
+}
 
 const seed = args && typeof args === "object" ? args : null;
 const baseState = state && typeof state === "object" ? state : null;
@@ -775,6 +808,15 @@ delete previous.invitationsError;
 const previousRateLimit = previous.rateLimit && typeof previous.rateLimit === "object" && !Array.isArray(previous.rateLimit)
   ? previous.rateLimit
   : null;
+// Migrate the legacy wall-clock mention window (`lastPoll`) into per-scope
+// updated_at cursors. Every other retained section stays untouched.
+const legacyLastPoll = typeof previous.lastPoll === "string" ? previous.lastPoll : "";
+delete previous.lastPoll;
+const scan = initialScanState(
+  previous.scan,
+  legacyLastPoll,
+  new Date(RUN_STARTED_AT - INITIAL_SCAN_LOOKBACK_MS).toISOString()
+);
 
 // ---- queue acknowledgement ------------------------------------------------
 // The dispatcher is the only writer of the delivery ledger, so its last output is
@@ -1143,6 +1185,7 @@ if (error) {
     // The admission budget is published so the dispatcher reports queue pressure
     // against the real number instead of a copy.
     queueBudget: queue.budget,
+    scan,
     lastError: clip(error, 400),
     rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
     reported: report.reported,
@@ -1160,17 +1203,20 @@ if (error) {
   return result;
 }
 
-// Incremental comment scan: read items updated since the last pass and look
-// for a human comment that mentions the bot. The window is kept in state.
+// Incremental comment scan: read items updated at or after each scope's
+// cursor and look for a human comment that mentions the bot. The cursor is
+// GitHub's updated_at, not local wall-clock time, so clock skew does not widen
+// the window; items already inspected at the cursor boundary are skipped
+// without another MCP read. Each processed item advances its scope cursor so a
+// backlog drains across passes within the run budget instead of restarting.
 const nowMs = Date.now();
-const sinceIso = previous.lastPoll
-  ? new Date(Date.parse(previous.lastPoll) - MENTION_OVERLAP_MS).toISOString()
-  : new Date(nowMs - 15 * 60 * 1000).toISOString();
+const scanFloors = {};
+for (const entry of SCAN_SCOPES) scanFloors[entry[0]] = scan[entry[0]].cursor;
 const recentlyUpdated = [];
-let scanFailed = false;
+const seenCandidates = new Set();
 if (searchFallback) {
   try {
-    for (const scope of ["user:" + MAINTAINER_LOGIN, "user:" + BOT_LOGIN]) {
+    for (const [id, scopeQuery] of SCAN_SCOPES) {
       if (!hasBudget()) {
         // An incomplete scan must not advance the mention window.
         scanFailed = true;
@@ -1179,7 +1225,7 @@ if (searchFallback) {
       }
       const result = await githubCall(() =>
         tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({
-          query: scope + " is:open updated:>=" + sinceIso + " sort:updated-desc",
+          query: scopeQuery + " is:open updated:>=" + scanFloors[id] + " sort:updated-asc",
           fields,
           perPage: MAX_SCAN
         })
@@ -1189,14 +1235,26 @@ if (searchFallback) {
         runIncomplete = true;
         break;
       }
-      recentlyUpdated.push(...(result.items || []));
+      for (const item of result.items || []) {
+        if (!item || !item.number) continue;
+        const key = keyOf(item);
+        if (seenCandidates.has(key)) continue;
+        seenCandidates.add(key);
+        recentlyUpdated.push({ item, scope: id, floor: scanFloors[id] });
+      }
     }
   } catch (err) {
     // Keep the previous window; the scan is retried on the next run.
     scanFailed = true;
     if (!rateLimitHit) reportFailure("scan recently updated items", err);
+
   }
 }
+// Oldest first so a bounded pass always makes forward progress on the cursor.
+recentlyUpdated.sort((left, right) =>
+  String(left.item.updated_at || "").localeCompare(String(right.item.updated_at || "")) ||
+  String(keyOf(left.item)).localeCompare(String(keyOf(right.item)))
+);
 for (const item of assigned) {
   const kind = isPullRequest(item) ? "PR assigned" : "issue assigned";
   if ((await trackItem(item, kind)) === "deferred") rememberDiscovered(item, kind);
@@ -1211,29 +1269,57 @@ for (const item of mentioned) {
   if ((await trackItem(item, kind)) === "deferred") rememberDiscovered(item, kind);
 }
 // Mentions written in comments cannot be found by search; use the scan.
-for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
-  if (!item.number) continue;
+let scanned = 0;
+for (const candidate of recentlyUpdated) {
+  if (scanned >= MAX_SCAN) break;
+  const item = candidate.item;
+  const scope = scan[candidate.scope];
+  const key = keyOf(item);
+  const stamp = String(item.updated_at || "");
+  // Items older than the cursor were already passed over by the scan.
+  if (stamp < scope.cursor) continue;
+  const scanStamp = stamp + "|" + (item.comments || 0);
+  // The inclusive updated_at boundary re-returns items at the cursor; one
+  // already inspected at that timestamp and comment count costs no MCP read.
+  if (scope.seen[key] === scanStamp && stamp <= scope.cursor) {
+    // It was inspected this pass: keep its queued work until the dispatcher
+    // acknowledges it.
+    trackedKeys[key] = true;
+    continue;
+  }
   if (!hasBudget()) {
     markIncomplete(RUN_BUDGET_REASON);
     break;
   }
-  const mentionedRecently = await hasRecentMention(item, sinceIso);
+  if (!canStartRead(isPullRequest(item) ? 2 : 1)) {
+    markIncomplete(RUN_BUDGET_REASON);
+    break;
+  }
+  const mentionedRecently = await hasRecentMention(item, candidate.floor, stamp <= candidate.floor);
   if (mentionedRecently === WORK_DEFERRED || mentionedRecently === RATE_LIMITED) {
-    // The item was not classified: the window is retried on the next run.
+    // The item was not classified: the cursor stays before it, so the next
+    // pass retries it instead of skipping it.
     markIncomplete(RUN_BUDGET_REASON);
     break;
   }
   if (mentionedRecently) {
-    await trackItem(item, isPullRequest(item) ? "PR mentioned in comment" : "issue mentioned in comment");
+    const status = await trackItem(item, isPullRequest(item) ? "PR mentioned in comment" : "issue mentioned in comment");
+    if (status === "deferred") {
+      // Nothing was queued or cached: leave the cursor before this item.
+      markIncomplete(RUN_BUDGET_REASON);
+      break;
+    }
+  }
+  scanned += 1;
+  if (stamp > scope.cursor) {
+    scope.cursor = stamp;
+    scope.seen = { [key]: scanStamp };
+  } else if (stamp === scope.cursor) {
+    scope.seen[key] = scanStamp;
   }
 }
-// The mention window only advances when the scan and every mention in it were
-// actually processed: an incomplete pass keeps the previous watermark.
-const nextPoll = !searchFallback
-  ? previous.lastPoll
-  : scanFailed || runIncomplete
-    ? previous.lastPoll
-    : new Date(nowMs).toISOString();
+  }
+}
 
 // Review requests: queue once per request epoch. GitHub removes the request
 // after a review is submitted, so a later re-request starts a new epoch;
@@ -1632,7 +1718,10 @@ for (const entry of previous.pending || []) {
   if (!entry) continue;
   // The search did not run this pass: nothing queued earlier was inspected,
   // whatever queued it, so keep it for the bounded time instead of pruning it.
-  if (!entry.notification && searchFallback) continue;
+  // Comment-scan entries are also kept: once the cursor moves past the item,
+  // the search no longer returns it.
+  const mentionScanEntry = typeof entry.kind === "string" && /mentioned in comment$/.test(entry.kind);
+  if (!entry.notification && !mentionScanEntry && searchFallback) continue;
   let queuedAt = Date.parse(entry.queuedAt || "");
   if (!Number.isFinite(queuedAt)) {
     // Entries from before the queue carried a time start their window now.
@@ -1735,7 +1824,8 @@ const result = fitOutput({
   pending,
   lastError: null,
   rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
-  lastPoll: nextPoll,
+  // Per-scope updated_at cursors of the incremental comment scan.
+  scan,
   // Where the round-robin discovery resumes on the next run, and the
   // candidates it found but could not process yet.
   searchCursor: nextSearchCursor,

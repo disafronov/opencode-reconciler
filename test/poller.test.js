@@ -63,6 +63,7 @@ function toolsFor(fixture) {
       throw new Error("unexpected query: " + query);
     },
     issue_read: async (request) => {
+      (fixture.calls = fixture.calls || []).push({ tool: "issue_read", request });
       if (request.method === "get") {
         const entry = (fixture.items || {})[request.issue_number];
         if (!entry) throw new Error("unknown item " + request.issue_number);
@@ -71,6 +72,7 @@ function toolsFor(fixture) {
       return { comments: (fixture.comments || {})[request.issue_number] || [] };
     },
     pull_request_read: async (request) => {
+      (fixture.calls = fixture.calls || []).push({ tool: "pull_request_read", request });
       if (request.method === "get_reviews") return (fixture.reviewsByPr || {})[request.pullNumber] || [];
       if (request.method === "get_commits") return (fixture.commitsByPr || {})[request.pullNumber] || [];
       if (request.method === "get_review_comments") {
@@ -665,7 +667,7 @@ test("a budget-cut run keeps the previous queue instead of pruning it", async ()
   assert.deepEqual(expired.state.pending, []);
 });
 
-test("a search cut by the budget keeps the review epoch and the mention window", async () => {
+test("a search cut by the budget keeps the review epoch and the scan cursor", async () => {
   const previous = {
     seen: {},
     reviewEpoch: { "o/r#7": true },
@@ -684,11 +686,14 @@ test("a search cut by the budget keeps the review epoch and the mention window",
   );
   // Not observed this run is not the same as no longer outstanding.
   assert.equal(result.state.reviewEpoch["o/r#7"], true);
-  // The mention window only advances when the search actually completed.
-  assert.equal(result.state.lastPoll, previous.lastPoll);
+  // The legacy mention window migrated to the scan cursors and stayed put:
+  // the scan did not run in this cut pass.
+  assert.equal("lastPoll" in result.state, false, "the legacy field is migrated away");
+  assert.equal(result.state.scan.maintainer.cursor, previous.lastPoll);
+  assert.equal(result.state.scan.bot.cursor, previous.lastPoll);
 });
 
-test("a mention pass cut by the budget keeps the window and retries the reaction", async () => {
+test("a mention pass cut by the budget keeps the cursor and retries the unprocessed item", async () => {
   const mentionComment = { id: 11, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@" + BOT + " look" };
   const fixture = () => ({
     notifications: [],
@@ -698,21 +703,22 @@ test("a mention pass cut by the budget keeps the window and retries the reaction
     comments: { 1: [mentionComment], 2: [mentionComment] }
   });
   const previous = { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" };
-  // 1.4 seconds per call: the scan completes, the first mention is queued, the
-  // second mention and the eyes reaction no longer fit.
+  // 1.4 seconds per call: the first mention is queued, the second does not fit.
   const first = await withClock((advance) =>
     runPoller(chargeTools(toolsFor(fixture()), () => advance(1400)), null, previous)
   );
-  assert.equal(first.state.lastPoll, previous.lastPoll, "the window is not advanced past an unprocessed mention");
+  assert.equal(first.state.scan.maintainer.cursor, "2026-12-11T10:00:00Z", "the cursor advances only over processed items");
+  assert.equal(first.state.scan.maintainer.seen["o/r#1"], "2026-12-11T10:00:00Z|0");
+  assert.equal(first.state.scan.maintainer.seen["o/r#2"], undefined, "an unprocessed item is not marked at the boundary");
   assert.deepEqual(first.state.pending.map((entry) => entry.key), ["o/r#1"]);
-  assert.equal(first.state.pending[0].reactionPending, true, "the skipped reaction is remembered");
 
-  // The next run performs the deferred reaction instead of skipping it
-  // forever behind the persisted stamp.
+  // The unprocessed mention is retried and queued on the next pass without
+  // re-reading the already inspected boundary item.
   const nextFixture = fixture();
   const second = await poll(nextFixture, first.state);
-  assert.ok((nextFixture.reactions || []).some((reaction) => reaction.issue_number === 1 && reaction.reaction === "eyes"));
-  assert.equal(second.state.pending.find((entry) => entry.key === "o/r#1").reactionPending, undefined);
+  assert.deepEqual(second.state.pending.map((entry) => entry.key).sort(), ["o/r#1", "o/r#2"]);
+  const commentReads = (nextFixture.calls || []).filter((call) => call.tool === "issue_read" && call.request.method === "get_comments");
+  assert.equal(commentReads.filter((call) => call.request.issue_number === 1).length, 0, "the inspected item is not read again");
 });
 
 test("a mention whose activity read is cut is deferred without being cached", async () => {
@@ -730,7 +736,99 @@ test("a mention whose activity read is cut is deferred without being cached", as
   );
   assert.deepEqual(result.state.pending, [], "nothing is queued from an incomplete classification");
   assert.equal(result.state.seen["o/r#1"], undefined, "nothing is cached from an incomplete classification");
-  assert.equal(result.state.lastPoll, previous.lastPoll);
+  assert.equal(result.state.scan.maintainer.cursor, previous.lastPoll, "the cursor stays before the deferred item");
+  assert.deepEqual(result.state.scan.maintainer.seen, {});
+});
+
+test("the mention scan uses an updated_at cursor instead of an overlap window", async () => {
+  const fixture = {
+    recentlyUpdated: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [{ ...HUMAN, body: "@" + BOT + " look" }] }
+  };
+  const result = await poll(fixture, {
+    seen: {},
+    reviewEpoch: {},
+    pending: [],
+    lastPoll: "2026-12-11T09:00:00Z"
+  });
+  const search = (fixture.calls || []).find((call) => call.tool === "search_issues" && /^user:/.test(call.request.query));
+  assert.ok(search, "the scan search ran");
+  assert.match(search.request.query, /updated:>=2026-12-11T09:00:00Z/, "the cursor is used as-is, not shifted back");
+  assert.match(search.request.query, /sort:updated-asc/);
+  assert.equal("lastPoll" in result.state, false);
+  assert.equal(result.state.scan.maintainer.cursor, "2026-12-11T10:05:00Z");
+  assert.equal(result.state.scan.maintainer.seen["o/r#1"], "2026-12-11T10:05:00Z|1");
+  assert.equal(result.state.pending.length, 1);
+});
+
+test("an item inspected at the scan cursor boundary is not read again", async () => {
+  const fixture = () => ({
+    recentlyUpdated: [item(1, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 1: [{ ...HUMAN, body: "@" + BOT + " look" }] }
+  });
+  const first = await poll(fixture(), { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" });
+  assert.equal(first.state.pending.length, 1);
+  const nextFixture = fixture();
+  const second = await poll(nextFixture, first.state);
+  assert.equal(
+    (nextFixture.calls || []).filter((call) => call.tool === "issue_read").length,
+    0,
+    "the inspected item at the cursor boundary costs no MCP read"
+  );
+  assert.deepEqual(second.state.scan, first.state.scan);
+  assert.deepEqual(second.state.pending.map((entry) => entry.key), ["o/r#1"], "queued work is kept until acknowledged");
+});
+
+test("a new comment at the scan cursor timestamp is still inspected", async () => {
+  const first = await poll({
+    recentlyUpdated: [item(2, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 2: [{ ...HUMAN, body: "@" + BOT + " look" }] }
+  }, { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" });
+  assert.equal(first.state.pending.length, 1);
+  const fixture = {
+    recentlyUpdated: [item(2, { updated: "2026-12-11T10:05:00Z", comments: 2 })],
+    comments: {
+      2: [
+        { ...HUMAN, body: "@" + BOT + " look" },
+        { id: 22, created_at: "2026-12-11T10:05:00Z", user: { login: "human" }, body: "@" + BOT + " again" }
+      ]
+    }
+  };
+  const second = await poll(fixture, first.state);
+  assert.ok(
+    (fixture.calls || []).some((call) => call.tool === "issue_read" && call.request.issue_number === 2),
+    "the changed comment count reopens the item at the same timestamp"
+  );
+  assert.equal(second.state.scan.maintainer.seen["o/r#2"], "2026-12-11T10:05:00Z|2");
+});
+
+test("the scan cursor drains a backlog across runs within the budget", async () => {
+  const stamps = ["2026-12-11T10:00:00Z", "2026-12-11T10:01:00Z", "2026-12-11T10:02:00Z"];
+  const fixture = () => ({
+    recentlyUpdated: stamps.map((stamp, index) => item(index + 1, { updated: stamp, comments: 1 })),
+    comments: Object.fromEntries(stamps.map((_, index) => [index + 1, [{
+      id: 300 + index,
+      created_at: stamps[index],
+      user: { login: "human" },
+      body: "@" + BOT + " look"
+    }]]))
+  });
+  const previous = { seen: {}, reviewEpoch: {}, pending: [], lastPoll: "2026-12-11T09:00:00Z" };
+  const firstFixture = fixture();
+  const first = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(firstFixture), () => advance(1400)), null, previous)
+  );
+  assert.deepEqual(first.state.pending.map((entry) => entry.key), ["o/r#1", "o/r#2"]);
+  assert.equal(first.state.scan.maintainer.cursor, "2026-12-11T10:01:00Z", "the cursor stops after the processed items");
+  assert.equal(first.state.scan.maintainer.seen["o/r#3"], undefined);
+  const secondFixture = fixture();
+  const second = await poll(secondFixture, first.state);
+  assert.deepEqual(second.state.pending.map((entry) => entry.key).sort(), ["o/r#1", "o/r#2", "o/r#3"]);
+  assert.equal(second.state.scan.maintainer.cursor, "2026-12-11T10:02:00Z");
+  assert.ok(
+    (secondFixture.calls || []).filter((call) => call.tool === "issue_read").every((call) => call.request.issue_number === 3),
+    "already inspected items are not read again"
+  );
 });
 
 test("discovery rotates across passes with identical slow timings", async () => {
@@ -878,15 +976,17 @@ test("an unchanged item is not deferred by the budget", async () => {
     notifications: [],
     notificationsError: "listing failed",
     dismiss: [],
-    assigned: [item(1, { pr: true })]
+    assigned: [item(1, { pr: true })],
+    recentlyUpdated: [item(2, { updated: "2026-12-11T10:00:00Z" })],
+    comments: {}
   };
   // 1.8 seconds per call: the listing, the four searches and the scan consume
   // the budget. The unchanged item needs no MCP call, so it must not be
-  // deferred - and must not block the mention window.
+  // deferred - and must not block the mention scan from advancing its cursor.
   const result = await withClock((advance) =>
     runPoller(chargeTools(toolsFor(fixture), () => advance(1800)), null, previous)
   );
-  assert.notEqual(result.state.lastPoll, previous.lastPoll, "an unchanged item does not mark the run incomplete");
+  assert.equal(result.state.scan.maintainer.cursor, "2026-12-11T10:00:00Z", "an unchanged item does not mark the run incomplete");
 });
 
 test("GitHub task policy contains closing keywords but no generic execution or worktree instructions", async () => {
@@ -1340,7 +1440,9 @@ test("a persisted invitation state is migrated away without losing queued or tra
   assert.equal(result.state.discovered.length, 1, "the carried discovery candidate is kept");
   assert.equal(result.state.discovered[0].item.number, 11);
   assert.equal(result.state.searchCursor, 2, "the discovery cursor is kept");
-  assert.equal(result.state.lastPoll, legacy.lastPoll, "the mention window is kept");
+  assert.equal("lastPoll" in result.state, false, "the legacy mention window is migrated");
+  assert.equal(result.state.scan.maintainer.cursor, legacy.lastPoll, "the maintainer scan cursor keeps the legacy position");
+  assert.equal(result.state.scan.bot.cursor, legacy.lastPoll, "the bot scan cursor keeps the legacy position");
   assert.deepEqual(result.state.policies, { [policyId]: policyText }, "the queued entry keeps its policy fingerprint");
   assert.deepEqual(result.state.notifications.ack, legacy.notifications.ack, "the notification acknowledgement is kept");
   assert.equal(result.state.notifications.seen["10"], legacy.notifications.seen["10"], "the notification seen stamp is kept");
