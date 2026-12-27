@@ -38,7 +38,7 @@ unchanged.
 | `dispatcher.test.js` | Dispatcher scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
 | `dispatcher-upgrade.test.js` | Reconciles a legacy Dispatcher and Nudger into one active Dispatcher twice against the real API. |
 | `automation-output.test.js` | Automation state retention: a terminal `done` without new state keeps the previous state. |
-| `findings/pinned-version.test.js` | Pinned-version findings: the output boundary and the 32000-byte poller budget, the inbox no-op, the deliberate interrupt, crash/restart recovery and the empty execution log. |
+| `findings/pinned-version.test.js` | Pinned-version findings: the output boundary and the 32000-byte poller budget, the inbox no-op, interrupted-turn nudging, crash/restart recovery and the empty execution log. |
 
 Design decisions:
 
@@ -78,16 +78,12 @@ findings held identically across the tested 2.5.1 and 2.6.6 releases.
 - **No durable execution events are retained.** `Bus` persistence defaults to
   false and `opencode serve` never enables the server's `events.persist`
   option, so the session log endpoint replays only its `log.synced` watermark.
-  Dispatcher's guard against overriding a deliberate stop reads
-  `session.execution.interrupted` with reason `user` from that log and cannot
-  fire. What remains observable is settlement: the interrupt endpoint settles
-  the turn (idle newer than busy, outcome `interrupted`), while a crash or
-  shutdown leaves the execution claim unsettled (busy newer than idle, no idle
-  marker). Dispatcher therefore preserves a settled interrupt as a deliberate
-  stop and still recovers an unsettled one. The
-  `a deliberate user interrupt is preserved ...` and
-  `a turn killed mid-execution is recovered ...` tests pin this behavior, and
-  the `the durable session log speaks SSE ...` test pins the empty log.
+  Dispatcher ignores the turn outcome (`succeeded`, `failed`, `interrupted`)
+  and acts only on the machine-readable result: a settled or unsettled turn
+  without a valid result is nudged. The `an interrupted turn without a
+  dispatcher result is nudged ...` and `a turn killed mid-execution is
+  recovered ...` tests pin this behavior, and the `the durable session log
+  speaks SSE ...` test pins the empty log.
 - **Inbox delivery updates reject a no-op.** Patching an inbox item to its
   current delivery returns `409 Conflict`. A pending `steer` item is therefore
   not woken by a patch at all, while a queued item is woken by changing it to

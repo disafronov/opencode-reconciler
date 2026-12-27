@@ -23,9 +23,14 @@ const { loadCommand } = require("../helpers.js");
 // OPENCODE_PASSWORD, exactly like a deployment.
 const { OPENCODE_PASSWORD: PASSWORD } = require("../identity.js");
 
-// The exact completion and blocked markers the dispatcher accepts from a session.
-const MARKER = "[DISPATCH:COMPLETED]";
-const BLOCKED = "[DISPATCH:BLOCKED]";
+// The exact machine-readable results the dispatcher accepts from a session.
+const MARKER = JSON.stringify({ dispatcher: { status: "completed" } });
+const BLOCKED = JSON.stringify({
+  dispatcher: {
+    status: "blocked",
+    blocked: [{ mcp: "github", path: "owner/repo", type: "issue", number: 1 }],
+  },
+});
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 

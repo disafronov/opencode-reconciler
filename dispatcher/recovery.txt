@@ -2,15 +2,26 @@ Critically review the original assignment and actual results. Do not assume a su
 Re-read the current task and its relevant discussion, including comments and reviews added since the last work turn. Verify all requirements, identify mistakes and incomplete work, and correct them where possible. Do not repeat actions already verified as successful.
 Observed evidence at the time of this prompt:
 {evidence}
-If and only if the assignment is fully and correctly completed, return exactly:
-[DISPATCH:COMPLETED]
-If the assignment cannot proceed until an external action or a human reply happens:
-- When waiting for one or more GitHub issues or pull requests to close, first create one mechanical block-watch automation for this session with the execute tool. It must run without a model, check whether every listed item is closed, and send one prompt back to this session when they are:
-  1. Call tools.automation.create with trigger { type: "every", every: "{{BLOCK_WATCH_INTERVAL:10 minutes}}" }, expires: "in 7 days", a unique name starting with "block-watch-", and action.code copied from the template below. Replace the sample items, replace the sample blockedAt timestamp with the Current time from the evidence above (leaving the sample timestamp disables the wake), and keep the tool name exactly as shown.
-  2. Verify the create call succeeded and returned an automation id before replying. If it failed, report the failure in the task thread and do not claim the blocker is watched.
-  3. Return [DISPATCH:BLOCKED] followed by one blocked-by line per watched item:
-blocked-by: owner/repo#123
-- When the block is not waiting for a GitHub item to close (for example a human reply in this thread), do not create an automation: return only [DISPATCH:BLOCKED].
-The final response must contain nothing else besides the marker and those blocked-by lines. Otherwise explain the unresolved blockers; do not emit either marker.
-Block-watch action.code template:
-{watch_code}
+Your final reply must be a single machine-readable dispatcher result: a JSON object with the root key "dispatcher" and nothing else. Do not wrap it in prose or a markdown fence.
+If the assignment is fully and correctly completed, return exactly:
+```json
+{ "dispatcher": { "status": "completed" } }
+```
+If the assignment cannot proceed because of one or more machine-checkable items (issues, pull requests or merge requests), return exactly:
+```json
+{
+  "dispatcher": {
+    "status": "blocked",
+    "blocked": [
+      { "mcp": "<configured MCP server>", "path": "<owner/repo>", "type": "<type as reported by MCP>", "number": 0 }
+    ]
+  }
+}
+```
+Rules for a blocked result:
+- blocked must be a non-empty array; each object contains mcp, path, type and number.
+- mcp is the configured MCP server namespace used to read the item; path is the project path; type is the item type exactly as understood from that MCP; number is a positive integer.
+- Several blockers mean all must resolve.
+- Waiting for a human or an external action is not a blocker object: use OpenCode's own question/form mechanism instead of returning a blocked result.
+The dispatcher does not verify completion; verify your own work before returning completed.
+Otherwise explain the unresolved blockers without returning a dispatcher result.

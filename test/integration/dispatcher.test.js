@@ -150,7 +150,7 @@ test("dispatcher creates a session with an explicit ID in a dedicated worktree a
   assert.ok(info.location.directory.startsWith(path.join(box.root, "worktrees") + path.sep), "the session starts in a managed worktree");
   assert.notEqual(info.location.directory, repo, "never in the shared checkout");
   await waitFor(async () => (await userTexts(server, id)).some(
-    (text) => text.includes(entry.text) && text.includes("Execution contract:") && text.includes("Never emit [DISPATCH:COMPLETED] or [DISPATCH:BLOCKED] on your own.") && text.includes("Only emit either marker when explicitly asked to do so")
+    (text) => text.includes(entry.text) && text.includes("Execution contract:") && text.includes("Never return a dispatcher JSON result on your own.") && text.includes("Return it only when explicitly asked to in a verification prompt")
   ), "the v2 prompt to be delivered");
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
 });

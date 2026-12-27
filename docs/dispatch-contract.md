@@ -1,8 +1,7 @@
 # Dispatch contract and invariants
 
-Status: draft / brainstorming record. This file records agreed requirements
-and anti-requirements for the OpenCode ticket dispatch system; it does not by
-itself change the deployed automations.
+Status: agreed requirements and invariants, implemented by the dispatcher
+automation, pollers, reconciler and the session result contract.
 
 ## Scope
 
@@ -150,9 +149,9 @@ machine-readable result on an inactive session means a nudge.
   recovery for that assignment. A `blocked` result only pauses recovery while
   its machine watchers wait; after a wake the same rule applies again.
 
-## Blocker watching (agreed direction, not yet implemented)
+## Blocker watching
 
-- The dispatcher-dispatcher owns all `block-watch-*` automations. Sessions do not
+- The dispatcher owns all `block-watch-*` automations. Sessions do not
   generate automation code.
 - From a validated `blocked` list the dispatcher creates one watcher automation
   for the blocked record, anchored to the blocked session, with a
@@ -164,8 +163,11 @@ machine-readable result on an inactive session means a nudge.
 - The watcher reads item state through the named MCP adapter and wakes the
   session with one synthetic `[DISPATCH:UNBLOCKED]` message when every item is
   closed after the baseline time; then it stops.
-- The dispatcher consumes a wake once per message id, returns the record to
-  tracking, and reports automation failures to the system session.
+- The synthetic wake starts a normal session turn that must return a new
+  dispatcher JSON result. The dispatcher validates it again; an unchanged
+  blocked result keeps the record blocked and waiting, a new blocker list
+  replaces the watcher, and `completed` stops recovery and removes the watcher.
+  Automation failures are reported to the system session.
 - Cleanup deletes watchers when the assignment is replaced (new task
   delivered), the session is removed, the watcher is done, the record is
   exhausted, or it expires. Cleanup never deletes an active watcher merely
