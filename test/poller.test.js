@@ -1540,3 +1540,216 @@ test("the rate limit backoff grows exponentially and stays bounded", async () =>
     ]);
   });
 });
+
+// ---- focused contracts: dedup, ack retry, migration, budget, output fit ----
+
+test("an item found by several search channels is queued once under the first kind", async () => {
+  const fixture = {
+    assigned: [item(50)],
+    authored: [item(50)],
+    mentioned: [item(50)],
+    comments: { 50: [HUMAN] }
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 1, "the item is queued once");
+  assert.equal(result.state.pending[0].key, "o/r#50");
+  assert.equal(result.state.pending[0].kind, "issue assigned", "the first channel wins");
+  assert.equal((fixture.reactions || []).length, 1, "the marker is added once");
+});
+
+test("duplicate notification threads for one item queue one entry and acknowledge both", async () => {
+  const stamp = "2026-12-11T10:05:00Z";
+  const fixture = {
+    notifications: [[
+      { id: "51", unread: true, reason: "assign", updated_at: stamp, subject: { title: "item 51", type: "Issue", url: "https://api.github.com/repos/o/r/issues/51" } },
+      { id: "52", unread: true, reason: "mention", updated_at: stamp, subject: { title: "item 51", type: "Issue", url: "https://api.github.com/repos/o/r/issues/51" } }
+    ]],
+    items: { 51: { number: 51, title: "item 51", html_url: "https://github.com/o/r/issues/51", updated_at: stamp, comments: 0, user: { login: "human" } } },
+    dismiss: []
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 1, "the item is queued once");
+  assert.equal(result.state.pending[0].key, "o/r#51");
+  assert.ok(result.state.notifications.ack["51"], "the first thread is acknowledged");
+  assert.ok(result.state.notifications.ack["52"], "the duplicate thread is acknowledged too");
+  assert.equal((fixture.reactions || []).length, 1, "the marker is added once");
+});
+
+test("a notification already seen at the same stamp is swept without reading its item", async () => {
+  const stamp = "2026-12-11T10:05:00Z";
+  const fixture = {
+    notifications: [[
+      { id: "53", unread: true, reason: "assign", updated_at: stamp, subject: { title: "item 53", type: "Issue", url: "https://api.github.com/repos/o/r/issues/53" } }
+    ]],
+    dismiss: [],
+    dismissed: []
+  };
+  const result = await poll(fixture, { notifications: { seen: { "53": stamp }, ack: {} }, pending: [], seen: {} });
+  assert.deepEqual(fixture.dismissed, ["53"], "the known thread is marked read");
+  assert.deepEqual(result.state.pending, [], "no work is queued again");
+  assert.equal(result.state.notifications.seen["53"], stamp);
+  assert.equal(result.send, undefined, "the item is not read or reported");
+});
+
+test("a failed notification acknowledgement is retried until it succeeds", async () => {
+  const stamp = "2026-12-11T10:05:00Z";
+  const fixture = () => ({
+    notifications: [[{ id: "60", unread: true, reason: "assign", updated_at: stamp, subject: { title: "item 60", type: "Issue", url: "https://api.github.com/repos/o/r/issues/60" } }]],
+    items: { 60: { number: 60, title: "item 60", html_url: "https://github.com/o/r/issues/60", updated_at: stamp, comments: 0, user: { login: "human" } } },
+    dismiss: [],
+    dismissed: []
+  });
+  const first = await poll(fixture(), null);
+  assert.ok(first.state.notifications.ack["60"]);
+
+  const retryFixture = fixture();
+  retryFixture.dismissFailures = { "60": 1 };
+  const retry = await poll(retryFixture, first.state);
+  assert.ok(retry.state.notifications.ack["60"], "the acknowledgement is kept for a retry");
+  assert.equal(retry.state.notifications.ack["60"].attempts, 1);
+  assert.match(retry.state.notifications.ack["60"].lastError, /dismiss failed/);
+  assert.deepEqual(retryFixture.dismissed, [], "nothing is marked read");
+  assert.equal(retry.state.pending.length, 1, "the queued work is not lost");
+
+  const recoveredFixture = fixture();
+  const recovered = await poll(recoveredFixture, retry.state);
+  assert.deepEqual(recoveredFixture.dismissed, ["60"]);
+  assert.equal(recovered.state.notifications.ack["60"], undefined);
+  assert.equal(recovered.state.notifications.seen["60"], stamp);
+});
+
+test("a notification acknowledgement that keeps failing is reported and forgotten", async () => {
+  const stamp = "2026-12-11T10:05:00Z";
+  const fixture = {
+    notifications: [[{ id: "61", unread: false, updated_at: stamp }]],
+    dismiss: [],
+    dismissed: [],
+    dismissFailures: { "61": 1 }
+  };
+  const result = await poll(fixture, {
+    notifications: { seen: {}, ack: { "61": { key: "o/r#61", stamp, attempts: 9 } } },
+    pending: []
+  });
+  assert.equal(result.state.notifications.ack["61"], undefined, "the exhausted acknowledgement is dropped");
+  assert.deepEqual(fixture.dismissed, []);
+  assert.ok(result.send, "the failure is handed off");
+  assert.match(result.send.prompt, /dismiss notification 61/);
+});
+
+test("a 404 on a notification acknowledgement drops it without a failure report", async () => {
+  const stamp = "2026-12-11T10:05:00Z";
+  const fixture = { notifications: [[{ id: "62", unread: false, updated_at: stamp }]], dismiss: [], dismissed: [] };
+  const tools = toolsFor(fixture);
+  tools.github.dismiss_notification = async () => { throw new Error("404 Not Found"); };
+  const result = await runPoller(tools, null, {
+    notifications: { seen: {}, ack: { "62": { key: "o/r#62", stamp, attempts: 0 } } },
+    pending: []
+  });
+  assert.equal(result.state.notifications.ack["62"], undefined);
+  assert.equal(result.send, undefined);
+  assert.deepEqual(result.state.pendingReports, []);
+});
+
+test("an MCP error envelope from dismiss is a failed acknowledgement, not success", async () => {
+  const stamp = "2026-12-11T10:05:00Z";
+  const fixture = { notifications: [[{ id: "63", unread: false, updated_at: stamp }]], dismiss: [] };
+  const tools = toolsFor(fixture);
+  tools.github.dismiss_notification = async () => mcpError("dismiss rejected");
+  const result = await runPoller(tools, null, {
+    notifications: { seen: {}, ack: { "63": { key: "o/r#63", stamp, attempts: 0 } } },
+    pending: []
+  });
+  assert.equal(result.state.notifications.ack["63"].attempts, 1);
+  assert.match(result.state.notifications.ack["63"].lastError, /dismiss rejected/);
+});
+
+test("an acknowledgement for a thread outside the listing is kept for a later window", async () => {
+  const fixture = { notifications: [[]], dismiss: [], dismissed: [] };
+  const record = { key: "o/r#64", stamp: "2026-12-11T10:05:00Z", attempts: 0 };
+  const result = await poll(fixture, {
+    notifications: { seen: {}, ack: { "64": record } },
+    pending: []
+  });
+  assert.deepEqual(result.state.notifications.ack["64"], record);
+  assert.deepEqual(fixture.dismissed, []);
+});
+
+test("a bare v3 entry inherits the previous policy id and rebuilds its text", async () => {
+  const oldPolicy = "an older stored policy";
+  const { text, policyId, ...bare } = queuedEntry(1);
+  const result = await poll({ notifications: [], dismiss: [] }, { policy: oldPolicy, pending: [bare], seen: {} });
+  const migrated = result.state.pending[0];
+  const policyIds = Object.keys(result.state.policies || {});
+  assert.equal(policyIds.length, 1, "the previous policy is retained under its fingerprint");
+  assert.equal(migrated.policyId, policyIds[0], "the entry references the stored policy");
+  assert.equal(result.state.policies[policyIds[0]], oldPolicy);
+  assert.equal(
+    migrated.text,
+    "- [issue assigned] item 1 (o/r): https://github.com/o/r/issues/1 [opened by human]",
+    "the missing ticket text is rebuilt"
+  );
+  assert.equal(migrated.key, bare.key);
+  assert.equal(migrated.stamp, bare.stamp);
+  assert.deepEqual(migrated.event, bare.event);
+});
+
+test("a pull request is deferred when the remaining budget cannot cover its four reads", async () => {
+  const fixture = {
+    notifications: [],
+    notificationsError: "listing failed",
+    dismiss: [],
+    assigned: [item(1, { pr: true }), item(2)],
+    comments: {}
+  };
+  // 1.4 seconds per tool call: the listing failure, four searches and the two
+  // scan queries leave 5.2 seconds - enough for an issue (one read), not for
+  // a pull request (four sequential reads at two seconds each).
+  const result = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(fixture), () => advance(1400)), null, { seen: {}, pending: [], reviewEpoch: {} })
+  );
+  assert.deepEqual(result.state.pending.map((entry) => entry.key), ["o/r#2"], "only the issue is tracked");
+  assert.equal(result.state.seen["o/r#1"], undefined, "the deferred pull request is not cached");
+  assert.ok(result.state.discovered.some((entry) => entry.item.number === 1), "the deferred pull request is carried");
+});
+
+test("the output fitter normalizes malformed legacy sections", async () => {
+  const result = await poll({ searchError: true }, {
+    seen: "not-an-object",
+    notifications: "not-an-object",
+    pendingReports: "not-an-array",
+    discovered: { not: "an array" },
+    reviewEpoch: ["bad"],
+    reported: 7
+  });
+  assert.deepEqual(result.state.seen, {});
+  assert.deepEqual(result.state.reviewEpoch, {});
+  assert.deepEqual(result.state.discovered, []);
+  assert.deepEqual(result.state.notifications.seen, {});
+  assert.deepEqual(result.state.notifications.ack, {});
+  assert.equal(Array.isArray(result.state.pendingReports), true);
+  assert.equal(result.state.pendingReports.length, 1, "one report is handed off and the rest stay queued");
+  assert.equal(result.state.pendingReports[0].operation, "search issues");
+  assert.equal(Array.isArray(result.state.reported), false);
+  assert.equal(typeof result.state.reported, "object");
+});
+
+test("the output fitter keeps the queue and its policy while trimming caches", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 8000;"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const seed = await poll(QUIET, null);
+  const seen = {};
+  for (let index = 0; index < 300; index += 1) {
+    seen["o/r#" + index] = { u: "2026-12-11T10:00:00Z", c: index, e: "2026-12-11T10:00:00Z|human" };
+  }
+  const result = await run(toolsFor({ notifications: [], dismiss: [] }), null, {
+    policy: seed.state.policy,
+    seen,
+    pending: [queuedEntry(1)]
+  });
+  assert.ok(outputBytes(result) <= 8000, "the result is " + outputBytes(result) + " bytes");
+  assert.equal(result.state.pending.length, 1, "the queue is intact");
+  assert.equal(result.state.pending[0].key, "o/r#1");
+  assert.equal(result.state.policy, seed.state.policy, "the shared policy stays while a v3 entry is queued");
+  assert.ok(Object.keys(result.state.seen).length < 300, "the seen cache is trimmed");
+});
