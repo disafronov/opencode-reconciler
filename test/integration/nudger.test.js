@@ -102,7 +102,7 @@ test("ordinary text triggers exactly one verification prompt", { timeout: 120000
   const recovery = recoveryMessages(await messages(server, session.id));
   assert.equal(recovery.length, 1);
   assert.equal(recovery[0].id, recoveryPromptID(session.id, task.id, 1));
-  assert.match(recovery[0].text, /^Critically review the original assignment/);
+  assert.match(recovery[0].text, /^Review the assignment/);
   const record = readLedger(box).sessions[session.id];
   assert.equal(record.taskId, task.id);
   assert.equal(record.recoveryPrompts, 1);
