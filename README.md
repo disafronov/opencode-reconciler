@@ -163,7 +163,11 @@ plausibly pay for all of its calls; it is then deferred whole, never
 classified from a partial view, and every skipped eyes reaction is remembered
 on its queue entry and retried. Discovery rotates across passes - the search
 channels resume where the previous pass stopped - so sustained latency cannot
-starve one channel forever.
+starve one channel forever. When a pass leaves work deferred, it records an
+explicit `state.incomplete` marker (`reason`, readable `message`, `at`,
+`elapsedMs`, `budgetMs`) and reports the same reason in its log and status
+document; the next complete pass clears the marker. A complete pass carries no
+marker at all.
 
 Residual limitation: a single MCP call has no timeout of its own and cannot be
 cancelled from Code Mode, so the hard cap can still kill a pass inside one
@@ -265,10 +269,14 @@ The poller publishes the status of its pass:
 
 It carries only what the dispatcher needs from the poller: `ok` describes the pass
 itself (a deliberate stop is not a failure), `stopped` means the poller
-stopped itself, and `queueBudget` is its queue admission budget. The dispatcher
-reads it for the budget and the health of the poller's last pass (a failed or
-stopped pass is noted in the pressure report context); the poller's state
-stays authoritative for the queue itself.
+stopped itself, and `queueBudget` is its queue admission budget. A pass that
+left work deferred also carries `incomplete` with the reason (for example
+`"run budget exhausted"` or `"queue admission budget full"`), so the pressure
+report explains why the backlog was not drained; a normal complete pass omits
+the field. The dispatcher reads it for the budget and the health of the
+poller's last pass (a failed, stopped or incomplete pass is noted in the
+pressure report context); the poller's state stays authoritative for the queue
+itself.
 
 The automation output is capped (32 KiB), so a large acknowledgement set is
 published in rotating slices (30 000-byte budget): the rotation cursor is kept

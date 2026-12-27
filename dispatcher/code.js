@@ -1689,7 +1689,8 @@ function reportQueuePressure(records) {
       "queue pressure (" + level + ")",
       new Error(record.poller + " queue is above its " + level + " level; oldest delivered entry: " + record.oldestDelivered),
       "entries=" + record.entries + " bytes=" + record.bytes + "/" + record.budget + " delivered=" + record.delivered +
-        (record.pollerOk === false ? " lastPass=failed" : record.pollerStopped ? " lastPass=stopped" : "")
+        (record.pollerOk === false ? " lastPass=failed" : record.pollerStopped ? " lastPass=stopped" : record.pollerIncomplete ? " lastPass=incomplete" : "") +
+        (record.pollerIncomplete ? " deferred=\"" + record.pollerIncomplete + "\"" : "")
     );
   }
 }
