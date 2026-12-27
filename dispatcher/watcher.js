@@ -1,10 +1,11 @@
+// Block-watch automation template: the dispatcher replaces every placeholder
+// and installs the resulting code action on the blocked session.
 const items = __ITEMS__;
 const blockedAt = __BLOCKED_AT__;
 const refs = items.map(function (item) {
   return item.display;
 }).join(", ");
-const wakePrompt = "Blocked item(s) are now closed: " + refs +
-  ". Re-read the task and its discussion, verify the blocker is resolved, and continue.";
+const wakePrompt = __WAKE_TEMPLATE__.replace("{refs}", function () { return refs; });
 let allClosed = true;
 let resolvedAfterBlock = false;
 for (const item of items) {

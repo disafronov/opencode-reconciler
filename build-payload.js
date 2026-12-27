@@ -10,18 +10,19 @@ const path = require("node:path");
 const here = __dirname;
 
 // Text templates are embedded at build time: a /* <MARKER>_TEXT:<name> */ null
-// marker becomes the JSON literal of <name>.txt (a string) or <name>.json (an
-// object) from the component directory. A required template must appear exactly
-// once, so a marker lost or duplicated by an edit fails the build instead of
-// shipping a program with a null constant. The artifact is self-contained:
-// nothing is read at runtime.
+// marker becomes the JSON literal of <name>.txt or <name>.js (a string) or
+// <name>.json (an object) from the component directory. Prompts live in .txt
+// files and automation templates in .js files so the two stay visually
+// distinct. A required template must appear exactly once, so a marker lost or
+// duplicated by an edit fails the build instead of shipping a program with a
+// null constant. The artifact is self-contained: nothing is read at runtime.
 function embedTexts(file, marker, required) {
   const source = fs.readFileSync(file, "utf8");
   const directory = path.dirname(file);
   const seen = {};
   const embedded = source.replace(new RegExp("/\\* " + marker.toUpperCase() + "_TEXT:([a-z]+) \\*/ null", "g"), (match, name) => {
     seen[name] = (seen[name] || 0) + 1;
-    for (const extension of [".txt", ".json"]) {
+    for (const extension of [".txt", ".js", ".json"]) {
       const template = path.join(directory, name + extension);
       if (!fs.existsSync(template)) continue;
       const content = fs.readFileSync(template, "utf8");
@@ -94,7 +95,7 @@ function build() {
   fs.writeFileSync(path.join(out, "poller-github.automation.json"), JSON.stringify(payload, null, 2) + "\n");
   console.log("poller-github.automation.json written");
 
-  const source = embedTexts(path.join(here, "dispatcher", "code.js"), "dispatcher", ["instructions", "recovery", "exhausted", "sources", "watcher"]);
+  const source = embedTexts(path.join(here, "dispatcher", "code.js"), "dispatcher", ["instructions", "recovery", "exhausted", "sources", "watcher", "wake"]);
   const dispatcher = bundle(["log", "api", "ledger", "queue"], source);
   const dispatcherPayload = {
     name: "dispatcher",
