@@ -37,6 +37,27 @@ const RUN_STARTED_AT = Date.now();
 // Whether the run was cut short by the budget. A cut run leaves the work it
 // did not inspect untouched: it never prunes or acknowledges it.
 let runIncomplete = false;
+// Why the pass stopped early. The reason is persisted in state and published
+// in the pass report so deferred work is explicit instead of looking like an
+// empty pass.
+const RUN_BUDGET_REASON = "run budget exhausted";
+const QUEUE_BUDGET_REASON = "queue admission budget full";
+let incompleteReason = null;
+function markIncomplete(reason) {
+  runIncomplete = true;
+  if (!incompleteReason) incompleteReason = reason;
+}
+// The persisted/reported marker of a pass that left work deferred. A normal
+// complete pass has no marker at all.
+function incompleteMarker() {
+  if (!runIncomplete) return null;
+  const elapsedMs = Date.now() - RUN_STARTED_AT;
+  const reason = incompleteReason || RUN_BUDGET_REASON;
+  const message = reason === RUN_BUDGET_REASON
+    ? "run budget exhausted after " + elapsedMs + "ms of " + RUN_BUDGET_MS + "ms; remaining work is deferred to the next run"
+    : reason + "; remaining work is deferred to the next run";
+  return { reason, message, at: new Date().toISOString(), elapsedMs, budgetMs: RUN_BUDGET_MS };
+}
 const failures = [];
 
 // ---- output budget ---------------------------------------------------------
@@ -687,11 +708,14 @@ previous.pending = queue.all();
 // needs is published (lib/queue.js): the poller's own state stays authoritative
 // for the queue.
 function publishStatus(result, error) {
+  const incomplete = incompleteMarker();
   console.log(pollerStatusDocument({
     // A deliberate stop is not a failed pass: ok describes the pass itself.
     ok: !error,
     stopped: result.done === true,
-    queueBudget: queue.budget
+    queueBudget: queue.budget,
+    // Only a pass that cut work short names why its backlog was not drained.
+    incomplete: incomplete ? incomplete.reason : ""
   }));
 }
 
@@ -737,7 +761,7 @@ let notificationThreads = null;
     for (let index = 0; index < MAX_NOTIFICATION_PAGES; index += 1) {
       if (!hasBudget()) {
         // The window is incomplete: restart it on the next run.
-        runIncomplete = true;
+        markIncomplete(RUN_BUDGET_REASON);
         nextNotificationPage = notificationStartPage;
         break;
       }
@@ -801,14 +825,14 @@ async function trackItem(item, kind) {
   // so the next run inspects it again from scratch. A pull request read is
   // four sequential calls, an issue read one.
   if (!canStartRead(isPullRequest(item) ? 4 : 1)) {
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     return "deferred";
   }
   trackedKeys[key] = true;
   const latest = await latestActivity(item);
   if (latest === WORK_DEFERRED) {
     // Nothing is cached or queued from a partial activity view.
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     return "deferred";
   }
   const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
@@ -851,7 +875,7 @@ async function trackItem(item, kind) {
   entry.text = itemText(entry);
   if (!queue.enqueue(entry)) {
     console.log("queue full; deferring " + key);
-    runIncomplete = true;
+    markIncomplete(QUEUE_BUDGET_REASON);
     return "deferred";
   }
   seen[key] = { ...stamp, e: eventKey };
@@ -907,7 +931,7 @@ function rememberDiscovered(item, kind) {
 }
 for (const entry of discoveredSource) {
   if (!hasBudget()) {
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     rememberDiscovered(entry.item, entry.kind);
     continue;
   }
@@ -936,7 +960,7 @@ if (searchFallback) {
 // channel must never look like an empty one.
 async function searchItems(query) {
   if (!hasBudget()) {
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     return null;
   }
   const result = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({ query, fields, perPage: 100 });
@@ -966,6 +990,7 @@ if (error) {
   // Keep every other field (queue, notification acks, discovery state):
   // the automation state is replaced by the returned object.
   const report = takeReport(previous);
+  const incomplete = incompleteMarker();
   const failed = {
     ...previous,
     // Entries migrated to v3 take their policy from the state; the dispatcher
@@ -979,6 +1004,11 @@ if (error) {
     reported: report.reported,
     pendingReports: report.pendingReports
   };
+  // A marker from an earlier pass must not outlive the pass that replaced the
+  // state; this pass records its own marker only when it also left work
+  // deferred.
+  delete failed.incomplete;
+  if (incomplete) failed.incomplete = incomplete;
   // The fitter hands off at least one queued failure and keeps the whole
   // returned value inside the runtime's output budget.
   const result = fitOutput(failed);
@@ -1000,7 +1030,7 @@ if (searchFallback) {
       if (!hasBudget()) {
         // An incomplete scan must not advance the mention window.
         scanFailed = true;
-        runIncomplete = true;
+        markIncomplete(RUN_BUDGET_REASON);
         break;
       }
       const result = await tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].search_issues({
@@ -1033,13 +1063,13 @@ for (const item of mentioned) {
 for (const item of recentlyUpdated.slice(0, MAX_SCAN)) {
   if (!item.number) continue;
   if (!hasBudget()) {
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     break;
   }
   const mentionedRecently = await hasRecentMention(item, sinceIso);
   if (mentionedRecently === WORK_DEFERRED) {
     // The item was not classified: the window is retried on the next run.
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     break;
   }
   if (mentionedRecently) {
@@ -1092,7 +1122,7 @@ for (const item of reviews) {
     // Not queued: the epoch must not record this request as handled, or the
     // next pass would skip it forever.
     delete reviewEpoch[key];
-    runIncomplete = true;
+    markIncomplete(QUEUE_BUDGET_REASON);
     continue;
   }
 }
@@ -1159,7 +1189,7 @@ function notificationKind(reason, pull) {
     for (const [threadId, record] of Object.entries(notificationAck)) {
       if (!hasBudget()) {
         // The remaining acknowledgements are applied on the next run.
-        runIncomplete = true;
+        markIncomplete(RUN_BUDGET_REASON);
         break;
       }
       const thread = listed[threadId];
@@ -1213,7 +1243,7 @@ function notificationKind(reason, pull) {
     for (const thread of threads) {
       if (!hasBudget()) {
         // The rest stays unread (and unseen).
-        runIncomplete = true;
+        markIncomplete(RUN_BUDGET_REASON);
         sweepIncomplete = true;
         break;
       }
@@ -1274,7 +1304,7 @@ function notificationKind(reason, pull) {
         // Out of budget: the thread is neither queued nor dismissed, and the
         // window is retried.
         if (ciDeferred) {
-          runIncomplete = true;
+          markIncomplete(RUN_BUDGET_REASON);
           sweepIncomplete = true;
           continue;
         }
@@ -1433,7 +1463,7 @@ for (const entry of pending) {
     // Remember every skipped marker, not just the first: the persisted stamp
     // would otherwise hide them from all later passes. Each is retried.
     entry.reactionPending = true;
-    runIncomplete = true;
+    markIncomplete(RUN_BUDGET_REASON);
     continue;
   }
   try {
@@ -1472,8 +1502,9 @@ for (const entry of pending) {
   delete entry.reactionPending;
 }
 
-if (runIncomplete) {
-  console.log("run incomplete after " + (Date.now() - RUN_STARTED_AT) + "ms; the remaining work is retried on the next run");
+const incomplete = incompleteMarker();
+if (incomplete) {
+  console.log("run incomplete: " + incomplete.message);
 }
 
 // Hand off at least one queued failure per run and fit the whole result into
@@ -1500,7 +1531,10 @@ const result = fitOutput({
   notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
   lastNotificationsError: lastNotificationsError ? clip(lastNotificationsError, 400) : null,
   reported: report.reported,
-  pendingReports: report.pendingReports
+  pendingReports: report.pendingReports,
+  // The explicit marker of a pass that did not inspect everything; omitted on
+  // a complete pass.
+  ...(incomplete ? { incomplete } : {})
 });
 publishStatus(result, null);
 return result;

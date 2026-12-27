@@ -457,6 +457,56 @@ test("the poller publishes only the state the dispatcher needs as its last outpu
   // pass health, a deliberate stop and the admission budget.
   assert.deepEqual(status, { version: 1, ok: true, stopped: false, queueBudget: 20000 });
   assert.ok(result.state, "the status does not replace the returned state");
+  assert.equal(result.state.incomplete, undefined, "a complete pass has no deferred marker");
+});
+
+test("the poller status reports deferred work and its reason only when incomplete", async () => {
+  const fixture = {
+    notifications: [[{
+      id: "105",
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item 105", type: "Issue", url: "https://api.github.com/repos/o/r/issues/105" }
+    }]],
+    items: {
+      105: {
+        number: 105,
+        title: "item 105",
+        html_url: "https://github.com/o/r/issues/105",
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 0,
+        user: { login: "human" }
+      }
+    },
+    comments: {},
+    dismiss: [],
+    dismissed: []
+  };
+  const lines = [];
+  const saved = { log: console.log, error: console.error };
+  console.log = (...parts) => lines.push(parts.join(" "));
+  console.error = (...parts) => lines.push(parts.join(" "));
+  let result;
+  try {
+    // One call costs more than the whole run budget: the listing succeeds,
+    // then the thread sweep stops before starting any work.
+    result = await withClock((advance) =>
+      runPoller(chargeTools(toolsFor(fixture), () => advance(20000)), null, null)
+    );
+  } finally {
+    console.log = saved.log;
+    console.error = saved.error;
+  }
+  assert.equal(result.state.incomplete.reason, "run budget exhausted");
+  assert.match(result.state.incomplete.message, /run budget exhausted after \d+ms of 15000ms/);
+  assert.equal(result.state.incomplete.budgetMs, 15000);
+  assert.ok(result.state.incomplete.elapsedMs >= 15000);
+  assert.ok(Number.isFinite(Date.parse(result.state.incomplete.at)));
+  assert.ok(lines.some((line) => /run incomplete: run budget exhausted/.test(line)), "the log explains why the backlog was not drained");
+  const status = JSON.parse(lines[lines.length - 1]);
+  assert.equal(status.ok, true, "an incomplete pass is not a failed pass");
+  assert.equal(status.incomplete, "run budget exhausted");
 });
 
 test("the poller status reports a failed pass", async () => {
@@ -577,6 +627,8 @@ test("an exhausted run budget stops the sweep and keeps the rest for the next ru
   const second = await poll(fixture, first.state);
   assert.deepEqual(fixture.dismissed, ["101"]);
   assert.deepEqual(second.state.pending.map((entry) => entry.key).sort(), ["o/r#101", "o/r#102", "o/r#103"]);
+  assert.equal(first.state.incomplete.reason, "run budget exhausted");
+  assert.equal(second.state.incomplete, undefined, "the next complete pass clears the marker");
 });
 
 test("a budget-cut run keeps the previous queue instead of pruning it", async () => {
@@ -1028,6 +1080,7 @@ test("the queue applies backpressure instead of growing past its budget", async 
   assert.equal(result.state.pending.length, pending.length, "existing work is kept");
   assert.equal(result.state.pending.some((entry) => entry.key === "o/r#500"), false, "new work is deferred");
   assert.equal(result.state.seen["o/r#500"], undefined, "a deferred item is not cached as seen");
+  assert.equal(result.state.incomplete.reason, "queue admission budget full");
   assert.ok(outputBytes(result) <= 32000, "the result is " + outputBytes(result) + " bytes");
 
   // The dispatcher drained work: the deferred item is admitted on the next pass.
@@ -1035,6 +1088,7 @@ test("the queue applies backpressure instead of growing past its budget", async 
   const next = await poll({ assigned: [item(500)], comments: { 500: [HUMAN] } }, drained);
   assert.ok(next.state.pending.some((entry) => entry.key === "o/r#500"), "deferred work is retried, not lost");
   assert.ok(next.state.seen["o/r#500"], "the admitted item is cached");
+  assert.equal(next.state.incomplete, undefined, "admitted work clears the marker");
 });
 
 test("a full queue leaves its notification unread and unacknowledged", async () => {
