@@ -1318,8 +1318,6 @@ for (const candidate of recentlyUpdated) {
     scope.seen[key] = scanStamp;
   }
 }
-  }
-}
 
 // Review requests: queue once per request epoch. GitHub removes the request
 // after a review is submitted, so a later re-request starts a new epoch;

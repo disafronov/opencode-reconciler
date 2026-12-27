@@ -1452,7 +1452,7 @@ test("a persisted invitation state is migrated away without losing queued or tra
 
 test("a notification acknowledgement lost to pressure is re-derived, never falsely marked read", async () => {
   const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
-  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 2500;"));
+  const code = renderDefaults(raw.action.code.replace("const OUTPUT_BUDGET_BYTES = 32000;", "const OUTPUT_BUDGET_BYTES = 2600;"));
   const run = new AsyncFunction("tools", "args", "state", code);
   const thread = {
     id: "10",
@@ -1582,7 +1582,8 @@ test("a rate limit during search stops further search channels and keeps progres
   const result = await runPoller(tools, null, { pending: [], seen: {}, lastPoll: "2026-12-11T09:00:00Z" });
   assert.equal(searchCalls, 1, "only the first search call is made");
   assert.equal(result.state.rateLimit.attempts, 1);
-  assert.equal(result.state.lastPoll, "2026-12-11T09:00:00Z", "the mention window is preserved");
+  assert.equal(result.state.lastPoll, undefined, "the legacy wall-clock window is migrated away");
+  assert.ok(Object.values(result.state.scan || {}).some((entry) => entry && entry.cursor === "2026-12-11T09:00:00Z"), "the mention window is preserved as a scan cursor");
   assert.equal(result.send && /rate limit/i.test(result.send.prompt), false, "the rate limit is not reported as a failure");
 });
 
