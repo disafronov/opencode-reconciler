@@ -930,7 +930,7 @@ async function scenario(name, fixture, state, check) {
   // A notification-only item: the search does not see it yet (index lag, or it
   // is not in any of the polled queries). Its queued work must survive later
   // polls - including after the notification was acknowledged - until the
-  // runner delivers it.
+  // dispatcher delivers it.
   const notificationOnly = {
     assigned: [],
     notifications: [

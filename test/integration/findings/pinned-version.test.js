@@ -22,7 +22,7 @@ const {
   readLedger,
   recoveryMessages,
   runAutomationNow,
-  runRunner,
+  runDispatcher,
   sandbox,
   sessionInfo,
   startServer,
@@ -102,7 +102,7 @@ test("a pending steer item is left to its own delivery instead of a rejected pat
   const pendingID = admitted.json.data.id;
   assert.equal((await inbox(server, session.id))[0].delivery, "steer");
 
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   assert.equal(readLedger(box, "nudger-reports.json"), null, "the rejected patch is not reported as a failure");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "no prompt is added while input is pending");
@@ -147,7 +147,7 @@ test("a deliberate user interrupt is preserved when no interrupt reason is retai
   }, "the interrupted execution to settle");
 
   const before = mock.chatRequests().length;
-  runRunner(box, server);
+  runDispatcher(box, server);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0, "a deliberate stop is not overridden");
   assert.equal(readLedger(box), null, "a deliberate stop creates no recovery record");
   assert.equal(mock.chatRequests().length, before, "no recovery prompt runs");
@@ -177,7 +177,7 @@ test("a turn killed mid-execution is recovered after the restart", { timeout: 18
 
   mock.script(() => ({ text: "recovered" }));
   const since = Date.now();
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id, { since });
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);

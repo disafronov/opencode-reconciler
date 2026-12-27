@@ -73,11 +73,11 @@ function canStartRead(calls) {
 // instead of classifying it from a partial view.
 const WORK_DEFERRED = { deferred: true };
 
-// Only GitHub policy belongs here. Runner supplies the execution contract.
+// Only GitHub policy belongs here. Dispatcher supplies the execution contract.
 const GITHUB_INSTRUCTIONS = /* POLLER_TEXT:instructions */ null;
 
 // The ticket-specific part of the task prompt. The GitHub policy is stored
-// once per state (`policy`) and appended by the runner at delivery time, so it
+// once per state (`policy`) and appended by the dispatcher at delivery time, so it
 // is not repeated inside every queued entry.
 function itemText(entry) {
   return "- [" + entry.kind + "] " + entry.title + " (" + entry.repo + "): " + entry.url +
@@ -85,7 +85,7 @@ function itemText(entry) {
 }
 
 // The queue contract this poller produces. Version 3 moved the repeated GitHub
-// policy out of each entry into the state; the runner appends it.
+// policy out of each entry into the state; the dispatcher appends it.
 const CONTRACT_VERSION = 3;
 const POLICY_SUFFIX = "\n\n" + GITHUB_INSTRUCTIONS;
 // The policy a v3 entry was queued under is referenced by its fingerprint, so
@@ -94,7 +94,7 @@ const CURRENT_POLICY_ID = fingerprint(GITHUB_INSTRUCTIONS);
 
 // Upgrade a retained entry without changing its identity, stamp or event.
 // A v2 entry whose text carries exactly the current policy becomes v3; one
-// carrying different text keeps its complete prompt and stays v2 (the runner
+// carrying different text keeps its complete prompt and stays v2 (the dispatcher
 // still delivers v2), so a rolling policy change never rewrites a prompt.
 // The v1 queue contained only generated prompts: rebuild those.
 // `previousPolicyId` is the policy the state was last written with; an
@@ -107,7 +107,7 @@ function versionEntry(entry, previousPolicyId) {
   }
   if (migrated.contractVersion === CONTRACT_VERSION) {
     // A v3 entry always carries its ticket text and the policy it was
-    // queued under; the text is appended by the runner at delivery.
+    // queued under; the text is appended by the dispatcher at delivery.
     if (typeof migrated.text !== "string" || !migrated.text) migrated.text = itemText(migrated);
     if (!migrated.policyId) migrated.policyId = previousPolicyId || CURRENT_POLICY_ID;
     return migrated;
@@ -617,20 +617,20 @@ delete previous.invitations;
 delete previous.invitationsError;
 
 // ---- queue acknowledgement ------------------------------------------------
-// The runner is the only writer of the delivery ledger, so its last output is
+// The dispatcher is the only writer of the delivery ledger, so its last output is
 // the acknowledgement source. The queue contract (lib/queue.js) validates it
-// and prunes exactly the delivered entries; a missing runner, an unreadable
+// and prunes exactly the delivered entries; a missing dispatcher, an unreadable
 // namespace, or a truncated or stale output keeps the queue.
-let runnerOutput = null;
+let dispatcherOutput = null;
 try {
   const listing = await tools.automation.list();
   const automations = listing && Array.isArray(listing.automations) ? listing.automations : [];
-  const runner = automations.find((entry) => entry && entry.name === "runner");
-  if (runner && typeof runner.lastOutput === "string") runnerOutput = runner.lastOutput;
+  const dispatcher = automations.find((entry) => entry && entry.name === "dispatcher");
+  if (dispatcher && typeof dispatcher.lastOutput === "string") dispatcherOutput = dispatcher.lastOutput;
 } catch (err) {
-  console.error("runner acknowledgement unavailable: " + (err && err.message ? err.message : err));
+  console.error("dispatcher acknowledgement unavailable: " + (err && err.message ? err.message : err));
 }
-const queue = new PollerQueue(AUTOMATION, previous, runnerOutput);
+const queue = new PollerQueue(AUTOMATION, previous, dispatcherOutput);
 if (queue.pruned > 0) console.log("pruned " + queue.pruned + " acknowledged queue entr(ies)");
 // The error return spreads `previous`: it must carry the pruned queue, not
 // resurrect the acknowledged entries for one more run.
@@ -638,7 +638,7 @@ previous.pending = queue.all();
 
 // The machine-readable result of this pass, published as the last output line:
 // the runtime's own wrapper (a delivery target) and every diagnostic precede
-// it, and the runner reads the last valid JSON line. Only the state the runner
+// it, and the dispatcher reads the last valid JSON line. Only the state the dispatcher
 // needs is published (lib/queue.js): the poller's own state stays authoritative
 // for the queue.
 function publishStatus(result, error) {
@@ -785,7 +785,7 @@ async function trackItem(item, kind) {
     kind,
     author: item.user && item.user.login ? item.user.login : "",
     // The event that caused the queueing; the reaction goes on it when it is
-    // a comment, and the runner dispatches the entry as it is.
+    // a comment, and the dispatcher dispatches the entry as it is.
     event: latest ? { at: latest.at, author: latest.author, id: latest.id || null, source: latest.source || null } : null,
     dispatch: true,
     commentId: latest && latest.id ? latest.id : null,
@@ -795,7 +795,7 @@ async function trackItem(item, kind) {
       ? "/srv"
       : "/srv/github.com/" + repo,
     // When this work was queued: a pass that did not inspect it keeps it for a
-    // bounded time so a slow runner can still deliver it.
+    // bounded time so a slow dispatcher can still deliver it.
     queuedAt: (queue.get(key) && queue.get(key).queuedAt) || new Date().toISOString(),
     contractVersion: CONTRACT_VERSION,
     ticketType: item.pull_request ? "pr" : "issue",
@@ -918,11 +918,11 @@ if (error) {
   const report = takeReport(previous);
   const failed = {
     ...previous,
-    // Entries migrated to v3 take their policy from the state; the runner
+    // Entries migrated to v3 take their policy from the state; the dispatcher
     // appends the version each entry was queued under.
     policy: GITHUB_INSTRUCTIONS,
     policies: policyState(previous.pending),
-    // The admission budget is published so the runner reports queue pressure
+    // The admission budget is published so the dispatcher reports queue pressure
     // against the real number instead of a copy.
     queueBudget: queue.budget,
     lastError: clip(error, 400),
@@ -1055,7 +1055,7 @@ for (const item of reviews) {
 // Queued work is kept until the search sees the item again or this long after
 // it was queued. A pass that lists notifications without running the search
 // never inspects search-origin work (and a notification thread may point at an
-// item the search does not see yet), so the runner must still be able to
+// item the search does not see yet), so the dispatcher must still be able to
 // deliver it in between.
 const PENDING_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 // The backend answers with the GitHub JSON array of threads (as an MCP text
@@ -1300,7 +1300,7 @@ function notificationKind(reason, pull) {
       }
       if (queue.get(key)) {
         // Queued by this notification alone (no search result tracks the
-        // item yet): keep it across polls until the runner delivers it.
+        // item yet): keep it across polls until the dispatcher delivers it.
         if (!searchTracked) {
           queue.get(key).notification = true;
           queue.get(key).queuedAt = queue.get(key).queuedAt || new Date().toISOString();
@@ -1333,7 +1333,7 @@ for (const key of Object.keys(previous.seen || {})) {
 const allowed = {};
 for (const key of Object.keys(trackedKeys)) allowed[key] = true;
 for (const key of Object.keys(reviewEpoch)) allowed[key] = true;
-// Notification-only entries are durable work the runner has not necessarily
+// Notification-only entries are durable work the dispatcher has not necessarily
 // delivered yet; the search may not see the item for a while, so they are
 // kept for a bounded time instead of being pruned on the next poll.
 const retained = {};
@@ -1352,7 +1352,7 @@ for (const entry of previous.pending || []) {
 }
 const previousByKey = {};
 for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
-// The queue holds everything still tracked; the runner drains it by stamp. A
+// The queue holds everything still tracked; the dispatcher drains it by stamp. A
 // run cut short by the budget did not inspect everything, so it never prunes
 // an entry it simply did not reach.
 queue.retain((entry, key) => Boolean(allowed[key] || retained[key] || (runIncomplete && previousByKey[key])));
@@ -1422,11 +1422,11 @@ if (runIncomplete) {
 const report = takeReport(previous);
 const result = fitOutput({
   // The GitHub policy is stored once; v3 queue entries reference it and the
-  // runner appends it at delivery. Older versions stay referenced by entries
+  // dispatcher appends it at delivery. Older versions stay referenced by entries
   // queued before a policy update.
   policy: GITHUB_INSTRUCTIONS,
   policies: policyState(pending),
-  // The admission budget is published so the runner reports queue pressure
+  // The admission budget is published so the dispatcher reports queue pressure
   // against the real number instead of a copy.
   queueBudget: queue.budget,
   seen,

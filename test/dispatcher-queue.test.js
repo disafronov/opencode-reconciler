@@ -1,6 +1,6 @@
-// Tests for the runner queue handling.
+// Tests for the dispatcher queue handling.
 //
-// The payload in dist/runner.automation.json is the deployed artifact, so
+// The payload in dist/dispatcher.automation.json is the deployed artifact, so
 // the tests run its exact shell command against a test double of the
 // `opencode` CLI and a temporary state directory. No server, network or real
 // home directory is touched.
@@ -15,10 +15,10 @@ const path = require("node:path");
 const test = require("node:test");
 
 const ROOT = path.resolve(__dirname, "..");
-const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "runner.automation.json"), "utf8"));
+const PAYLOAD = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "dispatcher.automation.json"), "utf8"));
 const { isolate } = require("./helpers");
 
-// Minimal stand-in for the opencode CLI: it answers the endpoints the runner
+// Minimal stand-in for the opencode CLI: it answers the endpoints the dispatcher
 // uses from a JSON fixture and records every call in a JSON-lines file.
 const FAKE_CLI = `#!/usr/bin/env node
 "use strict";
@@ -74,7 +74,7 @@ process.stdout.write(JSON.stringify({ data: response, cursor: { previous: null, 
 `;
 
 // Preload that fails the atomic ledger commit after the prompt was accepted,
-// which is exactly the crash window the runner documents. Injected instead of
+// which is exactly the crash window the dispatcher documents. Injected instead of
 // hoping for a permission error: the failure must be deterministic.
 const LEDGER_FAULT = `"use strict";
 const fs = require("node:fs");
@@ -88,13 +88,13 @@ fs.renameSync = function (from, to) {
 const { BOT_LOGIN, MAINTAINER_LOGIN } = require("./identity.js");
 const REPO = MAINTAINER_LOGIN + "/opencode-worker";
 const KEY = REPO + "#28";
-// The pre-source-scoped worktree name the runner still recognizes.
+// The pre-source-scoped worktree name the dispatcher still recognizes.
 const LEGACY_WORKTREE = MAINTAINER_LOGIN + "-opencode-worker-issue28";
 const LEDGER_KEY = "poller-github|" + KEY;
 const STAMP = "2026-12-14T08:00:00.000Z";
 
 function sandbox() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dispatcher-test-"));
   const box = {
     dir,
     state: path.join(dir, "state"),
@@ -108,8 +108,8 @@ function sandbox() {
     ledger: path.join(dir, "state", "runner.json"),
     calls: path.join(dir, "calls.jsonl"),
     fixture: path.join(dir, "fixture.json"),
-    runnerLock: "runner-queue-" + path.basename(dir) + "-runner",
-    worktreeLock: "runner-queue-" + path.basename(dir) + "-worktree"
+    dispatcherLock: "dispatcher-queue-" + path.basename(dir) + "-dispatcher",
+    worktreeLock: "dispatcher-queue-" + path.basename(dir) + "-worktree"
   };
   for (const sub of [box.state, box.bin, box.workspace, box.automationLocation, box.worktrees]) fs.mkdirSync(sub);
   // Real Git repository and linked worktrees; only the OpenCode API is mocked.
@@ -117,8 +117,8 @@ function sandbox() {
   fs.writeFileSync(path.join(box.work, "README.md"), "demo\n");
   const git = args => execFileSync("git", ["-C", box.work, ...args], { encoding: "utf8" });
   git(["init", "-b", "main"]);
-  git(["config", "user.name", "Runner Test"]);
-  git(["config", "user.email", "runner@example.test"]);
+  git(["config", "user.name", "Dispatcher Test"]);
+  git(["config", "user.email", "dispatcher@example.test"]);
   git(["add", "."]);
   git(["commit", "-m", "init"]);
   git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -154,14 +154,14 @@ function item(box, overrides) {
 }
 
 // Poller state with one pending item from the maintainer. `seen` deliberately
-// describes a newer bot event in some tests: the runner must not use it.
+// describes a newer bot event in some tests: the dispatcher must not use it.
 function workerId(entry, poller = "poller-github") {
   const service = poller.replace(/^poller-/, "").replace(/[^A-Za-z0-9]+/g, "_");
   const repo = entry.repo.replace(/[^A-Za-z0-9]+/g, "_");
   const digest = crypto.createHash("sha1").update([poller,entry.repo,entry.ticketType,entry.number].join("|")).digest("hex").slice(0,8);
   return ("ses_" + service + "_" + repo + "_" + entry.ticketType + "_" + entry.number + "_" + digest).toLowerCase();
 }
-// The source-scoped worktree path the runner derives for an item.
+// The source-scoped worktree path the dispatcher derives for an item.
 function sourceWorktree(box, entry) {
   const token = crypto.createHash("sha256").update(workerId(entry)).digest("hex").slice(0, 24);
   return path.join(box.worktrees, "dispatch-" + entry.ticketType + "-" + entry.number + "-" + token);
@@ -184,7 +184,7 @@ function fixture(box, overrides) {
   }, overrides);
 }
 
-// Run one runner pass. `options.ledger` seeds the ledger (an object or a raw
+// Run one dispatcher pass. `options.ledger` seeds the ledger (an object or a raw
 // string); without it, whatever the previous pass left on disk is reused, like
 // a real restart. `options.env` adds environment variables (fault injection).
 function run(box, payload, options) {
@@ -201,8 +201,8 @@ function run(box, payload, options) {
       FAKE_OPENCODE_FIXTURE: box.fixture,
       FAKE_OPENCODE_CALLS: box.calls,
       DISPATCH_STATE_DIR: box.state,
-      WORKTREE_LOCK_NAME: "runner-queue-test-" + path.basename(box.dir) + "-worktree",
-      OPENCODE_SERVER: "http://runner.test"
+      WORKTREE_LOCK_NAME: "dispatcher-queue-test-" + path.basename(box.dir) + "-worktree",
+      OPENCODE_SERVER: "http://dispatcher.test"
     }, opts.env || {})
   });
   const calls = fs.readFileSync(box.calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -233,7 +233,7 @@ function workPrompts(result) {
   return prompts(result).filter((call) => call.endpoint.indexOf("/api/session/ses_system/") === -1);
 }
 
-// The machine protocol the runner publishes for the pollers: the last JSON
+// The machine protocol the dispatcher publishes for the pollers: the last JSON
 // line on stdout (diagnostics may precede it).
 function ackOf(result) {
   const lines = String(result.stdout || "").split("\n").filter(Boolean);
@@ -475,7 +475,7 @@ test("a stale finished ticket session is removed, a recent one is kept", (t) => 
 });
 
 
-test("runner moves an inactive session from the shared checkout into a dedicated worktree", (t) => {
+test("dispatcher moves an inactive session from the shared checkout into a dedicated worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
@@ -490,7 +490,7 @@ test("runner moves an inactive session from the shared checkout into a dedicated
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
-test("runner never moves an active session out of the shared checkout", (t) => {
+test("dispatcher never moves an active session out of the shared checkout", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
@@ -504,7 +504,7 @@ test("runner never moves an active session out of the shared checkout", (t) => {
   assert.equal(result.ledgerText, null);
 });
 
-test("runner adopts an orphan legacy worktree that holds unfinished work", (t) => {
+test("dispatcher adopts an orphan legacy worktree that holds unfinished work", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
@@ -519,7 +519,7 @@ test("runner adopts an orphan legacy worktree that holds unfinished work", (t) =
   assert.ok(fs.existsSync(path.join(legacy, "unfinished.txt")), "unfinished work is preserved");
 });
 
-test("runner removes only a clean, fully pushed orphan legacy worktree", (t) => {
+test("dispatcher removes only a clean, fully pushed orphan legacy worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
@@ -532,7 +532,7 @@ test("runner removes only a clean, fully pushed orphan legacy worktree", (t) => 
   assert.equal(fs.existsSync(legacy), false, "the clean, pushed legacy worktree is gone");
 });
 
-test("runner defers a legacy worktree with live processes even when it is dirty", async (t) => {
+test("dispatcher defers a legacy worktree with live processes even when it is dirty", async (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
@@ -550,7 +550,7 @@ test("runner defers a legacy worktree with live processes even when it is dirty"
   assert.match(result.stdout, /live processes/);
 });
 
-test("runner defers a legacy worktree whose safety cannot be read", (t) => {
+test("dispatcher defers a legacy worktree whose safety cannot be read", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
@@ -569,7 +569,7 @@ test("runner defers a legacy worktree whose safety cannot be read", (t) => {
   assert.match(result.stdout, /not safe to adopt \(history unreadable\)/);
 });
 
-test("runner defers an existing source-scoped orphan worktree with a live process", async (t) => {
+test("dispatcher defers an existing source-scoped orphan worktree with a live process", async (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
@@ -589,7 +589,7 @@ test("runner defers an existing source-scoped orphan worktree with a live proces
   assert.ok(fs.existsSync(path.join(worktree, "unfinished.txt")), "the work is left intact");
 });
 
-test("runner reuses a safe existing source-scoped worktree", (t) => {
+test("dispatcher reuses a safe existing source-scoped worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
@@ -603,7 +603,7 @@ test("runner reuses a safe existing source-scoped worktree", (t) => {
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], STAMP);
 });
 
-test("runner leaves a legacy worktree owned by another session alone", (t) => {
+test("dispatcher leaves a legacy worktree owned by another session alone", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const legacy = path.join(box.worktrees, LEGACY_WORKTREE);
@@ -621,7 +621,7 @@ test("runner leaves a legacy worktree owned by another session alone", (t) => {
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], STAMP);
 });
 
-test("runner relocates a session that shares its legacy worktree with another session", (t) => {
+test("dispatcher relocates a session that shares its legacy worktree with another session", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
@@ -640,7 +640,7 @@ test("runner relocates a session that shares its legacy worktree with another se
   assert.ok(fs.existsSync(legacy), "the other session's worktree is untouched");
 });
 
-test("runner deletes a block watcher when a new task is delivered to its session", (t) => {
+test("dispatcher deletes a block watcher when a new task is delivered to its session", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
   const entry = item(box);
@@ -661,7 +661,7 @@ test("runner deletes a block watcher when a new task is delivered to its session
   );
 });
 
-test("runner delivers to a verified existing legacy worktree", (t) => {
+test("dispatcher delivers to a verified existing legacy worktree", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry = item(box);
@@ -678,7 +678,7 @@ test("runner delivers to a verified existing legacy worktree", (t) => {
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY],entry.stamp);
 });
 
-test("runner switches an existing session to the default model before delivery", (t) => {
+test("dispatcher switches an existing session to the default model before delivery", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
   const entry = item(box);
@@ -704,7 +704,7 @@ test("runner switches an existing session to the default model before delivery",
   assert.equal(workPrompts(result).length, 1);
 });
 
-test("runner leaves a matching session model untouched", (t) => {
+test("dispatcher leaves a matching session model untouched", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
   const entry = item(box);
@@ -725,7 +725,7 @@ test("runner leaves a matching session model untouched", (t) => {
   assert.equal(workPrompts(result).length, 1);
 });
 
-test("runner cannot provision a worktree from a non-repository checkout", (t) => {
+test("dispatcher cannot provision a worktree from a non-repository checkout", (t) => {
   const box=sandbox();
   t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
   fs.rmSync(path.join(box.work,".git"),{recursive:true,force:true});
@@ -735,7 +735,7 @@ test("runner cannot provision a worktree from a non-repository checkout", (t) =>
   assert.ok(prompts(result).some(p=>/nonempty project directory/.test(p.payload.text)));
 });
 
-test("runner waits for producer migration without acknowledging legacy queue entries", (t) => {
+test("dispatcher waits for producer migration without acknowledging legacy queue entries", (t) => {
   const box=sandbox();
   t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry=item(box,{contractVersion:undefined});
@@ -747,7 +747,7 @@ test("runner waits for producer migration without acknowledging legacy queue ent
 
 // ---- queue acknowledgement ------------------------------------------------
 
-test("the runner publishes an acknowledgement for a delivered entry", (t) => {
+test("the dispatcher publishes an acknowledgement for a delivered entry", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
   const entry = item(box);
@@ -811,7 +811,7 @@ test("a large acknowledgement set rotates across runs instead of starving a poll
   const processed = {};
   for (const poller of pollers) for (const entry of poller.state.pending) processed[poller.name + "|" + entry.key] = entry.stamp;
   // Inject a budget far below the complete set: every run publishes a slice.
-  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "runner.automation.json"), "utf8"));
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "dispatcher.automation.json"), "utf8"));
   const command = raw.action.command.replace("const ACK_BUDGET_BYTES = 30000;", "const ACK_BUDGET_BYTES = 120;");
   const payload = { automations: pollers, active: {}, sessions: [systemSession()], model: { id: "test-model", providerID: "test" } };
   const delivered = {};
@@ -889,7 +889,7 @@ test("the poller's status reports a deliberate stop separately from a failure", 
   assert.doesNotMatch(consolePrompts[0].payload.text, /lastPass=failed/);
 });
 
-test("runner identifies sessions by source and item, not the display title", (t) => {
+test("dispatcher identifies sessions by source and item, not the display title", (t) => {
   const box=sandbox();
   t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry=item(box);
@@ -899,7 +899,7 @@ test("runner identifies sessions by source and item, not the display title", (t)
   assert.equal(workPrompts(result)[0].endpoint,"/api/session/"+workerId(entry)+"/prompt");
 });
 
-test("runner keeps different sources' worktrees and prompts isolated", (t) => {
+test("dispatcher keeps different sources' worktrees and prompts isolated", (t) => {
   const box=sandbox();
   t.after(()=>fs.rmSync(box.dir,{recursive:true,force:true}));
   const entry=item(box);

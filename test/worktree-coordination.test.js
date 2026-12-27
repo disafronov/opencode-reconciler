@@ -1,8 +1,8 @@
-// Deterministic regression tests for the runner worktree lifecycle.
+// Deterministic regression tests for the dispatcher worktree lifecycle.
 //
-// The runner is the only owner of worktrees: it provisions them and removes
+// The dispatcher is the only owner of worktrees: it provisions them and removes
 // the ones no session owns. Each test extracts the exact shell command from
-// runner.automation.json - the deployed artifact - runs it against a temporary
+// dispatcher.automation.json - the deployed artifact - runs it against a temporary
 // git repository and a fake OpenCode CLI, and asserts on the filesystem and
 // the payload output. Nothing here talks to a real server.
 //
@@ -22,14 +22,14 @@ const test = require("node:test");
 
 const h = require("./helpers");
 
-const RUNNER = h.loadCommand("runner.automation.json");
+const DISPATCHER = h.loadCommand("dispatcher.automation.json");
 
-// Run one runner pass in the sandbox.
+// Run one dispatcher pass in the sandbox.
 function run(box) {
-  return h.run(box, RUNNER);
+  return h.run(box, DISPATCHER);
 }
 
-// Queue one dispatchable item: the runner provisions its worktree before
+// Queue one dispatchable item: the dispatcher provisions its worktree before
 // starting the session. The repository is the sandbox one, so the clone step
 // is skipped and only the worktree branch is exercised.
 function queueItem(box, number) {
@@ -57,7 +57,7 @@ function queueItem(box, number) {
   });
 }
 
-// The source-scoped worktree path the runner derives for a queued item.
+// The source-scoped worktree path the dispatcher derives for a queued item.
 function worktreeFor(box, number) {
   const digest = crypto.createHash("sha1").update(["poller-github", "acme/demo", "issue", number].join("|")).digest("hex").slice(0, 8);
   const sessionID = ("ses_github_acme_demo_issue_" + number + "_" + digest).toLowerCase();
@@ -67,7 +67,7 @@ function worktreeFor(box, number) {
 
 // --- inventory -----------------------------------------------------------
 
-test("runner keeps a worktree owned by a session", (t) => {
+test("dispatcher keeps a worktree owned by a session", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-owned");
   h.setControl(box, { sessions: { "": { data: [h.systemSession(), h.ownerSession(worktree)] } } });
@@ -78,7 +78,7 @@ test("runner keeps a worktree owned by a session", (t) => {
   assert.doesNotMatch(out, /orphan worktree removed/);
 });
 
-test("runner pages the session inventory to its end", (t) => {
+test("dispatcher pages the session inventory to its end", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-page-two");
   // The owner sits on the second page: a first-page-only inventory would
@@ -96,7 +96,7 @@ test("runner pages the session inventory to its end", (t) => {
   assert.doesNotMatch(out, /orphan worktree removed/);
 });
 
-test("runner fails closed when a session page is unavailable", (t) => {
+test("dispatcher fails closed when a session page is unavailable", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-inventory-error");
   h.setControl(box, {
@@ -112,7 +112,7 @@ test("runner fails closed when a session page is unavailable", (t) => {
   assert.match(out, /cleanup skipped: session inventory unavailable/);
 });
 
-test("runner fails closed on a malformed session page", (t) => {
+test("dispatcher fails closed on a malformed session page", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-inventory-malformed");
   h.setControl(box, { sessions: { "": { data: [h.systemSession()], malformed: true } } });
@@ -123,7 +123,7 @@ test("runner fails closed on a malformed session page", (t) => {
   assert.match(out, /cleanup skipped: session inventory unavailable: the API returned an incomplete session page/);
 });
 
-test("runner fails closed when cursor.next is missing", (t) => {
+test("dispatcher fails closed when cursor.next is missing", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-cursor-missing");
   // A terminal page says next is null explicitly; a page without the key is a
@@ -136,7 +136,7 @@ test("runner fails closed when cursor.next is missing", (t) => {
   assert.match(out, /cleanup skipped: session inventory unavailable: the API returned an invalid session cursor/);
 });
 
-test("runner fails closed on an invalid cursor.next", (t) => {
+test("dispatcher fails closed on an invalid cursor.next", (t) => {
   for (const next of ["", 42, { page: 2 }]) {
     const box = h.sandbox(t);
     const worktree = h.addWorktree(box, "issue-cursor-invalid");
@@ -149,7 +149,7 @@ test("runner fails closed on an invalid cursor.next", (t) => {
   }
 });
 
-test("runner fails closed on a malformed session entry", (t) => {
+test("dispatcher fails closed on a malformed session entry", (t) => {
   // An entry without an id or a usable location could hide a worktree owner,
   // so it invalidates the inventory instead of being skipped.
   const entries = [
@@ -171,7 +171,7 @@ test("runner fails closed on a malformed session entry", (t) => {
   }
 });
 
-test("runner fails closed when the inventory lacks the system session", (t) => {
+test("dispatcher fails closed when the inventory lacks the system session", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-inventory-empty");
   // A well-formed but empty listing is not trusted: the system session is
@@ -187,7 +187,7 @@ test("runner fails closed when the inventory lacks the system session", (t) => {
 
 // --- ownership -----------------------------------------------------------
 
-test("runner revalidates ownership before removing a worktree", (t) => {
+test("dispatcher revalidates ownership before removing a worktree", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-late-session");
   // Call 1 is the pass listing, call 2 the cleanup inventory, call 3 the
@@ -206,7 +206,7 @@ test("runner revalidates ownership before removing a worktree", (t) => {
   assert.match(out, /gained a session; kept/);
 });
 
-test("runner compares ownership on canonical paths", (t) => {
+test("dispatcher compares ownership on canonical paths", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-symlinked");
   // The session records a symlinked path for the same worktree.
@@ -221,7 +221,7 @@ test("runner compares ownership on canonical paths", (t) => {
 
 // --- preservation --------------------------------------------------------
 
-test("runner preserves a dirty worktree", (t) => {
+test("dispatcher preserves a dirty worktree", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-dirty");
   fs.writeFileSync(path.join(worktree, "notes.txt"), "work in progress\n");
@@ -232,7 +232,7 @@ test("runner preserves a dirty worktree", (t) => {
   assert.match(out, /kept \(dirty\)/);
 });
 
-test("runner preserves unpushed commits", (t) => {
+test("dispatcher preserves unpushed commits", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-unpushed");
   fs.writeFileSync(path.join(worktree, "change.txt"), "committed but not pushed\n");
@@ -245,7 +245,7 @@ test("runner preserves unpushed commits", (t) => {
   assert.match(out, /kept \(unpushed commits \(1\)\)/);
 });
 
-test("runner preserves a worktree with live processes and never kills them", async (t) => {
+test("dispatcher preserves a worktree with live processes and never kills them", async (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-live");
   // A process whose cwd is inside the worktree may change it at any moment.
@@ -263,7 +263,7 @@ test("runner preserves a worktree with live processes and never kills them", asy
 
 // --- removal -------------------------------------------------------------
 
-test("runner removes a clean orphan without forcing", (t) => {
+test("dispatcher removes a clean orphan without forcing", (t) => {
   const box = h.sandbox(t);
   const worktree = h.addWorktree(box, "issue-clean");
   h.setControl(box, { sessions: { "": { data: [h.systemSession()] } } });
@@ -276,12 +276,12 @@ test("runner removes a clean orphan without forcing", (t) => {
   assert.equal(registered.includes(worktree), false, "git no longer registers the removed worktree");
 });
 
-test("runner never force-removes a worktree", (t) => {
+test("dispatcher never force-removes a worktree", (t) => {
   const box = h.sandbox(t);
   h.addWorktree(box, "issue-no-force");
-  // Record every git invocation the runner makes.
+  // Record every git invocation the dispatcher makes.
   const log = path.join(box.root, "git.log");
-  // Resolve the real git before the runner's PATH is changed for it.
+  // Resolve the real git before the dispatcher's PATH is changed for it.
   const realGit = require("node:child_process").execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
   const wrapper = path.join(box.bin, "git");
   fs.writeFileSync(wrapper, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + JSON.stringify(log) + "\nexec " + JSON.stringify(realGit) + " \"$@\"\n", { mode: 0o755 });
@@ -297,7 +297,7 @@ test("runner never force-removes a worktree", (t) => {
 
 // --- provisioning --------------------------------------------------------
 
-test("runner provisions a worktree from the remote default branch", (t) => {
+test("dispatcher provisions a worktree from the remote default branch", (t) => {
   const box = h.sandbox(t);
   // Not every repository defaults to main: origin/HEAD records the real one.
   h.git(box.repo, ["branch", "-m", "main", "master"]);
@@ -315,7 +315,7 @@ test("runner provisions a worktree from the remote default branch", (t) => {
   assert.doesNotMatch(out, /worktree failed/);
 });
 
-test("runner falls back to the checked-out branch's upstream without origin/HEAD", (t) => {
+test("dispatcher falls back to the checked-out branch's upstream without origin/HEAD", (t) => {
   const box = h.sandbox(t);
   // No origin/HEAD and no origin/main: the branch upstream is the next anchor.
   h.git(box.repo, ["remote", "add", "origin", box.repo]);

@@ -106,7 +106,7 @@ test("the payload directory is taken from the positional argument", async () => 
       return { status: 204 };
     },
     { DISPATCH_DIR: "/nonexistent" },
-    { "runner.automation.json": fs.readFileSync(path.join(__dirname, "../dist/runner.automation.json")) },
+    { "dispatcher.automation.json": fs.readFileSync(path.join(__dirname, "../dist/dispatcher.automation.json")) },
     (directory) => [directory, "--once"]
   );
   const create = requests.find((request) => request.method === "POST" && request.path === "/api/experimental/automation");
@@ -247,22 +247,22 @@ test("moves an existing system session to the automation location", async () => 
   assert.deepEqual(move.body, { directory: DEFAULT_DIRECTORY, delivery: "steer" });
 });
 
-const plainRunner = {
-  name: "runner",
+const plainDispatcher = {
+  name: "dispatcher",
   trigger: { type: "every", every: "1 minute" },
-  action: { type: "shell", command: "echo runner" }
+  action: { type: "shell", command: "echo dispatcher" }
 };
-const plainRunnerFiles = { "runner.automation.json": JSON.stringify(plainRunner) };
+const plainDispatcherFiles = { "dispatcher.automation.json": JSON.stringify(plainDispatcher) };
 
 function anchoredAutomation(directory, overrides) {
   return Object.assign(
     {
       id: "aut_old",
-      name: plainRunner.name,
+      name: plainDispatcher.name,
       sessionID: "ses_system",
       directory,
-      trigger: plainRunner.trigger,
-      action: plainRunner.action,
+      trigger: plainDispatcher.trigger,
+      action: plainDispatcher.action,
       status: "active"
     },
     overrides
@@ -289,7 +289,7 @@ test("replaces an anchored automation whose directory differs from the session",
       return { status: 204 };
     }
     return { status: 500, body: { error: "unexpected request" } };
-  }, {}, plainRunnerFiles);
+  }, {}, plainDispatcherFiles);
 
   const creates = requests.filter((request) => request.method === "POST" && request.path === automationPath);
   assert.equal(creates.length, 1, "the automation is recreated");
@@ -318,7 +318,7 @@ test("replaces an anchored automation only after the session move lands", async 
       return { body: { data: [entry] } };
     }
     return { status: 500, body: { error: "unexpected request" } };
-  }, {}, plainRunnerFiles);
+  }, {}, plainDispatcherFiles);
 
   assert.ok(requests.some((request) => request.method === "POST" && request.path === "/api/session/ses_system/move"));
   assert.deepEqual(
@@ -342,7 +342,7 @@ test("leaves an anchored automation alone when its directory matches the session
       return { body: { data: [entry] } };
     }
     return { status: 500, body: { error: "unexpected request" } };
-  }, {}, plainRunnerFiles);
+  }, {}, plainDispatcherFiles);
 
   assert.deepEqual(requests.filter((request) => request.method !== "GET"), []);
 });
@@ -352,16 +352,21 @@ const legacy = {
   action: { type: "shell", command: "node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nNUDGER_EOF" }
 };
 const upgradeFiles = {
-  "runner.automation.json": fs.readFileSync(path.join(__dirname, "../dist/runner.automation.json")),
+  "dispatcher.automation.json": fs.readFileSync(path.join(__dirname, "../dist/dispatcher.automation.json")),
   // A stale artifact must not re-register the retired job.
   "nudger.automation.json": JSON.stringify(legacy)
 };
 
 for (const mode of ["rejected", "paused", "active"]) {
-  test("legacy retirement with " + mode + " replacement Runner", async () => {
+  test("legacy retirement with " + mode + " replacement Dispatcher", async () => {
     const session = convergedSession();
+    const legacyRunner = {
+      name: "runner", id: "legacy-runner", sessionID: "ses_system",
+      action: { type: "shell", command: "node <<'RUNNER_EOF'\n// This automation is reconciled from outside OpenCode, from a git\nRUNNER_EOF" }
+    };
     const entries = [
       legacy,
+      legacyRunner,
       { ...legacy, id: "foreign", sessionID: "ses_other" },
       { ...legacy, id: "custom", action: { type: "shell", command: "echo unrelated" } }
     ];
@@ -376,8 +381,8 @@ for (const mode of ["rejected", "paused", "active"]) {
       }
       return { status: 204 };
     }, {}, upgradeFiles);
-    assert.deepEqual(requests.filter(r => r.method === "POST").map(r => r.body.name), ["runner"]);
+    assert.deepEqual(requests.filter(r => r.method === "POST").map(r => r.body.name), ["dispatcher"]);
     assert.deepEqual(requests.filter(r => r.method === "DELETE").map(r => r.path),
-      mode === "active" ? [automationPath + "/legacy"] : []);
+      mode === "active" ? [automationPath + "/legacy", automationPath + "/legacy-runner"] : []);
   });
 }

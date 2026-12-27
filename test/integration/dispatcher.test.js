@@ -1,4 +1,4 @@
-// Black-box integration tests for the Runner automation against a real
+// Black-box integration tests for the Dispatcher automation against a real
 // OpenCode server and CLI. Only the external model provider is mocked.
 "use strict";
 
@@ -13,7 +13,7 @@ const {
   messages,
   mockProvider,
   readLedger,
-  runRunner,
+  runDispatcher,
   sandbox,
   sessionInfo,
   startServer,
@@ -27,7 +27,7 @@ const { MAINTAINER_LOGIN } = require("../identity.js");
 const LEDGER_KEY = "poller-github|" + KEY;
 const STAMP = "2026-12-14T08:00:00.000Z";
 
-// The deterministic worker session ID the Runner derives from the item.
+// The deterministic worker session ID the Dispatcher derives from the item.
 function workerId(entry, poller = "poller-github") {
   const service = poller.replace(/^poller-/, "").replace(/[^A-Za-z0-9]+/g, "_");
   const repo = entry.repo.replace(/[^A-Za-z0-9]+/g, "_");
@@ -43,8 +43,8 @@ function projectRepo(box) {
   fs.writeFileSync(path.join(repo, "README.md"), "demo\n");
   const git = (args) => require("node:child_process").execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
   git(["init", "-b", "main"]);
-  git(["config", "user.name", "Runner Test"]);
-  git(["config", "user.email", "runner@example.test"]);
+  git(["config", "user.name", "Dispatcher Test"]);
+  git(["config", "user.email", "dispatcher@example.test"]);
   git(["add", "."]);
   git(["commit", "-m", "init"]);
   git(["update-ref", "refs/remotes/origin/main", "HEAD"]);
@@ -71,7 +71,7 @@ function queuedEntry(box, overrides = {}) {
   }, overrides);
 }
 
-// Seed a poller automation whose state the Runner drains. A code action
+// Seed a poller automation whose state the Dispatcher drains. A code action
 // returns the state literally; replacing it deletes the old automation and
 // mounts a new one with the next state, exactly like a Poller rewriting its
 // queue between passes.
@@ -133,7 +133,7 @@ async function userTexts(server, sessionID) {
   return list.filter((message) => message.type === "user").map((message) => message.text || "");
 }
 
-test("runner creates a session with an explicit ID in a dedicated worktree and delivers the v2 prompt", { timeout: 120000 }, async (t) => {
+test("dispatcher creates a session with an explicit ID in a dedicated worktree and delivers the v2 prompt", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -143,7 +143,7 @@ test("runner creates a session with an explicit ID in a dedicated worktree and d
   const entry = queuedEntry(box);
   await seedPoller(server, box, { pending: [entry] });
 
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   const id = workerId(entry);
   const info = await sessionInfo(server, id);
@@ -155,7 +155,7 @@ test("runner creates a session with an explicit ID in a dedicated worktree and d
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
 });
 
-test("runner reuses an existing valid legacy worktree instead of creating a session", { timeout: 120000 }, async (t) => {
+test("dispatcher reuses an existing valid legacy worktree instead of creating a session", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -169,7 +169,7 @@ test("runner reuses an existing valid legacy worktree instead of creating a sess
   await createSession(server, { id, title: entry.title, location: { directory: worktree } });
   await seedPoller(server, box, { pending: [entry] });
 
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   const listed = (await server.call("GET", "/api/session?limit=100")).json.data;
   assert.equal(listed.filter((session) => session.location.directory === worktree).length, 1, "no duplicate session is created");
@@ -177,7 +177,7 @@ test("runner reuses an existing valid legacy worktree instead of creating a sess
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
 });
 
-test("runner leaves a v1 queue entry pending until the producer migrates it", { timeout: 120000 }, async (t) => {
+test("dispatcher leaves a v1 queue entry pending until the producer migrates it", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -190,20 +190,20 @@ test("runner leaves a v1 queue entry pending until the producer migrates it", { 
   delete legacy.ticketType;
   const update = await seedPoller(server, box, { pending: [legacy] });
 
-  const first = runRunner(box, server);
+  const first = runDispatcher(box, server);
   assert.match(first, /waiting for producer queue contract v2/);
   assert.equal(readLedger(box, "runner.json"), null, "nothing is acknowledged");
   assert.equal((await server.call("GET", "/api/session/" + workerId(migrated))).status, 404, "no worker session is started");
 
   // The poller migrates its own queue: same identity and stamp, v2 contract.
   await update({ pending: [migrated] });
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   assert.ok((await userTexts(server, workerId(migrated))).some((text) => text.includes(migrated.text)));
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], migrated.stamp);
 });
 
-test("runner moves an inactive session from the shared checkout into a worktree before delivering", { timeout: 120000 }, async (t) => {
+test("dispatcher moves an inactive session from the shared checkout into a worktree before delivering", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -215,7 +215,7 @@ test("runner moves an inactive session from the shared checkout into a worktree 
   await createSession(server, { id, title: entry.title, location: { directory: repo } });
   await seedPoller(server, box, { pending: [entry] });
 
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   const info = await sessionInfo(server, id);
   assert.ok(info.location.directory.startsWith(path.join(box.root, "worktrees") + path.sep), "the session is relocated");
@@ -223,7 +223,7 @@ test("runner moves an inactive session from the shared checkout into a worktree 
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
 });
 
-test("runner drains a stopped poller and a recreated poller keeps the remaining work without duplicate delivery", { timeout: 120000 }, async (t) => {
+test("dispatcher drains a stopped poller and a recreated poller keeps the remaining work without duplicate delivery", { timeout: 120000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
   writeConfig(box, mock.url);
@@ -234,9 +234,9 @@ test("runner drains a stopped poller and a recreated poller keeps the remaining 
   const stopped = await seedStoppedPoller(server, { pending: [entry] });
   assert.equal(stopped.status, "done", "the poller is stopped");
 
-  // The recovery procedure starts by draining: the Runner reads every poller's
+  // The recovery procedure starts by draining: the Dispatcher reads every poller's
   // durable state regardless of the automation status.
-  runRunner(box, server);
+  runDispatcher(box, server);
   const id = workerId(entry);
   await waitFor(async () => (await userTexts(server, id)).some((text) => text.includes(entry.text)), "the queued work to be delivered");
   assert.equal(readLedger(box, "runner.json").processed[LEDGER_KEY], entry.stamp);
@@ -259,9 +259,9 @@ test("runner drains a stopped poller and a recreated poller keeps the remaining 
     return JSON.stringify(current.state) === JSON.stringify(stopped.state);
   }, "the recreated poller to adopt the live state");
 
-  // The delivered stamp is in the Runner ledger, so the recreated queue is not
+  // The delivered stamp is in the Dispatcher ledger, so the recreated queue is not
   // delivered twice.
-  runRunner(box, server);
+  runDispatcher(box, server);
   const texts = await userTexts(server, id);
   assert.equal(texts.filter((text) => text.includes(entry.text)).length, 1, "no duplicate delivery");
 });

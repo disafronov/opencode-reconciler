@@ -1,4 +1,4 @@
-// Black-box integration tests for Runner recovery against a real
+// Black-box integration tests for Dispatcher recovery against a real
 // OpenCode server and CLI. Only the external model provider is mocked.
 "use strict";
 
@@ -21,7 +21,7 @@ const {
   readLedger,
   recoveryMessages,
   runAutomationNow,
-  runRunner,
+  runDispatcher,
   sandbox,
   sessionInfo,
   startServer,
@@ -43,7 +43,7 @@ test("a final reply that is exactly the marker needs no recovery", { timeout: 12
   mock.script(() => ({ text: MARKER }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0);
   assert.deepEqual(await inbox(server, session.id), []);
@@ -59,7 +59,7 @@ test("a marker is not accepted while the worktree has unpushed commits", { timeo
   await createSystemSession(server);
   mock.script(() => ({ text: MARKER }));
 
-  // A runner-managed worktree with one local commit no remote has: the marker
+  // A dispatcher-managed worktree with one local commit no remote has: the marker
   // claims delivery the git state contradicts.
   const worktree = path.join(box.root, "worktrees", "dispatch-issue-9-deadbeef");
   fs.mkdirSync(worktree, { recursive: true });
@@ -81,7 +81,7 @@ test("a marker is not accepted while the worktree has unpushed commits", { timeo
   assert.equal(admitted.status, 200);
   await drain(server, session.id);
 
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
 
   const recovery = recoveryMessages(await messages(server, session.id));
@@ -100,7 +100,7 @@ test("ordinary text triggers exactly one verification prompt", { timeout: 120000
   mock.script(() => ({ text: "I changed some files but I am not done." }));
 
   const { session, task } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
 
   const recovery = recoveryMessages(await messages(server, session.id));
@@ -122,7 +122,7 @@ test("a marker with extra text is not accepted as completion", { timeout: 120000
   mock.script(() => ({ text: MARKER + " but there is more to do" }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
@@ -138,9 +138,9 @@ test("a successful verification stops further prompts", { timeout: 120000 }, asy
   mock.script((body, index) => ({ text: index === 0 ? "still working" : MARKER }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
@@ -155,17 +155,17 @@ test("exhaustion is persisted and reported to the system session exactly once", 
   mock.script(() => ({ text: "never finished" }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server, { maxRecoveryPrompts: 1 });
+  runDispatcher(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, session.id);
-  runRunner(box, server, { maxRecoveryPrompts: 1 });
+  runDispatcher(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, "ses_system");
-  runRunner(box, server, { maxRecoveryPrompts: 1 });
+  runDispatcher(box, server, { maxRecoveryPrompts: 1 });
 
   const record = readLedger(box).sessions[session.id];
   assert.equal(record.status, "exhausted");
   assert.equal(record.recoveryPrompts, 1);
   const reports = (await messages(server, "ses_system")).filter(
-    (message) => message.type === "user" && /runner recovery automation failure: recovery exhausted/.test(message.text || ""),
+    (message) => message.type === "user" && /dispatcher recovery automation failure: recovery exhausted/.test(message.text || ""),
   );
   assert.equal(reports.length, 1, "the same exhaustion is reported once");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
@@ -180,9 +180,9 @@ test("a new assignment resets an exhausted budget", { timeout: 180000 }, async (
   mock.script(() => ({ text: "never finished" }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server, { maxRecoveryPrompts: 1 });
+  runDispatcher(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, session.id);
-  runRunner(box, server, { maxRecoveryPrompts: 1 });
+  runDispatcher(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, "ses_system");
   assert.equal(readLedger(box).sessions[session.id].status, "exhausted");
 
@@ -193,7 +193,7 @@ test("a new assignment resets an exhausted budget", { timeout: 180000 }, async (
   assert.equal(next.status, 200);
   await drain(server, session.id);
 
-  runRunner(box, server, { maxRecoveryPrompts: 1 });
+  runDispatcher(box, server, { maxRecoveryPrompts: 1 });
   await drain(server, session.id);
 
   const record = readLedger(box).sessions[session.id];
@@ -211,9 +211,9 @@ test("a blocked reply stops recovery without a failure report", { timeout: 18000
   mock.script((body, index) => ({ text: index === 0 ? "blocked on upstream" : BLOCKED }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   const record = readLedger(box).sessions[session.id];
   assert.equal(record.status, "blocked");
@@ -221,7 +221,7 @@ test("a blocked reply stops recovery without a failure report", { timeout: 18000
   assert.equal(readLedger(box, "nudger-reports.json"), null, "a declared block is not an automation failure");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1, "no further recovery prompt");
 
-  runRunner(box, server);
+  runDispatcher(box, server);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
 
@@ -237,9 +237,9 @@ test("a block watcher synthetic prompt resumes a blocked session and is cleaned 
 
   const { session } = await ownedSession(server);
   const sinceRecovery = Date.now();
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id, { since: sinceRecovery });
-  runRunner(box, server);
+  runDispatcher(box, server);
   assert.equal(readLedger(box).sessions[session.id].status, "blocked");
 
   // What the blocked session creates for itself: a code automation anchored to
@@ -257,7 +257,7 @@ test("a block watcher synthetic prompt resumes a blocked session and is cleaned 
   const sinceWake = Date.now();
   await runAutomationNow(server, watcher.id);
   await drain(server, session.id, { since: sinceWake });
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   const record = readLedger(box).sessions[session.id];
   assert.equal(record.status, "tracking");
@@ -283,7 +283,7 @@ test("a direct interactive message pauses recovery nudges", { timeout: 120000 },
   assert.equal(direct.status, 200);
   await drain(server, session.id);
 
-  runRunner(box, server);
+  runDispatcher(box, server);
 
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 0);
   assert.equal(readLedger(box), null, "direct chat creates no recovery record");
@@ -311,7 +311,7 @@ test("a pending inbox item is woken natively without a new prompt", { timeout: 1
   const pendingID = admitted.json.data.id;
   assert.equal((await inbox(server, session.id)).length, 1);
 
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
 
   assert.deepEqual(await inbox(server, session.id), []);
@@ -329,9 +329,9 @@ test("the recovery attempt count persists across invocations", { timeout: 120000
   mock.script(() => ({ text: "still not finished" }));
 
   const { session, task } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
 
   const ids = recoveryMessages(await messages(server, session.id)).map((message) => message.id).sort();
@@ -351,7 +351,7 @@ test("the ledger and the attempt count survive a server crash and restart", { ti
   mock.script(() => ({ text: "still not finished" }));
 
   const { session } = await ownedSession(server);
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 
@@ -361,7 +361,7 @@ test("the ledger and the attempt count survive a server crash and restart", { ti
   assert.equal((await sessionInfo(server, session.id)).id, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 1);
 
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
   assert.equal(readLedger(box).sessions[session.id].recoveryPrompts, 2);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 2);
@@ -386,7 +386,7 @@ test("a provider stream that fails after the marker text is not a completion", {
   assert.equal((await sessionInfo(server, session.id)).outcome, "failed");
 
   mock.script(() => ({ text: "recovered" }));
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
@@ -417,7 +417,7 @@ test("an admitted recovery prompt is reconciled after an ambiguous failure", { t
   });
   assert.equal(admitted.status, 200);
 
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
 
   const list = await messages(server, session.id);
@@ -437,13 +437,13 @@ test("the session inventory is read across pages", { timeout: 180000 }, async (t
   await createSystemSession(server);
   mock.script(() => ({ text: "still not finished" }));
 
-  // Runner reads the newest page first. Put the ticket behind 100 newer sessions.
+  // Dispatcher reads the newest page first. Put the ticket behind 100 newer sessions.
   const { session } = await ownedSession(server);
   for (let index = 0; index < 100; index++) {
     const created = await server.call("POST", "/api/session", { id: "ses_filler_" + String(index).padStart(3, "0") });
     assert.equal(created.status, 200);
   }
-  runRunner(box, server);
+  runDispatcher(box, server);
   await drain(server, session.id);
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });

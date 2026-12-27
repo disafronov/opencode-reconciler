@@ -16,7 +16,7 @@ itself change the deployed automations.
 - Ownership stays with OpenCode-native components:
   - `reconciler` converges desired state only;
   - `poller-<forge>` turns external events into queued work;
-  - `runner` is the dispatcher: sessions, worktrees, delivery, recovery,
+  - `dispatcher` is the dispatcher: sessions, worktrees, delivery, recovery,
     cleanup and block-watch automations;
   - sessions execute ticket work and report a structured result.
 
@@ -31,7 +31,7 @@ For a dispatcher-owned session there are exactly three states:
    responsible for verifying its own work before emitting `completed`;
    acceptance is structural only.
 3. **blocked** (valid `dispatcher` result with `status: "blocked"` and a
-   non-empty machine blocker list) -> the runner itself creates and owns the
+   non-empty machine blocker list) -> the dispatcher itself creates and owns the
    watchers; recovery pauses until a wake, then the state machine runs again.
 
 Anything else is not a state: no result, malformed JSON, validation failure,
@@ -152,9 +152,9 @@ machine-readable result on an inactive session means a nudge.
 
 ## Blocker watching (agreed direction, not yet implemented)
 
-- The runner-dispatcher owns all `block-watch-*` automations. Sessions do not
+- The dispatcher-dispatcher owns all `block-watch-*` automations. Sessions do not
   generate automation code.
-- From a validated `blocked` list the runner creates one watcher automation
+- From a validated `blocked` list the dispatcher creates one watcher automation
   for the blocked record, anchored to the blocked session, with a
   deterministic name and a static mechanical code-action template (no model
   call).
@@ -164,7 +164,7 @@ machine-readable result on an inactive session means a nudge.
 - The watcher reads item state through the named MCP adapter and wakes the
   session with one synthetic `[DISPATCH:UNBLOCKED]` message when every item is
   closed after the baseline time; then it stops.
-- The runner consumes a wake once per message id, returns the record to
+- The dispatcher consumes a wake once per message id, returns the record to
   tracking, and reports automation failures to the system session.
 - Cleanup deletes watchers when the assignment is replaced (new task
   delivered), the session is removed, the watcher is done, the record is

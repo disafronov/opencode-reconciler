@@ -34,9 +34,9 @@ unchanged.
 | Piece | What it is |
 |---|---|
 | `opencode-harness.js` | Reusable sandbox: isolated `HOME` and XDG roots, a real server handle (start/stop/crash/restart), an OpenAI-compatible mock provider, API and CLI helpers. |
-| `nudger.test.js` | Runner recovery scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, failed execution, ambiguous admission and pagination. |
-| `runner.test.js` | Runner scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
-| `runner-upgrade.test.js` | Reconciles a legacy Runner and Nudger into one active Runner twice against the real API. |
+| `nudger.test.js` | Dispatcher recovery scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, failed execution, ambiguous admission and pagination. |
+| `dispatcher.test.js` | Dispatcher scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
+| `dispatcher-upgrade.test.js` | Reconciles a legacy Dispatcher and Nudger into one active Dispatcher twice against the real API. |
 | `automation-output.test.js` | Automation state retention: a terminal `done` without new state keeps the previous state. |
 | `findings/pinned-version.test.js` | Pinned-version findings: the output boundary and the 32000-byte poller budget, the inbox no-op, the deliberate interrupt, crash/restart recovery and the empty execution log. |
 
@@ -54,7 +54,7 @@ Design decisions:
   configured as an ordinary `@ai-sdk/openai-compatible` provider in
   `opencode.json`.
 - **The deployed payload is the test subject.** The shell command is extracted
-  from `dist/runner.automation.json` exactly like the runtime would run it,
+  from `dist/dispatcher.automation.json` exactly like the runtime would run it,
   with `{{NAME}}` parameters rendered for the sandbox. Its `opencode --server
   ... api ...` calls therefore exercise the real CLI and API.
 - **Assertions on real state.** Tests read the server's session messages,
@@ -63,7 +63,7 @@ Design decisions:
 - **Bounded and clean.** Every test has a timeout; teardown kills the server,
   the mock and the sandbox even after a failure.
 
-Future Runner or Reconciler integration tests should reuse the same harness:
+Future Dispatcher or Reconciler integration tests should reuse the same harness:
 `sandbox(t)`, `mockProvider(t)`, `startServer(t, box)`, then render the payload
 under test.
 
@@ -78,12 +78,12 @@ findings held identically across the tested 2.5.1 and 2.6.6 releases.
 - **No durable execution events are retained.** `Bus` persistence defaults to
   false and `opencode serve` never enables the server's `events.persist`
   option, so the session log endpoint replays only its `log.synced` watermark.
-  Runner's guard against overriding a deliberate stop reads
+  Dispatcher's guard against overriding a deliberate stop reads
   `session.execution.interrupted` with reason `user` from that log and cannot
   fire. What remains observable is settlement: the interrupt endpoint settles
   the turn (idle newer than busy, outcome `interrupted`), while a crash or
   shutdown leaves the execution claim unsettled (busy newer than idle, no idle
-  marker). Runner therefore preserves a settled interrupt as a deliberate
+  marker). Dispatcher therefore preserves a settled interrupt as a deliberate
   stop and still recovers an unsettled one. The
   `a deliberate user interrupt is preserved ...` and
   `a turn killed mid-execution is recovered ...` tests pin this behavior, and
@@ -91,7 +91,7 @@ findings held identically across the tested 2.5.1 and 2.6.6 releases.
 - **Inbox delivery updates reject a no-op.** Patching an inbox item to its
   current delivery returns `409 Conflict`. A pending `steer` item is therefore
   not woken by a patch at all, while a queued item is woken by changing it to
-  `steer` (the native-wake test covers that path). Runner skips the
+  `steer` (the native-wake test covers that path). Dispatcher skips the
   rejected mutation for an already-steering item and leaves the item to its
   own delivery.
 - **`opencode serve` does not run upstream restart recovery.** The server has
@@ -100,7 +100,7 @@ findings held identically across the tested 2.5.1 and 2.6.6 releases.
   process runs with the managed-server lifecycle: plain `opencode serve` (and
   the `--standalone` client) skip it, while `opencode serve --service` enables
   it. In this harness, a turn killed by a crash stays interrupted until the
-  Runner prompts it again; the crash/restart tests assert the durable ledger
+  Dispatcher prompts it again; the crash/restart tests assert the durable ledger
   and attempt count, not an upstream path that did not execute. A deployment
   that wants native restart continuity must run the server in service mode.
 - **A code automation's output is capped at 32768 UTF-8 bytes.** The complete

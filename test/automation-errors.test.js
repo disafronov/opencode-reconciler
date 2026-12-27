@@ -162,8 +162,8 @@ function pollerTools(overrides = {}) {
   );
 }
 
-// A runner API double: a healthy server with no poller automations.
-function runnerApi(overrides = {}) {
+// A dispatcher API double: a healthy server with no poller automations.
+function dispatcherApi(overrides = {}) {
   const defaults = {
     "get /api/session?limit=100": () => ({ data: [{ id: "ses_system", location: { directory: "/srv" } }], cursor: { next: null } }),
     "get /api/session": () => ({ data: [{ id: "ses_system", location: { directory: "/srv" } }] }),
@@ -180,12 +180,12 @@ function runnerApi(overrides = {}) {
   };
 }
 
-const RUNNER_ENV = {
+const DISPATCHER_ENV = {
   OPENCODE_SERVER: "http://server",
   SYSTEM_SESSION_ID: "ses_system",
   DISPATCH_STATE_DIR: "/state",
   DISPATCH_WORKTREE_ROOT: "/worktrees",
-  RUNNER_LOCK_NAME: "runner-lock",
+  DISPATCHER_LOCK_NAME: "dispatcher-lock",
   WORKTREE_LOCK_NAME: "worktree-lock",
   // No retry delay in tests: the retry policy is exercised by call counts.
   API_RETRY_DELAYS_MS: "0,0"
@@ -207,23 +207,23 @@ function reportPrompts(calls) {
   return calls.filter((call) => call.method === "post" && call.endpoint === "/api/session/ses_system/prompt");
 }
 
-test("runner stays quiet on a healthy pass", () => {
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, new Map(), runnerApi());
+test("dispatcher stays quiet on a healthy pass", () => {
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, new Map(), dispatcherApi());
   assert.deepEqual(reportPrompts(calls), []);
 });
 
 // ---------------------------------------------------------------------------
-// Runner
+// Dispatcher
 // ---------------------------------------------------------------------------
 
-// Runs one runner pass with one queued pending item; sessionLookup decides how
+// Runs one dispatcher pass with one queued pending item; sessionLookup decides how
 // the ticket session lookup answers. `options.entry` overrides queue fields
 // (for example a v3 contract) and `options.policy` sets the poller state policy.
-function runPendingRunner(sessionLookup, options = {}) {
+function runPendingDispatcher(sessionLookup, options = {}) {
   const repo = "/srv/github.com/owner/repo";
   const files = new Map([["/srv", ""], ["/worktrees", ""], [repo, ""], [repo + "/.git", ""]]);
   let worktree;
-  const base = runnerApi({
+  const base = dispatcherApi({
     "get /api/experimental/automation": () => ({
       data: [
         {
@@ -264,11 +264,11 @@ function runPendingRunner(sessionLookup, options = {}) {
     if (args[2] === "worktree" && args[3] === "list") return "worktree " + repo + "\n" + (worktree ? "worktree " + worktree + "\n" : "");
     throw new Error("unexpected git " + args.join(" "));
   };
-  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api, git);
+  return runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api, git);
 }
 
-test("runner does not report a missing pending session", () => {
-  const { calls } = runPendingRunner((endpoint) => {
+test("dispatcher does not report a missing pending session", () => {
+  const { calls } = runPendingDispatcher((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
   });
 
@@ -277,16 +277,16 @@ test("runner does not report a missing pending session", () => {
   assert.ok(calls.some((call) => call.method === "post" && call.endpoint.startsWith("/api/session/ses_github_") && call.endpoint.endsWith("/prompt")), "the work is delivered");
 });
 
-test("runner accepts its own source-scoped worktree shared with a guest session", () => {
+test("dispatcher accepts its own source-scoped worktree shared with a guest session", () => {
   const crypto = require("node:crypto");
   const repo = "/srv/github.com/owner/repo";
-  // The deterministic session id and worktree the runner derives itself.
+  // The deterministic session id and worktree the dispatcher derives itself.
   const sessionID = ("ses_github_owner_repo_issue_17_" +
     crypto.createHash("sha1").update("poller-github|owner/repo|issue|17").digest("hex").slice(0, 8)).toLowerCase();
   const worktree = "/worktrees/dispatch-issue-17-" +
     crypto.createHash("sha256").update(sessionID).digest("hex").slice(0, 24);
   const files = new Map([["/srv", ""], ["/worktrees", ""], [repo, ""], [repo + "/.git", ""], [worktree, ""]]);
-  const api = runnerApi({
+  const api = dispatcherApi({
     "get /api/session?limit=100": () => ({
       data: [
         { id: "ses_system", location: { directory: "/srv" } },
@@ -312,15 +312,15 @@ test("runner accepts its own source-scoped worktree shared with a guest session"
     throw new Error("unexpected git " + args.join(" "));
   };
 
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api, git);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api, git);
 
   assert.deepEqual(reportPrompts(calls), [], "a guest session sharing the checkout is not a failure");
   assert.ok(calls.some((call) => call.method === "post" && call.endpoint === "/api/session/" + sessionID + "/prompt"), "the work is delivered");
   assert.ok(!calls.some((call) => call.method === "post" && call.endpoint === "/api/session"), "no new worktree is provisioned");
 });
 
-test("runner still reports a genuine pending session lookup failure", () => {
-  const { calls } = runPendingRunner(() => {
+test("dispatcher still reports a genuine pending session lookup failure", () => {
+  const { calls } = runPendingDispatcher(() => {
     throw new Error("Command failed: opencode --server http://server api get /api/session/x HTTP 500 Internal Server Error");
   });
 
@@ -330,18 +330,18 @@ test("runner still reports a genuine pending session lookup failure", () => {
   assert.match(prompts[0].payload.text, /500/);
 });
 
-test("runner reports a formerly log-only cleanup failure", () => {
+test("dispatcher reports a formerly log-only cleanup failure", () => {
   const files = new Map();
-  const api = runnerApi({
+  const api = dispatcherApi({
     // A page without a cursor is an incomplete inventory: cleanup is skipped
     // and the failure used to be logged only.
     "get /api/session?limit=100": () => ({ data: [] })
   });
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
 
   const prompts = reportPrompts(calls);
   assert.equal(prompts.length, 1);
-  assert.match(prompts[0].payload.text, /runner automation failure:/);
+  assert.match(prompts[0].payload.text, /dispatcher automation failure:/);
   assert.match(prompts[0].payload.text, /read session inventory for cleanup/);
   assert.match(prompts[0].payload.text, /incomplete session page/);
   assert.equal(prompts[0].payload.resume, true);
@@ -350,9 +350,9 @@ test("runner reports a formerly log-only cleanup failure", () => {
   assert.equal(Object.keys(report.notified).length, 1);
 });
 
-test("runner reports each distinct failure independently", () => {
+test("dispatcher reports each distinct failure independently", () => {
   const files = new Map();
-  const api = runnerApi({
+  const api = dispatcherApi({
     "get /api/session?limit=100": () => ({ data: [] }),
     "get /api/session": () => ({
       data: [
@@ -364,7 +364,7 @@ test("runner reports each distinct failure independently", () => {
       throw new Error("remove boom");
     }
   });
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
 
   const prompts = reportPrompts(calls);
   assert.equal(prompts.length, 2, "one notification per distinct failure");
@@ -373,21 +373,21 @@ test("runner reports each distinct failure independently", () => {
   assert.ok(prompts.some((prompt) => /remove stale session/.test(prompt.payload.text)));
 });
 
-test("runner deduplicates an unchanged failure across passes", () => {
+test("dispatcher deduplicates an unchanged failure across passes", () => {
   const files = new Map();
-  const api = runnerApi({ "get /api/session?limit=100": () => ({ data: [] }) });
+  const api = dispatcherApi({ "get /api/session?limit=100": () => ({ data: [] }) });
 
-  const first = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const first = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
   assert.equal(reportPrompts(first.calls).length, 1);
 
-  const second = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const second = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
   assert.equal(reportPrompts(second.calls).length, 0);
 });
 
-test("runner retries a call that never reached the server", () => {
+test("dispatcher retries a call that never reached the server", () => {
   const files = new Map();
   let attempts = 0;
-  const api = runnerApi({
+  const api = dispatcherApi({
     "get /api/session?limit=100": () => {
       attempts += 1;
       if (attempts < 3) throw unreachable();
@@ -395,29 +395,29 @@ test("runner retries a call that never reached the server", () => {
     }
   });
 
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
 
   assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 3, "the unreachable call is retried until it succeeds");
   assert.deepEqual(reportPrompts(calls), [], "a recovered call is not a failure");
 });
 
-test("runner stops retrying an unreachable server and reports the failure once", () => {
+test("dispatcher stops retrying an unreachable server and reports the failure once", () => {
   const files = new Map();
-  const api = runnerApi({
+  const api = dispatcherApi({
     "get /api/session?limit=100": () => { throw unreachable(); }
   });
 
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
 
   assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 3, "one call plus the configured retries");
   assert.equal(reportPrompts(calls).length, 1, "the genuine failure is still reported");
   assert.match(reportPrompts(calls)[0].payload.text, /read session inventory for cleanup/);
 });
 
-test("runner retries an unhealthy server health response", () => {
+test("dispatcher retries an unhealthy server health response", () => {
   const files = new Map();
   let attempts = 0;
-  const api = runnerApi({
+  const api = dispatcherApi({
     "get /api/session?limit=100": () => {
       attempts += 1;
       if (attempts < 2) throw unhealthy();
@@ -425,60 +425,60 @@ test("runner retries an unhealthy server health response", () => {
     }
   });
 
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
 
   assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 2, "the 503 health response is retried until it succeeds");
   assert.deepEqual(reportPrompts(calls), []);
 });
 
-test("runner does not retry a server error that answered", () => {
+test("dispatcher does not retry a server error that answered", () => {
   const files = new Map();
-  const api = runnerApi({
+  const api = dispatcherApi({
     "get /api/session?limit=100": () => {
       throw new Error("Command failed: opencode --server http://server api get /api/session?limit=100 HTTP 500 Internal Server Error");
     }
   });
 
-  const { calls } = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, api);
+  const { calls } = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api);
 
   assert.equal(calls.filter((call) => call.endpoint === "/api/session?limit=100").length, 1, "an error from the server is not a lost request");
   assert.equal(reportPrompts(calls).length, 1);
 });
 
-test("runner refuses an invalid retry configuration instead of silently ignoring it", () => {
+test("dispatcher refuses an invalid retry configuration instead of silently ignoring it", () => {
   // A failed pass must not look successful: the error aborts it and is
-  // reported through the normal runner-pass failure path.
+  // reported through the normal dispatcher-pass failure path.
   assert.throws(
     () => runShell(
-      shellScript("runner.automation.json", "RUNNER_EOF"),
-      { ...RUNNER_ENV, API_RETRY_DELAYS_MS: "soon" },
+      shellScript("dispatcher.automation.json", "DISPATCHER_EOF"),
+      { ...DISPATCHER_ENV, API_RETRY_DELAYS_MS: "soon" },
       new Map(),
-      runnerApi()
+      dispatcherApi()
     ),
     /invalid API_RETRY_DELAYS_MS/
   );
 });
 
-test("runner retries a report whose delivery failed before marking it notified", () => {
+test("dispatcher retries a report whose delivery failed before marking it notified", () => {
   const files = new Map();
-  const failing = runnerApi({
+  const failing = dispatcherApi({
     "get /api/session?limit=100": () => ({ data: [] }),
     "post /api/session/ses_system/prompt": () => {
       throw new Error("delivery down");
     }
   });
 
-  const first = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, failing);
+  const first = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, failing);
   assert.equal(reportPrompts(first.calls).length, 1);
   const queued = JSON.parse(files.get("/state/runner-reports.json"));
   assert.deepEqual(queued.notified, {}, "nothing is marked notified before delivery succeeds");
   assert.equal(Object.keys(queued.pending).length, 1, "the undelivered report is persisted");
 
   const second = runShell(
-    shellScript("runner.automation.json", "RUNNER_EOF"),
-    RUNNER_ENV,
+    shellScript("dispatcher.automation.json", "DISPATCHER_EOF"),
+    DISPATCHER_ENV,
     files,
-    runnerApi({ "get /api/session?limit=100": () => ({ data: [] }) })
+    dispatcherApi({ "get /api/session?limit=100": () => ({ data: [] }) })
   );
   assert.equal(reportPrompts(second.calls).length, 1, "the undelivered report is retried");
   const recorded = JSON.parse(files.get("/state/runner-reports.json"));
@@ -486,31 +486,31 @@ test("runner retries a report whose delivery failed before marking it notified",
   assert.equal(Object.keys(recorded.notified).length, 1);
 });
 
-test("runner retries a one-off report on a healthy pass", () => {
+test("dispatcher retries a one-off report on a healthy pass", () => {
   const files = new Map();
-  const failing = runnerApi({
+  const failing = dispatcherApi({
     "get /api/session?limit=100": () => ({ data: [] }),
     "post /api/session/ses_system/prompt": () => {
       throw new Error("delivery down");
     }
   });
 
-  const first = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, failing);
+  const first = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, failing);
   assert.equal(reportPrompts(first.calls).length, 1);
 
   // The failure does not recur, yet its undelivered report is retried.
-  const second = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, runnerApi());
+  const second = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, dispatcherApi());
   assert.equal(reportPrompts(second.calls).length, 1);
   const recorded = JSON.parse(files.get("/state/runner-reports.json"));
   assert.deepEqual(recorded.pending, {});
   assert.equal(Object.keys(recorded.notified).length, 1);
 
-  const third = runShell(shellScript("runner.automation.json", "RUNNER_EOF"), RUNNER_ENV, files, runnerApi());
+  const third = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, dispatcherApi());
   assert.equal(reportPrompts(third.calls).length, 0, "the delivered report is not repeated");
 });
 
-test("runner delivers a v3 entry with the poller policy between text and execution contract", () => {
-  const { calls } = runPendingRunner((endpoint) => {
+test("dispatcher delivers a v3 entry with the poller policy between text and execution contract", () => {
+  const { calls } = runPendingDispatcher((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
   }, {
     policy: "GitHub task instructions:\n- policy line",
@@ -525,8 +525,8 @@ test("runner delivers a v3 entry with the poller policy between text and executi
   );
 });
 
-test("runner delivers the policy a v3 entry was queued under, not the current one", () => {
-  const { calls } = runPendingRunner((endpoint) => {
+test("dispatcher delivers the policy a v3 entry was queued under, not the current one", () => {
+  const { calls } = runPendingDispatcher((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
   }, {
     policy: "the updated policy",
@@ -542,7 +542,7 @@ test("runner delivers the policy a v3 entry was queued under, not the current on
   );
 });
 
-test("runner accepts a v3 entry whose policy id matches the current policy", async () => {
+test("dispatcher accepts a v3 entry whose policy id matches the current policy", async () => {
   // Produce a real v3 entry and policy with the poller, so the id and the text
   // are consistent by construction.
   const github = Object.assign(pollerTools().github, {
@@ -564,7 +564,7 @@ test("runner accepts a v3 entry whose policy id matches the current policy", asy
   const entry = polled.pending[0];
   assert.ok(entry.policyId);
 
-  const { calls } = runPendingRunner((endpoint) => {
+  const { calls } = runPendingDispatcher((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
   }, { policy: polled.policy, entry });
   const prompt = calls.find(call => call.method === "post" && String(call.endpoint).endsWith("/prompt") && !call.endpoint.includes("ses_system"));
@@ -572,8 +572,8 @@ test("runner accepts a v3 entry whose policy id matches the current policy", asy
   assert.ok(prompt.payload.text.startsWith(entry.text + "\n\n" + polled.policy + "\n\n"));
 });
 
-test("runner refuses a v3 entry with an unknown explicit policy id", () => {
-  const { calls } = runPendingRunner((endpoint) => {
+test("dispatcher refuses a v3 entry with an unknown explicit policy id", () => {
+  const { calls } = runPendingDispatcher((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
   }, {
     policy: "a nonempty current policy",
@@ -588,8 +588,8 @@ test("runner refuses a v3 entry with an unknown explicit policy id", () => {
   assert.ok(reportPrompts(calls).some(prompt => /policy version 0000000000000000 is missing/.test(prompt.payload.text)));
 });
 
-test("runner refuses a v3 entry when the poller state carries no policy", () => {
-  const { calls } = runPendingRunner((endpoint) => {
+test("dispatcher refuses a v3 entry when the poller state carries no policy", () => {
+  const { calls } = runPendingDispatcher((endpoint) => {
     throw new Error("Command failed: opencode --server http://server api get " + endpoint + " HTTP 404 Not Found");
   }, { entry: { contractVersion: 3 } });
 
@@ -638,7 +638,7 @@ function nudgerApi(overrides = {}, state = {}) {
 function runNudger(files, handler, env = {}, git) {
   // The default session checkout exists: recovery only skips a missing one.
   files.set("/srv/test", "");
-  return runShell(shellScript("runner.automation.json", "RUNNER_EOF"), {...RUNNER_ENV, ...env}, files, handler, git);
+  return runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), {...DISPATCHER_ENV, ...env}, files, handler, git);
 }
 function recoveryCalls(calls) {
   return calls.filter(c => c.method === "post" && c.endpoint === NUDGER_ENDPOINT + "/prompt");
@@ -669,7 +669,7 @@ function nudgerGit(state = {}) {
     return "";
   };
 }
-// A session directory the runner manages as a worktree, with the minimum the
+// A session directory the dispatcher manages as a worktree, with the minimum the
 // in-memory filesystem needs to see it.
 function nudgerWorktreeFiles() {
   return new Map([["/worktrees", ""], ["/worktrees/t1", ""]]);
@@ -828,7 +828,7 @@ test("nudger recovers a marker in a managed directory that is not a repository",
   assert.match(recovery[0].payload.text, /git state unreadable \(not a git work tree\)/);
 });
 test("nudger keeps the old decision for a session outside every worktree root", () => {
-  // A legacy shared checkout is not the runner's artifact: no git call is made
+  // A legacy shared checkout is not the dispatcher's artifact: no git call is made
   // and the marker is accepted on message shape alone.
   let gitCalls = 0;
   const result = runNudger(new Map(),
@@ -858,7 +858,7 @@ test("nudger attributes a session to its worktree when the fresh read lost the l
   assert.match(recovery[0].payload.text, /Unpushed commits: 5/);
 });
 test("nudger inspects a session recorded under a worktree root even if the root is gone", () => {
-  // A vanished worktree is still the runner's responsibility: attribution is
+  // A vanished worktree is still the dispatcher's responsibility: attribution is
   // by path, not by the directory still existing.
   const accept = {["post " + NUDGER_ENDPOINT + "/prompt"]: p => ({data:{id:p.id}})};
   const result = runNudger(new Map(),
@@ -1126,16 +1126,16 @@ test("nudger resets a blocked assignment when a new task arrives", () => {
 
 // ---- mechanical block watching ---------------------------------------------
 
-// The watcher template is embedded in the runner payload and shown to the
+// The watcher template is embedded in the dispatcher payload and shown to the
 // model in the recovery prompt. Extract the deployed text for execution.
 // The template ships a future sample timestamp so a forgotten replacement
 // fails closed (no wake) instead of looping. Tests substitute the real block
 // time before executing it.
 const WATCH_SAMPLE_TIME = 'Date.parse("2099-01-01T00:00:00.000Z")';
 function blockWatchTemplate(env = {}, blockedAt = "2026-01-01T00:00:00.000Z") {
-  const rendered = render(shellScript("runner.automation.json", "RUNNER_EOF"), { ...RUNNER_ENV, ...env });
+  const rendered = render(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), { ...DISPATCHER_ENV, ...env });
   const match = /const BLOCK_WATCH_CODE = ("(?:[^"\\]|\\.)*");/.exec(rendered);
-  assert.ok(match, "the runner embeds the block-watch template");
+  assert.ok(match, "the dispatcher embeds the block-watch template");
   const code = JSON.parse(match[1]);
   if (blockedAt === null) return code;
   assert.ok(code.includes(WATCH_SAMPLE_TIME), "the template carries the sample timestamp");
@@ -1480,7 +1480,7 @@ test("poller delivers every queued report instead of dropping the oldest", async
   assert.equal(extra.result.send, undefined);
 });
 
-test("Runner keeps dispatch progress when recovery state is corrupt", () => {
+test("Dispatcher keeps dispatch progress when recovery state is corrupt", () => {
   const files = new Map([["/state/nudger.json", "broken"]]);
   const result = runNudger(files, nudgerApi({
     "get /api/experimental/automation": () => ({ data: [
@@ -1493,7 +1493,7 @@ test("Runner keeps dispatch progress when recovery state is corrupt", () => {
   assert.match(reportPrompts(result.calls)[0].payload.text, /ledger corrupt/);
 });
 
-test("Runner defers recovery while the generated predecessor is still registered", () => {
+test("Dispatcher defers recovery while the generated predecessor is still registered", () => {
   const result = runNudger(new Map(), nudgerApi({
     "get /api/experimental/automation": () => ({ data: [{
       name: "nudger", sessionID: "ses_system",

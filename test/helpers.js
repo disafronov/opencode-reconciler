@@ -71,8 +71,8 @@ function isolate(source, box) {
         "const WORKTREE_ROOTS = [" + JSON.stringify(box.worktrees) + "];"
       );
   }
-  if (box.runnerLock) {
-    source = source.replace('const LOCK_NAME = "\\0opencode-runner-lock";', "const LOCK_NAME = " + JSON.stringify("\0" + box.runnerLock) + ";");
+  if (box.dispatcherLock) {
+    source = source.replace('const LOCK_NAME = "\\0opencode-runner-lock";', "const LOCK_NAME = " + JSON.stringify("\0" + box.dispatcherLock) + ";");
   }
   if (box.worktreeLock) {
     source = source.replace('const WORKTREE_LOCK_NAME = "\\0opencode-worktree-lock";', "const WORKTREE_LOCK_NAME = " + JSON.stringify("\0" + box.worktreeLock) + ";");
@@ -104,7 +104,7 @@ const payload = dataAt === -1 ? null : JSON.parse(args[dataAt + 1]);
 function reply(value) { process.stdout.write(JSON.stringify(value)); process.exit(0); }
 function fail(message) { process.stderr.write(message + "\\n"); process.exit(1); }
 // Keep a call inside the critical section: used by the concurrency test to
-// observe the runner while it holds the worktree lock.
+// observe the dispatcher while it holds the worktree lock.
 if (process.env.FAKE_DELAY_MS && endpoint === process.env.FAKE_DELAY_ENDPOINT &&
     (!process.env.FAKE_DELAY_METHOD || method === process.env.FAKE_DELAY_METHOD)) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.FAKE_DELAY_MS));
@@ -169,7 +169,7 @@ function sandbox(t) {
     repo: path.join(root, "srv", "github.com", "acme", "demo"),
     lock: "dispatch-test-" + path.basename(root),
   };
-  box.runnerLock = box.lock + "-runner";
+  box.dispatcherLock = box.lock + "-dispatcher";
   box.worktreeLock = box.lock + "-worktree";
   for (const dir of [box.workspace, box.automationLocation, box.worktrees, box.state, box.bin]) {
     fs.mkdirSync(dir, { recursive: true });
@@ -182,7 +182,7 @@ function sandbox(t) {
   git(box.repo, ["config", "user.email", "dispatch-test@example.com"]);
   git(box.repo, ["add", "."]);
   git(box.repo, ["commit", "-m", "init"]);
-  // The runner creates worktrees from origin/main.
+  // The dispatcher creates worktrees from origin/main.
   git(box.repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
   setControl(box, { sessions: { "": { data: [systemSession()] } } });
   return box;
@@ -199,7 +199,7 @@ function env(box, extra) {
     DISPATCH_WORKTREE_ROOT: box.worktrees,
     DISPATCH_WORKSPACE_ROOT: box.workspace,
     DISPATCH_WORKTREE_ROOTS: box.worktrees,
-    RUNNER_LOCK_NAME: box.runnerLock,
+    DISPATCHER_LOCK_NAME: box.dispatcherLock,
     WORKTREE_LOCK_NAME: box.worktreeLock,
     FAKE_CONTROL: box.control,
     FAKE_COUNTER: box.counter,

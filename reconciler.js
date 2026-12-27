@@ -226,19 +226,20 @@ async function ensureAutomation(file, sessionDirectory) {
   const automations = list.data || [];
   await convergeAutomation(file, desired, automations, sessionDirectory);
 
-  // Only retire the generated legacy job after observing the combined Runner
-  // active on our session. A rejected upgrade leaves recovery available.
-  if (desired.name !== "runner" || desired.action.type !== "shell" ||
+  // Only retire legacy jobs after observing the combined Dispatcher active on
+  // our session. A rejected upgrade leaves recovery available.
+  if (desired.name !== "dispatcher" || desired.action.type !== "shell" ||
       !desired.action.command.includes("function recoverSessions(")) return;
-  const legacy = automations.filter(entry => entry.name === "nudger" &&
-    entry.sessionID === SYSTEM_SESSION_ID && entry.action?.type === "shell" &&
-    entry.action.command?.startsWith("node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode"));
+  const legacy = automations.filter(entry => entry.sessionID === SYSTEM_SESSION_ID && entry.action?.type === "shell" && (
+    (entry.name === "nudger" && entry.action.command?.startsWith("node <<'NUDGER_EOF'\n// This automation is reconciled from outside OpenCode")) ||
+    (entry.name === "runner" && entry.action.command?.startsWith("node <<'RUNNER_EOF'\n// This automation is reconciled from outside OpenCode"))
+  ));
   if (!legacy.length) return;
   const current = await api("get", "/api/experimental/automation");
   if (!current.data.some(entry => entry.name === desired.name && entry.sessionID === SYSTEM_SESSION_ID &&
       entry.status === "active" && actionMatches(entry.action, desired.action))) return;
   for (const entry of legacy) {
-    log("retiring standalone nudger " + entry.id);
+    log("retiring legacy " + entry.name + " " + entry.id);
     await api("delete", "/api/experimental/automation/" + entry.id);
   }
 }

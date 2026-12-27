@@ -24,32 +24,32 @@ function program(t, source, templates) {
 
 test("a text template becomes a string and a json template an object", (t) => {
   const file = program(t,
-    "const A = /* RUNNER_TEXT:instructions */ null;\nconst B = /* RUNNER_TEXT:sources */ null;\n",
+    "const A = /* DISPATCHER_TEXT:instructions */ null;\nconst B = /* DISPATCHER_TEXT:sources */ null;\n",
     { "instructions.txt": "line one\nline two\n", "sources.json": JSON.stringify({ ci: "x" }) });
-  const code = embedTexts(file, "runner", ["instructions", "sources"]);
+  const code = embedTexts(file, "dispatcher", ["instructions", "sources"]);
   assert.match(code, /const A = "line one\\nline two";/);
   assert.match(code, /const B = \{"ci":"x"\};/);
 });
 
 test("a missing required marker fails the build", (t) => {
   const file = program(t, "const A = 1;\n", { "instructions.txt": "x" });
-  assert.throws(() => embedTexts(file, "runner", ["instructions"]),
+  assert.throws(() => embedTexts(file, "dispatcher", ["instructions"]),
     /expected exactly one instructions marker, found 0/);
 });
 
 test("a duplicated required marker fails the build", (t) => {
-  const file = program(t, "const A = /* RUNNER_TEXT:instructions */ null;\nconst B = /* RUNNER_TEXT:instructions */ null;\n",
+  const file = program(t, "const A = /* DISPATCHER_TEXT:instructions */ null;\nconst B = /* DISPATCHER_TEXT:instructions */ null;\n",
     { "instructions.txt": "x" });
-  assert.throws(() => embedTexts(file, "runner", ["instructions"]),
+  assert.throws(() => embedTexts(file, "dispatcher", ["instructions"]),
     /expected exactly one instructions marker, found 2/);
 });
 
 test("a marker without a template fails the build", (t) => {
-  const file = program(t, "const A = /* RUNNER_TEXT:missing */ null;\n", {});
-  assert.throws(() => embedTexts(file, "runner", []), /no text template named missing/);
+  const file = program(t, "const A = /* DISPATCHER_TEXT:missing */ null;\n", {});
+  assert.throws(() => embedTexts(file, "dispatcher", []), /no text template named missing/);
 });
 
 test("an empty template fails the build", (t) => {
-  const file = program(t, "const A = /* RUNNER_TEXT:instructions */ null;\n", { "instructions.txt": "  \n" });
-  assert.throws(() => embedTexts(file, "runner", ["instructions"]), /instructions\.txt must not be empty/);
+  const file = program(t, "const A = /* DISPATCHER_TEXT:instructions */ null;\n", { "instructions.txt": "  \n" });
+  assert.throws(() => embedTexts(file, "dispatcher", ["instructions"]), /instructions\.txt must not be empty/);
 });
