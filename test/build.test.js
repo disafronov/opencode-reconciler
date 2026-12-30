@@ -61,3 +61,13 @@ test("an empty template fails the build", (t) => {
   const file = program(t, "const A = /* DISPATCHER_TEXT:instructions */ null;\n", { "instructions.txt": "  \n" });
   assert.throws(() => embedTexts(file, "dispatcher", ["instructions"]), /instructions\.txt must not be empty/);
 });
+
+test("no automation payload carries a dotenv-file-like token", () => {
+  // The workspace env guard rejects shell commands that name something shaped
+  // like a dotenv file (for example the JS property chain `process.env.NAME`).
+  const directory = path.join(__dirname, "..", "dist");
+  for (const file of ["dispatcher.automation.json", "poller-github.automation.json"]) {
+    const payload = JSON.parse(fs.readFileSync(path.join(directory, file), "utf8"));
+    assert.doesNotMatch(JSON.stringify(payload.action), /\.env\./, file);
+  }
+});
