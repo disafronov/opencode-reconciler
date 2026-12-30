@@ -37,7 +37,11 @@ Anything else is not a state: no result, malformed JSON, validation failure,
 empty/invalid blocker list, failed or interrupted run without a valid result,
 or any other unacceptable outcome -> the model is nudged with a recovery
 prompt naming the problem and showing the expected JSON. Repeated failures
-consume the recovery budget and end in exhaustion/reporting.
+consume the recovery budget and end in exhaustion/reporting. A `completed` or
+exhausted record remembers the session's `time.updated` revision
+(`observedUpdated`); while the session inventory reports the same revision the
+dispatcher does not read the session again. Delivery of a new assignment drops
+that record, and new session activity reopens it for inspection.
 
 There is no fourth state. `failed`, `interrupted`, waiting for a human,
 unfinished work and invalid output are not dispatcher states: an inactive
@@ -153,27 +157,33 @@ machine-readable result on an inactive session means a nudge.
 
 - The dispatcher owns all `block-watch-*` automations. Sessions do not
   generate automation code.
-- From a validated `blocked` list the dispatcher creates one watcher automation
-  for the blocked record, anchored to the blocked session, with a
-  deterministic name and a backend-specific static mechanical code-action
-  template (no model call), selected by the blocker's MCP namespace prefix.
+- From validated `blocked` records the dispatcher creates one central watcher
+  automation per MCP server, named `block-watch-<mcp>`, anchored to the system
+  session so it runs in the permanently loaded automation location and never
+  boots a blocked session's Location. The blocked items (session id, baseline
+  block time, blockers) are passed in the automation args; the code is a
+  backend-specific static mechanical code-action template (no model call),
+  selected by the blocker's MCP namespace prefix.
 - Template parameters come from deployment rendering: MCP server name
   (`POLLER_GITHUB_MCP_SERVER`, etc.), watch interval
-  (`BLOCK_WATCH_INTERVAL`, default `10 minutes`), expiry. The common
-  dispatcher passes generic blocker items; each backend template knows how to
-  read its item state.
-- The watcher reads item state through the named MCP adapter and wakes the
-  session with one synthetic wake prompt from its block-watch automation when every item is
-  closed after the baseline time; then it stops.
-- The synthetic wake starts a normal session turn that must return a new
-  dispatcher JSON result. The dispatcher validates it again; an unchanged
+  (`BLOCK_WATCH_INTERVAL`, default `10 minutes`), expiry. Each backend template
+  knows how to read its item state.
+- The watcher reads item state through the named MCP adapter and records the
+  sessions whose every item is closed after the baseline time in its state. It
+  never sends a prompt.
+- The dispatcher reads those resolutions and wakes the blocked session with one
+  prompt (`metadata.blockWatch`), recording the durable wake message id in the
+  ledger; the wake is retried with the same id and deferred while the session
+  is active or skipped. The wake starts a normal session turn that must return
+  a new dispatcher JSON result. The dispatcher validates it again; an unchanged
   blocked result keeps the record blocked and waiting, a new blocker list
-  replaces the watcher, and `completed` stops recovery and removes the watcher.
-  Automation failures are reported to the system session.
-- Cleanup deletes watchers when the assignment is replaced (new task
-  delivered), the session is removed, the watcher is done, the record is
-  exhausted, or it expires. Cleanup never deletes an active watcher merely
-  because the record is tracking or the session is active.
+  replaces the watcher and clears the wake marker, and `completed` stops
+  recovery and removes the watcher. Automation failures are reported to the
+  system session.
+- Cleanup deletes watchers with no blocked items and removes legacy per-session
+  `block-watch-<sessionID>` automations. Cleanup never deletes a matching
+  active watcher merely because the record is tracking or the session is
+  active.
 
 ## Anti-requirements
 

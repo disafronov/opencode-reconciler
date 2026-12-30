@@ -222,6 +222,7 @@ test("dispatcher stays quiet on a healthy pass", () => {
 function runPendingDispatcher(sessionLookup, options = {}) {
   const repo = "/srv/github.com/owner/repo";
   const files = new Map([["/srv", ""], ["/worktrees", ""], [repo, ""], [repo + "/.git", ""]]);
+  if (options.files) for (const [file, content] of options.files) files.set(file, content);
   let worktree;
   const base = dispatcherApi({
     "get /api/experimental/automation": () => ({
@@ -264,8 +265,20 @@ function runPendingDispatcher(sessionLookup, options = {}) {
     if (args[2] === "worktree" && args[3] === "list") return "worktree " + repo + "\n" + (worktree ? "worktree " + worktree + "\n" : "");
     throw new Error("unexpected git " + args.join(" "));
   };
-  return runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api, git);
+  const result = runShell(shellScript("dispatcher.automation.json", "DISPATCHER_EOF"), DISPATCHER_ENV, files, api, git);
+  return { ...result, files };
 }
+
+test("dispatcher clears the recovery record when it delivers a new assignment", () => {
+  const sessionID = ("ses_github_owner_repo_issue_17_" +
+    require("node:crypto").createHash("sha1").update("poller-github|owner/repo|issue|17").digest("hex").slice(0, 8)).toLowerCase();
+  const existing = JSON.stringify({ sessions: { [sessionID]: { taskId: "msg_old", recoveryPrompts: 2, status: "completed", observedUpdated: 1 } } });
+  const { files } = runPendingDispatcher(() => {
+    throw new Error("Command failed: opencode --server http://server api get /api/session/x HTTP 404 Not Found");
+  }, { files: [["/state/nudger.json", existing]] });
+  const ledger = JSON.parse(files.get("/state/nudger.json"));
+  assert.equal(ledger.sessions[sessionID], undefined, "the delivered task starts with a fresh recovery record");
+});
 
 test("dispatcher does not report a missing pending session", () => {
   const { calls } = runPendingDispatcher((endpoint) => {
@@ -746,18 +759,24 @@ test("dispatcher accepts the structured blocked result and creates its own watch
   const creates = automationCreates(first.calls);
   assert.equal(creates.length, 1);
   const payload = creates[0].payload;
-  assert.equal(payload.name, "block-watch-" + DISPATCH_ID);
-  assert.equal(payload.sessionID, DISPATCH_ID);
+  assert.equal(payload.name, "block-watch-github");
+  assert.equal(payload.sessionID, "ses_system", "the watcher runs in the system session, not in the blocked worktree");
   assert.deepEqual(payload.trigger, { type: "every", every: "10 minutes" });
   assert.equal(payload.expires, "in 7 days");
   assert.equal(payload.action.type, "code");
   assert.match(payload.action.code, /tools\["github"\]\.issue_read/);
-  assert.match(payload.action.code, /"path":"owner\/repo","type":"issue","number":123/);
-  assert.match(payload.action.code, /item\.path\.split\("\/"\)/);
-  assert.match(payload.action.code, /blockedAt = 3;/);
-  assert.match(payload.action.code, /Blocked item\(s\) are now closed/);
+  assert.match(payload.action.code, /blocker\.path/);
+  assert.doesNotMatch(payload.action.code, /owner\/repo/, "the blocked items travel in the args, not in the code");
+  assert.doesNotMatch(payload.action.code, /Blocked item\(s\) are now closed/);
   assert.doesNotMatch(payload.action.code, /DISPATCH:/);
   assert.doesNotMatch(payload.action.code, /"dispatcher"|"completed"|"blocked"/);
+  assert.deepEqual(payload.action.args, {
+    items: [{
+      sessionID: DISPATCH_ID,
+      blockedAt: 3,
+      blockers: [{ path: "owner/repo", type: "issue", number: 123 }]
+    }]
+  });
 });
 test("dispatcher selects the watcher template by the MCP namespace prefix", () => {
   const reply = JSON.stringify({
@@ -766,6 +785,8 @@ test("dispatcher selects the watcher template by the MCP namespace prefix", () =
   const result = runNudger(new Map(), nudgerApi({}, { messages: resultMessages(reply) }));
   const creates = automationCreates(result.calls);
   assert.equal(creates.length, 1);
+  assert.equal(creates[0].payload.name, "block-watch-github-enterprise");
+  assert.equal(creates[0].payload.sessionID, "ses_system");
   assert.match(creates[0].payload.action.code, /tools\["github-enterprise"\]\.issue_read/);
   assert.doesNotMatch(creates[0].payload.action.code, /tools\["github"\]\.issue_read/);
 });
@@ -777,9 +798,45 @@ test("dispatcher uses the configured MCP server name and watch interval", () => 
   });
   const creates = automationCreates(result.calls);
   assert.equal(creates.length, 1);
+  assert.equal(creates[0].payload.name, "block-watch-mygh");
   assert.deepEqual(creates[0].payload.trigger, { type: "every", every: "30 minutes" });
   assert.match(creates[0].payload.action.code, /tools\["mygh"\]\.issue_read/);
   assert.doesNotMatch(creates[0].payload.action.code, /tools\["github"\]/);
+});
+test("dispatcher keeps one central watcher for several blocked sessions", () => {
+  const files = new Map();
+  const otherID = "ses_github_owner_repo_issue_2_feedbeef";
+  const otherEndpoint = "/api/session/" + otherID;
+  const otherBlocked = JSON.stringify({ dispatcher: { status: "blocked", blocked: [{ mcp: "github", path: "other/repo", type: "pull_request", number: 7 }] } });
+  const base = nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) });
+  const handler = (method, endpoint, payload) => {
+    if (method === "get" && endpoint === "/api/session?limit=100") {
+      return {
+        data: [
+          { id: "ses_system", location: { directory: "/srv" } },
+          { id: DISPATCH_ID, title: "owner/repo#1: work", time: DISPATCH_TIME, outcome: "succeeded", location: { directory: "/srv/test" } },
+          { id: otherID, title: "other/repo#2: work", time: DISPATCH_TIME, outcome: "succeeded", location: { directory: "/srv/test" } }
+        ],
+        cursor: { next: null }
+      };
+    }
+    if (method === "get" && endpoint === otherEndpoint) return { data: { id: otherID, title: "other/repo#2: work", time: DISPATCH_TIME, outcome: "succeeded" } };
+    if (method === "get" && endpoint === otherEndpoint + "/inbox") return { data: [] };
+    if (method === "get" && endpoint === otherEndpoint + "/message?limit=100&order=desc") {
+      return { data: resultMessages(otherBlocked), cursor: { next: null } };
+    }
+    return base(method, endpoint, payload);
+  };
+  const result = runNudger(files, handler);
+  const creates = automationCreates(result.calls);
+  assert.equal(creates.length, 1, "both blocked sessions share one GitHub watcher");
+  const items = creates[0].payload.action.args.items;
+  assert.deepEqual(items.map((item) => item.sessionID), [DISPATCH_ID, otherID].sort());
+  assert.deepEqual(items.find((item) => item.sessionID === otherID), {
+    sessionID: otherID,
+    blockedAt: 3,
+    blockers: [{ path: "other/repo", type: "pull_request", number: 7 }]
+  });
 });
 test("dispatcher waits on an existing matching watcher while the blocked result is unchanged", () => {
   const files = new Map();
@@ -952,6 +1009,168 @@ test("dispatcher updates a blocked result with a new blocker list and watcher", 
   assert.equal(record.resultMessageId, "msg_answer2");
   assert.equal(automationCreates(result.calls).length, 1);
 });
+test("dispatcher wakes a blocked session when its watcher reports the blocker closed", () => {
+  const files = new Map();
+  const first = runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const watcher = { ...automationCreates(first.calls)[0].payload, id: "aut_watch", status: "active", state: { resolved: { [DISPATCH_ID]: 3 } } };
+  const prompts = [];
+  const deleted = [];
+  const result = runNudger(files, nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [watcher] }),
+    "delete /api/experimental/automation/aut_watch": () => { deleted.push("aut_watch"); return { data: {} }; },
+    ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => { prompts.push(payload); return { data: { id: payload.id } }; }
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0].text, /^Blocked item\(s\) are now closed: github:owner\/repo#issue\/123\. Re-read the task/);
+  assert.doesNotMatch(prompts[0].text, /"completed"|"blocked"|dispatcher/i);
+  assert.equal(prompts[0].metadata.blockWatch, true);
+  assert.equal(prompts[0].resume, true);
+  assert.match(prompts[0].id, /^msg_[0-9a-f]{26}$/);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].wakeMessageId, prompts[0].id);
+  assert.equal(recoveryCalls(result.calls).length, 1, "only the wake prompt is delivered");
+  assert.deepEqual(deleted, ["aut_watch"], "a woken record has nothing left to watch");
+  assert.equal(automationCreates(result.calls).length, 0);
+  assert.deepEqual(reportPrompts(result.calls), []);
+});
+test("dispatcher does not wake the same blocked record twice", () => {
+  const files = new Map();
+  const first = runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const watcher = { ...automationCreates(first.calls)[0].payload, id: "aut_watch", status: "active", state: { resolved: { [DISPATCH_ID]: 3 } } };
+  const accepted = { ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => ({ data: { id: payload.id } }) };
+  const woke = runNudger(files, nudgerApi({
+    ...accepted,
+    "get /api/experimental/automation": () => ({ data: [watcher] }),
+    "delete /api/experimental/automation/aut_watch": () => ({ data: {} })
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(recoveryCalls(woke.calls).length, 1);
+  const result = runNudger(files, nudgerApi({
+    ["post " + DISPATCH_ENDPOINT + "/prompt"]: () => { throw new Error("must not wake twice"); }
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+});
+test("dispatcher retries a failed wake with the same durable prompt id", () => {
+  const files = new Map();
+  const first = runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const watcher = { ...automationCreates(first.calls)[0].payload, id: "aut_watch", status: "active", state: { resolved: { [DISPATCH_ID]: 3 } } };
+  const seen = [];
+  const failed = runNudger(files, nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [watcher] }),
+    "delete /api/experimental/automation/aut_watch": () => ({ data: {} }),
+    ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => { seen.push(payload.id); throw new Error("wake delivery failed"); }
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(reportPrompts(failed.calls).length, 1);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].wakeMessageId, undefined);
+  const ok = runNudger(files, nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [watcher] }),
+    "delete /api/experimental/automation/aut_watch": () => ({ data: {} }),
+    ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => { seen.push(payload.id); return { data: { id: payload.id } }; }
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0], seen[1], "the retry reuses the durable prompt id");
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].wakeMessageId, seen[1]);
+  assert.equal(recoveryCalls(ok.calls).length, 1);
+});
+test("dispatcher defers the wake while the blocked session is active", () => {
+  const files = new Map();
+  const first = runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const watcher = { ...automationCreates(first.calls)[0].payload, id: "aut_watch", status: "active", state: { resolved: { [DISPATCH_ID]: 3 } } };
+  const result = runNudger(files, nudgerApi({
+    "get /api/session/active": () => ({ data: { [DISPATCH_ID]: { type: "running" } } }),
+    "get /api/experimental/automation": () => ({ data: [watcher] }),
+    "delete /api/experimental/automation/aut_watch": () => { throw new Error("must not delete"); },
+    ["post " + DISPATCH_ENDPOINT + "/prompt"]: () => { throw new Error("must not wake an active session"); }
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.deepEqual(automationDeletes(result.calls), []);
+  assert.deepEqual(automationCreates(result.calls), []);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].wakeMessageId, undefined);
+});
+test("dispatcher replaces a legacy per-session block watcher with the central one", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const legacy = {
+    id: "aut_legacy", name: "block-watch-" + DISPATCH_ID, sessionID: DISPATCH_ID, status: "active",
+    trigger: { type: "every", every: "10 minutes" }, expires: "in 7 days",
+    action: { type: "code", code: "old" }
+  };
+  const deleted = [];
+  const result = runNudger(files, nudgerApi({
+    "get /api/experimental/automation": () => ({ data: [legacy] }),
+    "delete /api/experimental/automation/aut_legacy": () => { deleted.push("aut_legacy"); return { data: {} }; }
+  }, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.deepEqual(deleted, ["aut_legacy"]);
+  assert.equal(automationCreates(result.calls).length, 1);
+  assert.equal(automationCreates(result.calls)[0].payload.name, "block-watch-github");
+  assert.equal(automationCreates(result.calls)[0].payload.sessionID, "ses_system");
+});
+test("dispatcher treats its own wake prompt as an unblock wake, not interactive input", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const wake = {
+    id: "msg_wake", type: "user", text: "Blocked item(s) are now closed: github:owner/repo#issue/123",
+    metadata: { blockWatch: true }, time: { created: 8 }
+  };
+  const messages = [
+    { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 10 } },
+    { id: "msg_reply", type: "assistant", time: { created: 9, completed: 10 }, content: [{ type: "text", text: COMPLETED_RESULT }] },
+    wake,
+    { id: "msg_task", type: "user", text: "do work", metadata: { dispatch: true }, time: { created: 1 } }
+  ];
+  const result = runNudger(files, nudgerApi({
+    ["post " + DISPATCH_ENDPOINT + "/prompt"]: () => { throw new Error("must not nudge"); }
+  }, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].status, "completed");
+});
+test("dispatcher nudges when its own wake produced no new assistant result", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const wake = {
+    id: "msg_wake", type: "user", text: "Blocked item(s) are now closed",
+    metadata: { blockWatch: true }, time: { created: 8 }
+  };
+  const messages = [
+    { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 10 } },
+    wake,
+    { id: "msg_answer", type: "assistant", time: { created: 2, completed: 3 }, content: [{ type: "text", text: BLOCKED_RESULT }] },
+    { id: "msg_task", type: "user", text: "do work", metadata: { dispatch: true }, time: { created: 1 } }
+  ];
+  const accept = { ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => ({ data: { id: payload.id } }) };
+  const result = runNudger(files, nudgerApi(accept, { messages }));
+  assert.equal(recoveryCalls(result.calls).length, 1);
+  assert.match(recoveryCalls(result.calls)[0].payload.text, /no assistant reply after the unblock prompt/);
+});
+test("dispatcher clears the wake marker when a new blocked result arrives", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const state = JSON.parse(files.get("/state/nudger.json"));
+  state.sessions[DISPATCH_ID].wakeMessageId = "msg_wake";
+  files.set("/state/nudger.json", JSON.stringify(state));
+  const wake = {
+    id: "msg_wake", type: "user", text: "Blocked item(s) are now closed: github:owner/repo#issue/123",
+    metadata: { blockWatch: true }, time: { created: 8 }
+  };
+  const nextBlocked = JSON.stringify({ dispatcher: { status: "blocked", blocked: [{ mcp: "github", path: "owner/repo", type: "pull_request", number: 9 }] } });
+  const messages = [
+    { id: "msg_idle", type: "idle", outcome: "succeeded", time: { created: 10 } },
+    { id: "msg_reply", type: "assistant", time: { created: 9, completed: 10 }, content: [{ type: "text", text: nextBlocked }] },
+    wake,
+    { id: "msg_task", type: "user", text: "do work", metadata: { dispatch: true }, time: { created: 1 } }
+  ];
+  const result = runNudger(files, nudgerApi({}, { messages }));
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
+  assert.equal(record.status, "blocked");
+  assert.equal(record.wakeMessageId, undefined);
+  assert.deepEqual(record.blockers, [{ mcp: "github", path: "owner/repo", type: "pull_request", number: 9 }]);
+  assert.equal(record.blockedAtMs, 10);
+  const creates = automationCreates(result.calls);
+  assert.equal(creates.length, 1);
+  assert.deepEqual(creates[0].payload.action.args.items, [{
+    sessionID: DISPATCH_ID,
+    blockedAt: 10,
+    blockers: [{ path: "owner/repo", type: "pull_request", number: 9 }]
+  }]);
+});
 test("dispatcher persists exhaustion, reports once, and resets on a new task", () => {
   const files = new Map();
   const accept = {["post " + DISPATCH_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })};
@@ -970,7 +1189,39 @@ test("dispatcher persists exhaustion, reports once, and resets on a new task", (
   assert.equal(reportPrompts(fourth.calls).length, 0);
   const messages = resultMessages("still working", {});
   messages[2] = { id: "msg_new", type: "user", text: "new task", metadata: { dispatch: true }, time: { created: 4 } };
-  assert.equal(recoveryCalls(runNudger(files, nudgerApi(accept, { messages }), env).calls).length, 1);
+  const nextSession = { time: { created: 1, busy: 2, idle: 3, updated: 4 } };
+  assert.equal(recoveryCalls(runNudger(files, nudgerApi(accept, { messages, session: nextSession }), env).calls).length, 1);
+});
+test("dispatcher skips a completed session whose revision is unchanged", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(COMPLETED_RESULT) }));
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
+  assert.equal(record.status, "completed");
+  assert.equal(record.observedUpdated, 3);
+  const again = runNudger(files, nudgerApi({}, { messages: resultMessages(COMPLETED_RESULT) }));
+  assert.equal(
+    again.calls.some((call) => call.endpoint.indexOf(DISPATCH_ENDPOINT) === 0),
+    false,
+    "a session whose revision did not change is not read",
+  );
+});
+test("dispatcher rereads a completed session after new activity", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(COMPLETED_RESULT) }));
+  const fresh = [
+    { type: "idle", outcome: "succeeded" },
+    { type: "assistant", time: { completed: 5 }, content: [{ type: "text", text: "still working" }] },
+    { type: "user", id: "msg_new", text: "new task", metadata: { dispatch: true } }
+  ];
+  const accept = { ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => ({ data: { id: payload.id } }) };
+  const result = runNudger(files, nudgerApi(accept, {
+    messages: fresh,
+    session: { time: { created: 1, busy: 2, idle: 3, updated: 4 } }
+  }));
+  assert.equal(recoveryCalls(result.calls).length, 1);
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
+  assert.equal(record.taskId, "msg_new");
+  assert.equal(record.status, "tracking");
 });
 test("dispatcher zero limit and invalid limit", () => {
   const zero = runNudger(new Map(), nudgerApi(), { NUDGER_MAX_RECOVERY_PROMPTS: "0" });
@@ -1145,71 +1396,96 @@ function wakeTemplate() {
   assert.ok(match, "the dispatcher embeds the wake prompt template");
   return JSON.parse(match[1]);
 }
-function watcherCode(items, blockedAt, mcp = "github") {
-  return blockWatchTemplate()
-    .replace("__ITEMS__", JSON.stringify(items))
-    .replace("__BLOCKED_AT__", String(blockedAt))
-    .replace("__MCP__", JSON.stringify(mcp))
-    .replace("__WAKE_TEMPLATE__", JSON.stringify(wakeTemplate()));
+function watcherCode(mcp = "github") {
+  return blockWatchTemplate().replace("__MCP__", JSON.stringify(mcp));
 }
-function runBlockWatch(code, tools) {
-  const fn = new Function("tools", "state", "return (async () => {\n" + code + "\n})();");
-  return fn(tools, null);
+function runBlockWatch(code, tools, state, args) {
+  const fn = new Function("tools", "state", "args", "return (async () => {\n" + code + "\n})();");
+  return fn(tools, state, args);
 }
 function githubIssueTool(responder) {
   return { github: { issue_read: async (args) => responder(args) } };
 }
-const WATCH_ITEM = { path: "owner/repo", type: "issue", number: 123, display: "github:owner/repo#issue/123" };
-test("block watcher wakes once when every listed item closed after the block", async () => {
+const BLOCKED_AT = Date.parse("2026-01-01T00:00:00Z");
+function watchItem(sessionID, blockers, blockedAt = BLOCKED_AT) {
+  return { sessionID, blockedAt, blockers };
+}
+test("block watcher reports a resolved session when every blocker closed after the block", async () => {
   const calls = [];
   const tools = githubIssueTool((args) => {
     calls.push(args);
     return { issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } };
   });
-  const result = await runBlockWatch(watcherCode([WATCH_ITEM], Date.parse("2026-01-01T00:00:00Z")), tools);
+  const result = await runBlockWatch(watcherCode(), tools, null, {
+    items: [watchItem("ses_a", [{ path: "owner/repo", type: "issue", number: 123 }])]
+  });
   assert.deepEqual(calls, [{ owner: "owner", repo: "repo", issue_number: 123, method: "get" }]);
-  assert.equal(result.done, true);
-  assert.match(result.send.prompt, /^Blocked item\(s\) are now closed:/);
-  assert.match(result.send.prompt, /github:owner\/repo#issue\/123/);
-  assert.doesNotMatch(result.send.prompt, /"completed"|"blocked"|dispatcher/i);
-  assert.doesNotMatch(result.send.prompt, /DISPATCH:/);
+  assert.deepEqual(result, { state: { resolved: { ses_a: BLOCKED_AT } } });
+  assert.equal(result.done, undefined);
+  assert.equal(result.send, undefined, "the watcher never sends a prompt itself");
 });
-test("block watcher waits while an item is still open", async () => {
-  const result = await runBlockWatch(watcherCode([WATCH_ITEM], Date.parse("2026-01-01T00:00:00Z")),
-    githubIssueTool(() => ({ issue: { state: "open" } })));
-  assert.deepEqual(result, { state: { runs: 1 } });
+test("block watcher waits while a blocker is still open", async () => {
+  const result = await runBlockWatch(watcherCode(),
+    githubIssueTool(() => ({ issue: { state: "open" } })), null, {
+      items: [watchItem("ses_a", [{ path: "owner/repo", type: "issue", number: 123 }])]
+    });
+  assert.deepEqual(result, { state: { resolved: {} } });
 });
 test("block watcher ignores a closure that predates the block", async () => {
-  const result = await runBlockWatch(watcherCode([WATCH_ITEM], Date.parse("2026-01-01T00:00:00Z")),
-    githubIssueTool(() => ({ issue: { state: "closed", closed_at: "1999-12-31T00:00:00Z" } })));
-  assert.equal(result.done, true);
-  assert.equal(result.send, undefined);
-  assert.deepEqual(result.state, { alreadyClosed: true });
+  const result = await runBlockWatch(watcherCode(),
+    githubIssueTool(() => ({ issue: { state: "closed", closed_at: "1999-12-31T00:00:00Z" } })), null, {
+      items: [watchItem("ses_a", [{ path: "owner/repo", type: "issue", number: 123 }])]
+    });
+  assert.deepEqual(result, { state: { resolved: {} } });
 });
-test("block watcher requires every item and tolerates an item already closed", async () => {
-  const items = [
-    { path: "a/b", type: "issue", number: 1, display: "github:a/b#issue/1" },
-    { path: "c/d", type: "issue", number: 2, display: "github:c/d#issue/2" }
+test("block watcher requires every blocker and tolerates one already closed", async () => {
+  const blockers = [
+    { path: "a/b", type: "issue", number: 1 },
+    { path: "c/d", type: "issue", number: 2 }
   ];
   const after = { issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } };
   const before = { issue: { state: "closed", closed_at: "1999-12-31T00:00:00Z" } };
   const open = { issue: { state: "open" } };
   let responses = [after, open];
-  let result = await runBlockWatch(watcherCode(items, Date.parse("2026-01-01T00:00:00Z")),
-    githubIssueTool(() => responses.shift()));
-  assert.deepEqual(result, { state: { runs: 1 } }, "one open item keeps the wake waiting");
+  let result = await runBlockWatch(watcherCode(), githubIssueTool(() => responses.shift()), null, {
+    items: [watchItem("ses_a", blockers)]
+  });
+  assert.deepEqual(result, { state: { resolved: {} } }, "one open blocker keeps the session unresolved");
   responses = [before, after];
-  result = await runBlockWatch(watcherCode(items, Date.parse("2026-01-01T00:00:00Z")),
-    githubIssueTool(() => responses.shift()));
-  assert.equal(result.done, true);
-  assert.match(result.send.prompt, /github:a\/b#issue\/1, github:c\/d#issue\/2/);
+  result = await runBlockWatch(watcherCode(), githubIssueTool(() => responses.shift()), null, {
+    items: [watchItem("ses_a", blockers)]
+  });
+  assert.deepEqual(result, { state: { resolved: { ses_a: BLOCKED_AT } } });
+});
+test("block watcher checks several blocked sessions independently", async () => {
+  const calls = [];
+  const tools = githubIssueTool((args) => {
+    calls.push(args);
+    return args.issue_number === 1
+      ? { issue: { state: "open" } }
+      : { issue: { state: "closed", closed_at: "2026-12-27T12:00:00Z" } };
+  });
+  const result = await runBlockWatch(watcherCode(), tools, null, {
+    items: [
+      watchItem("ses_a", [{ path: "a/b", type: "issue", number: 1 }]),
+      watchItem("ses_b", [{ path: "c/d", type: "issue", number: 2 }])
+    ]
+  });
+  assert.deepEqual(result, { state: { resolved: { ses_b: BLOCKED_AT } } });
+  assert.equal(calls.length, 2);
+});
+test("block watcher keeps an already resolved session without reading it again", async () => {
+  const tools = { github: { issue_read: async () => { throw new Error("must not be called"); } } };
+  const state = { resolved: { ses_a: BLOCKED_AT } };
+  const result = await runBlockWatch(watcherCode(), tools, state, {
+    items: [watchItem("ses_a", [{ path: "owner/repo", type: "issue", number: 123 }])]
+  });
+  assert.deepEqual(result, { state: { resolved: { ses_a: BLOCKED_AT } } });
 });
 test("the built watcher template rejects unreplaced placeholders", () => {
   const raw = blockWatchTemplate();
-  assert.ok(raw.includes("__ITEMS__"));
-  assert.ok(raw.includes("__BLOCKED_AT__"));
   assert.ok(raw.includes("__MCP__"));
-  assert.ok(raw.includes("__WAKE_TEMPLATE__"));
+  assert.doesNotMatch(raw, /__ITEMS__|__BLOCKED_AT__|__WAKE_TEMPLATE__/);
   assert.match(wakeTemplate(), /\{refs\}/);
 });
 
