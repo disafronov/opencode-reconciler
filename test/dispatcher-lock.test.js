@@ -155,6 +155,20 @@ test("concurrent passes never enter the critical section together", async (t) =>
   }
 });
 
+// The last JSON protocol line on stdout, as a poller would read it.
+function ackOf(result) {
+  const lines = String(result.stdout || "").split("\n").filter(Boolean);
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    try {
+      const value = JSON.parse(lines[index]);
+      if (value && value.version === 1 && value.ack && typeof value.ack === "object") return value.ack;
+    } catch (err) {
+      // A diagnostic line, not the protocol.
+    }
+  }
+  return null;
+}
+
 test("a long-running owner keeps the lock", async (t) => {
   const box = sandbox(t);
   const owner = startDispatcher(box, 3000);
@@ -173,6 +187,27 @@ test("a long-running owner keeps the lock", async (t) => {
   const next = startDispatcher(box, 0);
   const nextResult = await next.done;
   assert.match(nextResult.stdout, /no poller-\* automation/);
+});
+
+test("a lock-busy pass republishes the last cached acknowledgement", async (t) => {
+  const box = sandbox(t);
+  fs.mkdirSync(box.state, { recursive: true });
+  const cached = JSON.stringify({
+    version: 1,
+    ack: { "poller-github": { "owner/repo#1": "2026-12-30T10:00:00Z" } },
+  });
+  fs.writeFileSync(path.join(box.state, "runner.json"), JSON.stringify({
+    processed: {},
+    ackCursor: 0,
+    lastAck: cached,
+  }));
+  const owner = startDispatcher(box, 3000);
+  await waitFor(() => calls(box).length === 1, "the owner to enter the critical section");
+  const contender = startDispatcher(box, 0);
+  const result = await contender.done;
+  assert.match(result.stdout, /another dispatcher pass is active/);
+  assert.deepEqual(ackOf(result), { "poller-github": { "owner/repo#1": "2026-12-30T10:00:00Z" } });
+  await owner.done;
 });
 
 test("an abruptly terminated owner does not wedge the lock", async (t) => {

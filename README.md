@@ -254,9 +254,12 @@ after the prompt was accepted, so a crash in between re-delivers that activity
 on the next pass (the API has no idempotency key). A missing ledger is a fresh
 start; a corrupt, unreadable or wrongly shaped one aborts the pass instead of
 being silently replaced. The ledger root also records the last pass timing
-(`lastPassStartedAt` in epoch milliseconds and `lastPassDurationMs`) without
-per-session duration data; an existing ledger keeps its delivered stamps while
-these fields are added on the next pass.
+(`lastPassStartedAt` in epoch milliseconds and `lastPassDurationMs`) and caches
+the last published acknowledgement document (`lastAck`) without per-session
+duration data; an existing ledger keeps its delivered stamps while these
+fields are added on the next pass. A lock-busy trigger republishes the cached
+`lastAck`, so a long pass overlapping the automation interval does not hide the
+previous pass's protocol line from the poller.
 
 The same bounded retention that keeps notification-origin work also keeps any
 queued work the current pass did not inspect - for example search-origin work
@@ -281,9 +284,11 @@ acknowledgements:
 Only entries that are still present in a poller queue and whose exact stamp
 the ledger records as delivered are acknowledged. Each poller reads the
 dispatcher's last output at the start of its next run and drops exactly the
-acknowledged entries; a missing dispatcher, an unavailable automation namespace, a
-truncated or stale acknowledgement all keep the queue - an entry is never
-dropped without an exact key and stamp match.
+acknowledged entries; a lock-busy dispatcher run republishes the cached
+`lastAck` from the ledger so an overlapping long pass does not replace the
+protocol line with an output-free run. A missing dispatcher, an unavailable
+automation namespace, a truncated or stale acknowledgement all keep the
+queue - an entry is never dropped without an exact key and stamp match.
 
 The poller publishes the status of its pass:
 

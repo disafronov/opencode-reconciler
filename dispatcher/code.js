@@ -556,14 +556,33 @@ function bindLock(lockName, busyMessage, errorLabel, onAcquired) {
   lock.listen({ path: lockName }, () => onAcquired(lock));
 }
 
+// A lock-busy trigger skips the pass, so its empty output would replace the
+// dispatcher's last protocol line. Republish the cached acknowledgement from
+// the ledger so the poller still sees the previous pass's delivery acks while
+// long passes overlap their triggers.
+function republishCachedAck() {
+  if (!fs.existsSync(LEDGER)) return;
+  let ledger;
+  try {
+    ledger = readLedger(LEDGER);
+  } catch (err) {
+    return;
+  }
+  if (typeof ledger.lastAck === "string" && ledger.lastAck) console.log(ledger.lastAck);
+}
+
 // The worktree lock nests inside the pass lock: a pass keeps its ledger
 // exclusive and keeps cleanup away while it provisions.
 function main() {
   bindLock(LOCK_NAME, "another dispatcher pass is active", "dispatcher lock failed", (passLock) => {
-    if (!passLock) return;
+    if (!passLock) {
+      republishCachedAck();
+      return;
+    }
     bindLock(WORKTREE_LOCK_NAME, "worktree coordination lock is busy", "worktree lock failed", (worktreeLock) => {
       try {
         if (worktreeLock) pass();
+        else republishCachedAck();
       } catch (err) {
         fail("dispatcher failed: " + (err && err.message ? err.message : err));
         reportFailure("dispatcher pass", err);
@@ -1560,18 +1579,20 @@ function pass() {
     }
   }
   reconcileBlockWatchers(active, skip, inventory);
-  recordPassMetrics();
+  recordPassMetrics(ack);
   // The machine protocol is published last, after the delivery ledger is
   // durable: a lost acknowledgement only delays a prune, while the next pass
-  // publishes the same entries again from the ledger. console.log is the
-  // automation's stdout; everything else goes to the journal or stderr.
+  // or a lock-busy republish publishes the same entries again from the
+  // ledger. console.log is the automation's stdout; everything else goes to
+  // the journal or stderr.
   if (ack) console.log(ack);
 }
 
-// Persist the pass timing at the ledger root. A missing ledger stays missing
-// (nothing has been acknowledged yet); a corrupt or unreadable one is never
-// replaced, since keeping it is what protects the delivered stamps.
-function recordPassMetrics() {
+// Persist the pass timing and the last published acknowledgement at the
+// ledger root. A missing ledger stays missing (nothing has been acknowledged
+// yet); a corrupt or unreadable one is never replaced, since keeping it is
+// what protects the delivered stamps.
+function recordPassMetrics(ack) {
   if (!fs.existsSync(LEDGER)) return;
   let ledger;
   try {
@@ -1583,6 +1604,7 @@ function recordPassMetrics() {
     lastPassStartedAt: PASS_STARTED_AT,
     lastPassDurationMs: Math.max(0, Date.now() - PASS_STARTED_AT)
   };
+  if (typeof ack === "string" && ack) metrics.lastAck = ack;
   try {
     writeLedgerAtomic(LEDGER, { ...ledger, ...metrics });
   } catch (err) {
