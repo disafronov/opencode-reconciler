@@ -14,6 +14,7 @@ const {
   createSession,
   drain,
   inbox,
+  lastUserText,
   listAutomations,
   messages,
   mockProvider,
@@ -222,44 +223,90 @@ test("a blocked reply stops recovery without a failure report", { timeout: 18000
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1);
 });
 
-test("a block watcher synthetic prompt leads to a new dispatcher result and is cleaned up", { timeout: 180000 }, async (t) => {
+test("a central block watcher wakes its blocked session and is cleaned up", { timeout: 180000 }, async (t) => {
   const box = sandbox(t);
   const mock = await mockProvider(t);
-  writeConfig(box, mock.url);
+  const stateFile = path.join(box.root, "github-state.json");
+  fs.writeFileSync(stateFile, JSON.stringify({ issue: { state: "open" } }));
+  writeConfig(box, mock.url, {
+    mcp: {
+      servers: {
+        github: {
+          type: "local",
+          command: [process.execPath, path.join(__dirname, "mock-github-mcp.js")],
+          environment: { MOCK_GITHUB_STATE: stateFile },
+          timeout: { startup: 30000 },
+        },
+      },
+    },
+  });
   const server = await startServer(t, box);
   await createSystemSession(server);
-  mock.script((body, index) => ({
-    text: index === 0 ? "blocked on upstream" : index === 1 ? BLOCKED : MARKER,
-  }));
+  // The reply depends on the prompt, so unrelated turns (failure reports on
+  // the system session) cannot consume the scripted sequence.
+  mock.script((body) => {
+    const text = lastUserText(body);
+    if (text.includes("Blocked item(s) are now closed")) return { text: MARKER };
+    if (text.includes("Review the assignment")) return { text: BLOCKED };
+    if (text.includes("automation failure")) return { text: "noted" };
+    return { text: "blocked on upstream" };
+  });
 
   const { session } = await ownedSession(server);
   const sinceRecovery = Date.now();
   runDispatcher(box, server);
   await drain(server, session.id, { since: sinceRecovery });
-  runDispatcher(box, server);
+
+  // The watcher is created once the mock GitHub MCP server is connected; a
+  // pass that runs before that reports the failure and the next pass retries.
+  let watcher = null;
+  await waitFor(async () => {
+    runDispatcher(box, server);
+    watcher = (await listAutomations(server)).find((entry) => entry.name === "block-watch-github") || null;
+    return Boolean(watcher);
+  }, "the central block watcher", 60000);
+  assert.equal(watcher.sessionID, "ses_system", "the watcher runs in the system session, not in the blocked worktree");
+  assert.deepEqual(watcher.action.args.items.map((item) => item.sessionID), [session.id]);
+  const blockedAt = watcher.action.args.items[0].blockedAt;
   assert.equal(readLedger(box).sessions[session.id].status, "blocked");
 
-  // The dispatcher owns real watchers; here the synthetic wake delivery is
-  // exercised directly and the session answers with the completed result.
-  const watcher = await createAutomation(server, {
-    name: "block-watch-test",
-    sessionID: session.id,
-    trigger: { type: "every", every: "15 seconds" },
-    action: {
-      type: "code",
-      code: "return { done: true, state: { woke: true }, send: { prompt: \"Blocked item closed\" } };",
-    },
-  });
-  const sinceWake = Date.now();
+  // The blocker is still open: running the watcher reports nothing resolved.
   await runAutomationNow(server, watcher.id);
+  await waitFor(async () => {
+    const entry = (await listAutomations(server)).find((item) => item.id === watcher.id);
+    return Boolean(entry && entry.runCount >= 1);
+  }, "the open blocker check");
+  let listed = (await listAutomations(server)).find((item) => item.id === watcher.id);
+  assert.deepEqual(listed.state && listed.state.resolved, {});
+
+  // Close the blocker after the block; the watcher reports the session resolved
+  // and the dispatcher delivers the wake prompt itself.
+  fs.writeFileSync(stateFile, JSON.stringify({ issue: { state: "closed", closed_at: new Date(blockedAt + 60000).toISOString() } }));
+  await runAutomationNow(server, watcher.id);
+  await waitFor(async () => {
+    const entry = (await listAutomations(server)).find((item) => item.id === watcher.id);
+    return Boolean(entry && entry.state && entry.state.resolved && entry.state.resolved[session.id] === blockedAt);
+  }, "the watcher to report the closed blocker");
+
+  const sinceWake = Date.now();
+  runDispatcher(box, server);
   await drain(server, session.id, { since: sinceWake });
   runDispatcher(box, server);
 
   const record = readLedger(box).sessions[session.id];
   assert.equal(record.status, "completed");
   assert.equal(recoveryMessages(await messages(server, session.id)).length, 1, "no extra recovery prompt was sent");
-  const remaining = await listAutomations(server);
-  assert.equal(remaining.some((entry) => entry.id === watcher.id), false, "the finished watcher is deleted");
+  const all = await messages(server, session.id);
+  assert.ok(
+    all.some((message) => message.type === "user" && message.metadata && message.metadata.blockWatch === true &&
+      /^Blocked item\(s\) are now closed:/.test(message.text || "")),
+    "the dispatcher delivers the wake prompt with its metadata",
+  );
+  assert.equal(
+    (await listAutomations(server)).some((entry) => entry.name === "block-watch-github"),
+    false,
+    "the central watcher is deleted once nothing is blocked",
+  );
 });
 
 test("a direct interactive message pauses recovery nudges", { timeout: 120000 }, async (t) => {
