@@ -45,14 +45,16 @@ const LEDGER = STATE_DIR + "/runner.json";
 const RECOVERY_LEDGER = STATE_DIR + "/nudger.json";
 const MAX_RECOVERY_RAW = "{{NUDGER_MAX_RECOVERY_PROMPTS:3}}";
 const MAX_ACTIONS = 3;
-// The block-watch automation sends this sentinel back to its session; its
-// message is synthetic (automation-sourced), not a user message.
-// A blocked session is woken by a synthetic message from its block-watch
-// automation (identified by the automation name prefix).
+// The dispatcher owns one central block-watch automation per MCP server. A
+// watcher runs in the system session (the permanently loaded automation
+// location), never in the blocked session: running it in that session's
+// Location would boot the worktree's plugins, LSP and MCP servers on every
+// tick. The automation only reports resolved sessions in its state; the
+// dispatcher itself delivers the wake prompt and owns that message.
 const BLOCK_WATCH_PREFIX = "block-watch-";
 // The mechanical GitHub watcher template owned by the dispatcher. The session
 // only returns the structured JSON result; the dispatcher renders a backend
-// template into a per-session automation and manages its lifecycle.
+// template into one automation per MCP server and manages its lifecycle.
 const BLOCK_WATCH_CODE = /* DISPATCHER_TEXT:watcher.github */ null;
 const WAKE_PROMPT = /* DISPATCHER_TEXT:wake */ null;
 const BLOCK_WATCH_INTERVAL = "{{BLOCK_WATCH_INTERVAL:10 minutes}}";
@@ -628,11 +630,12 @@ function cleanupStaleSessions(sessions, active, skip) {
   return removed;
 }
 
-// The dispatcher owns block-watch automations. A watcher is generated from a
-// validated blocked result and anchored to the blocked session; it runs the
-// mechanical template with the fixed MCP adapter and wake prompt, then stops.
-function watcherName(sessionID) {
-  return BLOCK_WATCH_PREFIX + sessionID;
+// The dispatcher owns central block-watch automations, one per MCP server.
+// Each runs the backend's static template in the system session's automation
+// location with the blocked items in its args; it records resolved sessions in
+// its state and never runs in a blocked session's Location.
+function blockWatcherName(mcp) {
+  return BLOCK_WATCH_PREFIX + mcp;
 }
 
 // The watcher template whose MCP namespace prefix matches the blocker's
@@ -647,7 +650,23 @@ function watcherTemplate(mcp) {
   return best ? best.template : null;
 }
 
-function watcherCode(sessionID, record) {
+// The code of one central watcher: the backend template with its static MCP
+// adapter bound. The blocked items travel in the automation args, so the code
+// itself never changes while the blocked set does.
+function watcherCode(mcp) {
+  const template = watcherTemplate(mcp);
+  if (!template) throw new Error("block watcher template missing for MCP server " + mcp);
+  const code = template.replace("__MCP__", JSON.stringify(mcp));
+  if (code.includes("__MCP__")) {
+    throw new Error("block watcher template placeholders were not replaced");
+  }
+  return code;
+}
+
+// One blocked record as a watcher item: the blockers plus the session and the
+// block instant closures are compared against. Throws when the record cannot
+// be watched by a backend template.
+function watcherItem(sessionID, record) {
   if (!Array.isArray(record.blockers) || record.blockers.length === 0) {
     throw new Error("blocked record has no blockers");
   }
@@ -655,33 +674,37 @@ function watcherCode(sessionID, record) {
   if (!record.blockers.every((blocker) => blocker.mcp === mcp)) {
     throw new Error("blocked record mixes MCP servers");
   }
-  const template = watcherTemplate(mcp);
-  if (!template) throw new Error("block watcher template missing for MCP server " + mcp);
-  const items = record.blockers.map((blocker) => ({
-    path: blocker.path,
-    type: blocker.type,
-    number: blocker.number,
-    display: blocker.mcp + ":" + blocker.path + "#" + blocker.type + "/" + blocker.number
-  }));
-  const code = template
-    .replace("__ITEMS__", JSON.stringify(items))
-    .replace("__BLOCKED_AT__", String(Number.isFinite(record.blockedAtMs) ? record.blockedAtMs : Date.now()))
-    .replace("__MCP__", JSON.stringify(mcp))
-    .replace("__WAKE_TEMPLATE__", JSON.stringify(WAKE_PROMPT));
-  if (code.includes("__ITEMS__") || code.includes("__BLOCKED_AT__") || code.includes("__MCP__") ||
-      code.includes("__WAKE_TEMPLATE__")) {
-    throw new Error("block watcher template placeholders were not replaced");
-  }
-  return code;
+  if (!watcherTemplate(mcp)) throw new Error("block watcher template missing for MCP server " + mcp);
+  return {
+    mcp,
+    item: {
+      sessionID,
+      blockedAt: Number.isFinite(record.blockedAtMs) ? record.blockedAtMs : 0,
+      blockers: record.blockers.map((blocker) => ({
+        path: blocker.path,
+        type: blocker.type,
+        number: blocker.number
+      }))
+    }
+  };
 }
 
-function desiredWatcher(sessionID, record) {
+// The reference text of a blocked record for the wake prompt.
+function blockerRefs(record) {
+  return record.blockers.map((blocker) =>
+    blocker.mcp + ":" + blocker.path + "#" + blocker.type + "/" + blocker.number).join(", ");
+}
+
+// The central watcher automation of one MCP server. It is anchored to the
+// system session, which supplies the permanently loaded automation location
+// the code action runs in.
+function desiredWatcher(mcp, items) {
   return {
-    name: watcherName(sessionID),
-    sessionID,
+    name: blockWatcherName(mcp),
+    sessionID: SYSTEM_SESSION,
     trigger: { type: "every", every: BLOCK_WATCH_INTERVAL },
     expires: BLOCK_WATCH_EXPIRES,
-    action: { type: "code", code: watcherCode(sessionID, record) }
+    action: { type: "code", code: watcherCode(mcp), args: { items } }
   };
 }
 
@@ -689,14 +712,17 @@ function watcherMatches(entry, desired) {
   return Boolean(entry && entry.name === desired.name && entry.sessionID === desired.sessionID &&
     entry.status === "active" &&
     entry.trigger && entry.trigger.type === "every" && entry.trigger.every === desired.trigger.every &&
-    entry.action && entry.action.type === "code" && entry.action.code === desired.action.code);
+    entry.action && entry.action.type === "code" && entry.action.code === desired.action.code &&
+    JSON.stringify(entry.action.args || null) === JSON.stringify(desired.action.args));
 }
 
-// Converge block-watch automations against the recovery ledger. Active
-// sessions are never touched: their watcher creation/cleanup is deferred until
-// they become inactive. Sessions in `skip` received new work or were removed,
-// so their watchers are deleted once the session is inactive.
-function reconcileBlockWatchers(active, skip, inventory) {
+// Converge the central block-watch automations against the recovery ledger and
+// deliver the wakes a watcher reported. A watcher never wakes a session by
+// itself: it records resolved sessions in its state and the dispatcher sends
+// the wake prompt, so resuming a session stays an explicit dispatcher action.
+// Legacy per-session `block-watch-<sessionID>` automations match no desired
+// name and are removed on the first pass.
+function reconcileBlockWatchers(skip, inventory) {
   let records;
   try {
     records = loadRecoveryRecords().records;
@@ -721,43 +747,103 @@ function reconcileBlockWatchers(active, skip, inventory) {
   const known = new Set();
   const canCheckInventory = Boolean(inventory && inventory.ok === true && Array.isArray(inventory.sessions));
   if (canCheckInventory) for (const session of inventory.sessions) if (session && session.id) known.add(session.id);
+  const save = () => { if (!DRY) writeLedgerAtomic(RECOVERY_LEDGER, { sessions: records }); };
 
-  const candidates = automations.filter((entry) =>
-    entry && typeof entry.id === "string" && entry.id &&
-    typeof entry.name === "string" && entry.name.indexOf(BLOCK_WATCH_PREFIX) === 0 &&
-    typeof entry.sessionID === "string" && OWNED_SESSION_PATTERN.test(entry.sessionID));
-  const bySession = new Map();
-  for (const entry of candidates) {
-    if (!bySession.has(entry.sessionID)) bySession.set(entry.sessionID, []);
-    bySession.get(entry.sessionID).push(entry);
-  }
-
-  const desiredBySession = new Map();
-  for (const [sessionID, record] of Object.entries(records)) {
-    if (!OWNED_SESSION_PATTERN.test(sessionID)) continue;
-    if (activeNow[sessionID]) continue;
-    if (skip.has(sessionID)) continue;
-    if (canCheckInventory && !known.has(sessionID)) continue;
-    if (record && record.status === "blocked" && Array.isArray(record.blockers) && record.blockers.length > 0) {
-      try {
-        desiredBySession.set(sessionID, desiredWatcher(sessionID, record));
-      } catch (err) {
-        reportFailure("build block watcher", err, sessionID);
-      }
+  // Resolutions reported by the watchers' state, keyed by session.
+  const resolvedBySession = new Map();
+  for (const entry of automations) {
+    if (!entry || typeof entry.name !== "string" || entry.name.indexOf(BLOCK_WATCH_PREFIX) !== 0) continue;
+    const resolved = entry.state && typeof entry.state === "object" && !Array.isArray(entry.state)
+      ? entry.state.resolved
+      : undefined;
+    if (!resolved || typeof resolved !== "object" || Array.isArray(resolved)) continue;
+    for (const [sessionID, blockedAt] of Object.entries(resolved)) {
+      if (!resolvedBySession.has(sessionID)) resolvedBySession.set(sessionID, blockedAt);
     }
   }
 
-  const sessionIDs = new Set([...bySession.keys(), ...desiredBySession.keys()]);
-  for (const sessionID of sessionIDs) {
-    if (activeNow[sessionID]) continue;
-    let existing = bySession.get(sessionID) || [];
-    if (skip.has(sessionID)) existing = existing;
-    const desired = desiredBySession.get(sessionID);
+  // Deliver one wake per blocked record whose watcher reported it resolved.
+  let woke = false;
+  for (const [sessionID, record] of Object.entries(records)) {
+    if (!record || record.status !== "blocked") continue;
+    if (!OWNED_SESSION_PATTERN.test(sessionID)) continue;
+    if (record.wakeMessageId) continue;
+    if (!Array.isArray(record.blockers) || record.blockers.length === 0) continue;
+    if (skip.has(sessionID)) continue;
+    if (Object.prototype.hasOwnProperty.call(activeNow, sessionID)) continue;
+    if (canCheckInventory && !known.has(sessionID)) continue;
+    let built;
+    try {
+      built = watcherItem(sessionID, record);
+    } catch (err) {
+      reportFailure("wake blocked session", err, sessionID);
+      continue;
+    }
+    if (resolvedBySession.get(sessionID) !== built.item.blockedAt) continue;
+    const id = promptID(sessionID, "unblock:" + built.item.blockedAt, 0);
+    try {
+      const accepted = data(api("post", "/api/session/" + sessionID + "/prompt", {
+        id,
+        text: fillPlaceholders(WAKE_PROMPT, { refs: blockerRefs(record) }),
+        metadata: { blockWatch: true },
+        resume: true
+      }), "wake prompt", false);
+      if (accepted.id !== id) throw new Error("unexpected wake prompt ID");
+      record.wakeMessageId = id;
+      woke = true;
+      save();
+      log("woke " + sessionID + " after " + blockerRefs(record));
+    } catch (err) {
+      reportFailure("wake " + sessionID, err, blockerRefs(record));
+    }
+  }
+  // Desired watcher items: every blocked, not-yet-woken record with a known
+  // session. Active sessions stay in the items (their wake is deferred above)
+  // so the automation is not churned while they run; `skip` sessions received
+  // new work or were removed and are dropped.
+  const itemsByMcp = new Map();
+  for (const [sessionID, record] of Object.entries(records)) {
+    if (!OWNED_SESSION_PATTERN.test(sessionID)) continue;
+    if (!record || record.status !== "blocked") continue;
+    if (record.wakeMessageId) continue;
+    if (!Array.isArray(record.blockers) || record.blockers.length === 0) continue;
+    if (skip.has(sessionID)) continue;
+    if (canCheckInventory && !known.has(sessionID)) continue;
+    let built;
+    try {
+      built = watcherItem(sessionID, record);
+    } catch (err) {
+      reportFailure("build block watcher", err, sessionID);
+      continue;
+    }
+    if (!itemsByMcp.has(built.mcp)) itemsByMcp.set(built.mcp, []);
+    itemsByMcp.get(built.mcp).push(built.item);
+  }
+  const desiredByName = new Map();
+  for (const [mcp, items] of itemsByMcp) {
+    // Deterministic order keeps the args equal across passes.
+    items.sort((left, right) =>
+      left.sessionID < right.sessionID ? -1 : left.sessionID > right.sessionID ? 1 : 0);
+    desiredByName.set(blockWatcherName(mcp), desiredWatcher(mcp, items));
+  }
+
+  const candidates = automations.filter((entry) =>
+    entry && typeof entry.id === "string" && entry.id &&
+    typeof entry.name === "string" && entry.name.indexOf(BLOCK_WATCH_PREFIX) === 0);
+  const byName = new Map();
+  for (const entry of candidates) {
+    if (!byName.has(entry.name)) byName.set(entry.name, []);
+    byName.get(entry.name).push(entry);
+  }
+  const names = new Set([...byName.keys(), ...desiredByName.keys()]);
+  for (const name of names) {
+    const existing = byName.get(name) || [];
+    const desired = desiredByName.get(name);
     try {
       if (!desired) {
         for (const entry of existing) {
           api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
-          log("deleted block watcher " + entry.id + " for " + sessionID);
+          log("deleted block watcher " + entry.id + " " + name);
         }
         continue;
       }
@@ -768,14 +854,14 @@ function reconcileBlockWatchers(active, skip, inventory) {
           continue;
         }
         api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
-        log("deleted block watcher " + entry.id + " for " + sessionID);
+        log("deleted block watcher " + entry.id + " " + name);
       }
       if (!kept) {
         api("post", "/api/experimental/automation", desired);
-        log("created block watcher " + desired.name + " for " + sessionID);
+        log("created block watcher " + desired.name);
       }
     } catch (err) {
-      reportFailure("reconcile block watcher", err, sessionID);
+      reportFailure("reconcile block watcher", err, name);
     }
   }
 }
@@ -1068,32 +1154,38 @@ function convergeModel(sessionID, session, model) {
   return true;
 }
 
-function deliver(sessionID, entry, policy, automations) {
+function deliver(sessionID, entry, policy) {
   if (Object.prototype.hasOwnProperty.call(activeSessions(), sessionID)) return false;
-  deleteSessionBlockWatchers(automations, sessionID);
   api("post", "/api/session/" + sessionID + "/prompt", {
     text: taskPrompt(entry, policy),
     metadata: { dispatch: { key: entry.key, stamp: entry.stamp } },
     resume: true
   });
+  resetRecoveryRecord(sessionID);
   return true;
 }
 
-// Delete any block-watch automations anchored to a session before new work is
-// delivered. The session is inactive at this point; an old watcher must not
-// wake it while it works on the new assignment.
-function deleteSessionBlockWatchers(automations, sessionID) {
-  if (!Array.isArray(automations)) return;
-  for (const entry of automations) {
-    if (!entry || typeof entry.id !== "string" || !entry.id ||
-        typeof entry.name !== "string" || entry.name.indexOf(BLOCK_WATCH_PREFIX) !== 0 ||
-        entry.sessionID !== sessionID) continue;
-    try {
-      api("delete", "/api/experimental/automation/" + encodeURIComponent(entry.id));
-      log("deleted block watcher " + entry.id + " for " + sessionID);
-    } catch (err) {
-      reportFailure("delete block watcher", err, entry.name);
-    }
+// A delivered assignment supersedes the recovery record of the previous task.
+// The record is dropped so the next recovery pass gives the new assignment a
+// fresh budget and never skips the session under the previous task's settled
+// watermark.
+function resetRecoveryRecord(sessionID) {
+  let ledger;
+  try {
+    ledger = readLedger(RECOVERY_LEDGER);
+  } catch {
+    // A corrupt ledger is reported by recovery; never overwrite it here.
+    return;
+  }
+  const records = ledger.sessions;
+  if (!records || typeof records !== "object" || Array.isArray(records)) return;
+  if (!Object.prototype.hasOwnProperty.call(records, sessionID)) return;
+  delete records[sessionID];
+  if (DRY) return;
+  try {
+    writeLedgerAtomic(RECOVERY_LEDGER, { sessions: records });
+  } catch (err) {
+    reportFailure("reset recovery record", err, sessionID);
   }
 }
 
@@ -1133,12 +1225,16 @@ function owned(session) {
     !session.time?.archived && OWNED_SESSION_PATTERN.test(session.id);
 }
 
-// A block-watch automation wakes its session with a synthetic message whose
-// text starts with the unblock sentinel.
+// A blocked session is woken by a dispatcher-delivered prompt (metadata
+// blockWatch) or, in ledgers from before the central watcher, by a synthetic
+// message from a per-session block-watch automation (identified by the
+// automation name prefix).
 function isUnblockWake(message) {
-  if (!message || message.type !== "synthetic") return false;
+  if (!message || typeof message.metadata !== "object" || !message.metadata) return false;
+  if (message.metadata.blockWatch === true) return true;
+  if (message.type !== "synthetic") return false;
   const metadata = message.metadata;
-  if (!metadata || typeof metadata !== "object" || metadata.source !== "automation") return false;
+  if (metadata.source !== "automation") return false;
   const automation = metadata.automation;
   return Boolean(automation && typeof automation === "object" &&
     typeof automation.name === "string" && automation.name.indexOf(BLOCK_WATCH_PREFIX) === 0);
@@ -1261,7 +1357,7 @@ function finalResult(messages, task, wake) {
   if (assistantIndex === -1 || assistantIndex >= taskIndex) {
     return { error: "no assistant reply for this assignment" };
   }
-  if (messages.slice(0, assistantIndex).some((m) => m.type === "user")) {
+  if (messages.slice(0, assistantIndex).some((m) => m.type === "user" && !isUnblockWake(m))) {
     return { error: "no assistant reply after the latest prompt" };
   }
   if (wake && assistantIndex > messages.indexOf(wake)) {
@@ -1332,6 +1428,8 @@ function loadRecoveryRecords() {
         record.recoveryPrompts < 0 || !["tracking", "blocked", "completed", "exhausted"].includes(record.status) ||
         (record.lastWake !== undefined && (typeof record.lastWake !== "string" || !record.lastWake)) ||
         (record.resultMessageId !== undefined && (typeof record.resultMessageId !== "string" || !record.resultMessageId)) ||
+        (record.wakeMessageId !== undefined && (typeof record.wakeMessageId !== "string" || !record.wakeMessageId)) ||
+        (record.observedUpdated !== undefined && (typeof record.observedUpdated !== "number" || !Number.isFinite(record.observedUpdated))) ||
         (record.blockedAtMs !== undefined && (typeof record.blockedAtMs !== "number" || !Number.isFinite(record.blockedAtMs)))) {
       throw new Error("ledger corrupt: recovery record");
     }
@@ -1377,6 +1475,16 @@ function recoverSessions(sessions, active, skip) {
     if (actions >= MAX_ACTIONS) break;
     if (!session || typeof session.id !== "string") throw new Error("invalid session inventory");
     if (skip.has(session.id) || !owned(session) || Object.prototype.hasOwnProperty.call(active, session.id)) continue;
+    // A completed or exhausted assignment stays settled until the session
+    // changes: the inventory's time.updated is the cheap signal (a listing
+    // read never boots a Location), so an unchanged session costs no API call
+    // per pass - a pass otherwise rereads every historical session forever.
+    const settled = records[session.id];
+    if (settled && (settled.status === "completed" || settled.status === "exhausted") &&
+        typeof settled.observedUpdated === "number" &&
+        session.time && session.time.updated === settled.observedUpdated) {
+      continue;
+    }
     // A session can outlive its checkout. Reading it still works, but a prompt
     // is rejected (404) and retrying every pass only repeats the failure.
     const directory = session.location && session.location.directory;
@@ -1394,10 +1502,10 @@ function recoverSessions(sessions, active, skip) {
       const task = messages.find(isTask);
       const taskIndex = task ? messages.indexOf(task) : messages.length;
       const wake = messages.slice(0, taskIndex).find(isUnblockWake) || null;
-      // A newer non-recovery user message is direct human conversation, not a
-      // dispatched assignment: leave the session to the human until the next
-      // assignment arrives.
-      const newestUser = messages.find(m => m.type === "user" && !recoveryMessage(m));
+      // A newer non-recovery, non-wake user message is direct human
+      // conversation, not a dispatched assignment: leave the session to the
+      // human until the next assignment arrives.
+      const newestUser = messages.find(m => m.type === "user" && !recoveryMessage(m) && !isUnblockWake(m));
       if (task && newestUser && newestUser !== task) {
         log("interactive input is newer than the assignment; skipping recovery: " + session.id);
         continue;
@@ -1410,6 +1518,15 @@ function recoverSessions(sessions, active, skip) {
         taskId, recoveryPrompts: 0, status: "tracking", nativeWake: null
       };
       records[session.id] = record;
+      if (record.status === "completed" || record.status === "exhausted") {
+        // Record the inspected session revision so later passes skip it until
+        // the session changes; legacy records get the mark on their first read.
+        const updated = current.time && current.time.updated;
+        if (typeof updated === "number" && record.observedUpdated !== updated) {
+          record.observedUpdated = updated;
+          save();
+        }
+      }
       if (record.status === "completed") continue;
       if (record.status === "exhausted") {
         if (!DRY) {
@@ -1475,10 +1592,13 @@ function recoverSessions(sessions, active, skip) {
           if (outcome.result.status === "completed") {
             record.status = "completed";
             record.resultMessageId = outcome.assistantId;
+            const updated = fresh.time && fresh.time.updated;
+            if (typeof updated === "number") record.observedUpdated = updated;
             delete record.pendingPrompt;
             delete record.blockers;
             delete record.blockedAtMs;
             delete record.resultError;
+            delete record.wakeMessageId;
             save();
             log("session reported completed: " + session.id);
             continue;
@@ -1489,6 +1609,7 @@ function recoverSessions(sessions, active, skip) {
           record.resultMessageId = outcome.assistantId;
           delete record.pendingPrompt;
           delete record.resultError;
+          delete record.wakeMessageId;
           save();
           log("session reported blocked: " + session.id);
           continue;
@@ -1507,6 +1628,8 @@ function recoverSessions(sessions, active, skip) {
       if (record.recoveryPrompts >= max && !record.pendingPrompt) {
         record.status = "exhausted";
         record.lastOutcome = current.outcome || "unfinished";
+        const updated = fresh.time && fresh.time.updated;
+        if (typeof updated === "number") record.observedUpdated = updated;
         save();
         const message = EXHAUSTED.replace(/\{(\w+)\}/g, (_, key) =>
           ({ session: session.id, task: taskId, attempts: record.recoveryPrompts, outcome: record.lastOutcome })[key]);
@@ -1578,7 +1701,7 @@ function pass() {
       recoveryReports.flushFailures();
     }
   }
-  reconcileBlockWatchers(active, skip, inventory);
+  reconcileBlockWatchers(skip, inventory);
   recordPassMetrics(ack);
   // The machine protocol is published last, after the delivery ledger is
   // durable: a lost acknowledgement only delays a prune, while the next pass
@@ -1706,7 +1829,7 @@ function dispatch(list, active, skip) {
           if (moveToWorktree(sessionID, repo, entry, existing.location?.directory) === null) continue;
         }
         convergeModel(sessionID, existing, model);
-        if (!deliver(sessionID, entry, policy, list)) continue;
+        if (!deliver(sessionID, entry, policy)) continue;
         log("delivered to " + sessionID + " " + entry.title);
       } else {
         const repo = projectDirectory(entry, true);
@@ -1721,7 +1844,7 @@ function dispatch(list, active, skip) {
             normalizeDirectory(actual.location.directory) !== directory) {
           throw new Error("session creation did not return the expected worktree");
         }
-        if (!deliver(sessionID, entry, policy, list)) continue;
+        if (!deliver(sessionID, entry, policy)) continue;
         log("started " + sessionID + " " + entry.title + " in " + directory);
       }
       // Do not recover the previous task or wake the just-delivered prompt.

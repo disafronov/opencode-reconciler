@@ -461,34 +461,49 @@ the recovery budget. Active sessions (present in `/api/session/active`,
 including pending human questions/forms) are never touched. For inactive
 sessions the turn outcome is ignored: a valid `completed` JSON result stops
 recovery for the assignment, a valid `blocked` result creates dispatcher-owned
-watchers, and any missing or invalid result is nudged.
+watchers, and any missing or invalid result is nudged. A settled assignment
+(`completed` or `exhausted`) records the session's `time.updated` revision
+(`observedUpdated`) and is not read again while the inventory - whose listing
+does not boot a Location - shows the same revision, so the pass does not reread
+every historical session forever. A newly dispatched assignment drops the
+previous recovery record, and any newer session activity reopens the settled
+session for one inspection.
 
 ### Dispatcher-owned block watching
 
 The dispatcher creates and owns the `block-watch-*` automations from the
 validated `dispatcher.blocked` list; sessions only return data and never
-generate automation code. One watcher is created per blocked session, anchored
-to that session, with a deterministic `block-watch-<sessionID>` name and a
-backend-specific static mechanical code-action template selected by the
-blocker's MCP namespace prefix. The template is rendered with the configured
-MCP server name (`POLLER_GITHUB_MCP_SERVER`, default `github`), the watch
-interval (`BLOCK_WATCH_INTERVAL`, default `10 minutes`) and the baseline block
-time. The GitHub template (`dispatcher/watcher.github.js`) runs with no model:
-it derives `owner`/`repo` from each generic blocker item, reads each item
-through the GitHub MCP `issue_read` tool and waits until every item has
-`state: "closed"` with `closed_at` at or after the baseline. A merged pull
-request is closed; a closure before the block is ignored, so re-blocking on an
-already resolved item cannot loop. Adding another MCP backend requires only its
-watcher template file and one entry in the dispatcher's prefix mapping.
+generate automation code. One central watcher is created per MCP server, named
+`block-watch-<mcp>` and anchored to the system session so its code action runs
+in the always-loaded automation location - never in a blocked session's
+Location, which would boot that worktree's plugins, LSP and MCP servers on
+every tick. The blocked items (session id, baseline block time and blockers)
+travel in the automation `args`, and a backend-specific static mechanical
+code-action template is selected by the blocker's MCP namespace prefix. The
+template is bound to the configured MCP server name
+(`POLLER_GITHUB_MCP_SERVER`, default `github`); the watch interval
+(`BLOCK_WATCH_INTERVAL`, default `10 minutes`) and expiry are deployment
+parameters. The GitHub template (`dispatcher/watcher.github.js`) runs with no
+model: it derives `owner`/`repo` from each blocker, reads each item through
+the GitHub MCP `issue_read` tool and records the sessions whose every item is
+`state: "closed"` with `closed_at` at or after the baseline in its `state`. A
+merged pull request is closed; a closure before the block is ignored, so
+re-blocking on an already resolved item cannot loop. Adding another MCP
+backend requires only its watcher template file and one entry in the
+dispatcher's prefix mapping.
 
-When every item closes after the baseline, the watcher sends one synthetic
-synthetic wake prompt to its session and stops. The session re-reads
-the assignment and returns the next dispatcher JSON result. The dispatcher
-converges watcher automations against the recovery ledger: it keeps a matching
-active watcher, replaces mismatched or finished ones, deletes watchers for
-completed, removed or reassigned sessions, and never touches a watcher while its
-session is active. Watcher errors are reported to the system session and
-retried on the next pass. The dispatcher never inspects GitHub itself.
+The watcher never sends a prompt. The dispatcher reads the reported
+resolutions and delivers one wake prompt per blocked record itself
+(`metadata.blockWatch`), so resuming a session stays an explicit dispatcher
+action. The session re-reads the assignment and returns the next dispatcher
+JSON result. The ledger records the wake message id and clears it when a new
+blocked result arrives. The dispatcher converges watcher automations against
+the recovery ledger: it keeps a matching active watcher, replaces mismatched
+or finished ones, deletes watchers with no blocked items (including legacy
+per-session `block-watch-<sessionID>` automations), defers a wake while the
+session is active or skipped, and reuses the durable wake prompt id on retry.
+Watcher errors are reported to the system session and retried on the next
+pass. The dispatcher never inspects GitHub itself.
 `NUDGER_MAX_RECOVERY_PROMPTS` defaults to 3; set it in the reconciler
 environment, with 0 disabling extra prompts. Exhaustion is persisted per
 assignment in `nudger.json` and reported once to the system session; new
