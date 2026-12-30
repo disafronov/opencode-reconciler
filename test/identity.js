@@ -12,6 +12,7 @@ const MAINTAINER_LOGIN = "disafronov";
 const OPENCODE_PASSWORD = "test-password";
 
 // Mandatory deployment parameters in the shape the payload renderers expect.
-const TEST_PARAMETERS = { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN };
+// The sandbox runs the dispatcher against the CLI stand-in, never HTTP.
+const TEST_PARAMETERS = { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN, API_TRANSPORT: "cli" };
 
 module.exports = { BOT_LOGIN, BOT_EMAIL, MAINTAINER_LOGIN, OPENCODE_PASSWORD, TEST_PARAMETERS };
