@@ -390,8 +390,10 @@ test("a delivered pass records timing metrics at the ledger root", (t) => {
   assert.equal(typeof ledger.lastPassDurationMs, "number");
   assert.ok(Number.isFinite(ledger.lastPassDurationMs));
   assert.ok(ledger.lastPassDurationMs >= 0);
-  // Only pass timing is added: no per-session duration data.
-  assert.deepEqual(Object.keys(ledger).sort(), ["ackCursor", "lastPassDurationMs", "lastPassStartedAt", "processed"]);
+  // Only pass timing and the cached protocol line are added: no per-session
+  // duration data.
+  assert.deepEqual(Object.keys(ledger).sort(), ["ackCursor", "lastAck", "lastPassDurationMs", "lastPassStartedAt", "processed"]);
+  assert.equal(ledger.lastAck, JSON.stringify({ version: 1, ack: ackOf(result) }));
 });
 
 test("a legacy ledger migrates without losing delivered stamps", (t) => {
