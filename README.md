@@ -125,6 +125,12 @@ on the OpenCode server. After upgrading from the old dispatcher identity, the
 old `ses_dispatcher` session may remain in the workspace: it is neither
 migrated nor deleted. The reconciler manages only the system session.
 
+### API transport
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `API_TRANSPORT` | `auto` | How the dispatcher calls the server: `auto` uses the persistent HTTP connection when `OPENCODE_PASSWORD` and worker threads exist, `cli` forces the `opencode api` CLI per call (the unit harness), `http` requires the HTTP path. |
+
 ### Block watching
 
 | Variable | Default | Purpose |
@@ -212,11 +218,20 @@ pending report is retried on later passes, even healthy ones, and moves to the
 delivered fingerprints only after the delivery succeeded; identical failures
 are deduplicated.
 
+The dispatcher reaches the API over one persistent keep-alive HTTP connection
+authenticated with `OPENCODE_PASSWORD`; a worker thread bridges the socket I/O
+while the program stays synchronous. This replaces one `opencode` CLI process
+per call (about 250 ms each): `API_TRANSPORT` selects `auto` (default, HTTP
+when the password and worker threads exist), `cli` (spawn `opencode api` per
+call, used by the unit harness's fake binary) or `http` (require HTTP; the
+integration suite renders this so the real path is exercised).
+
 A request that never reached the server is retried before it counts as a
-failure: the CLI fails while resolving the connection when a busy server misses
-its short health probe or answers it with 503, and `API_RETRY_DELAYS_MS`
-(default `2000,4000`) lists the waits in milliseconds between attempts. An
-answered error (for example an HTTP 500) is never retried.
+failure: with the CLI, a busy server misses its short health probe or answers
+it with 503; with HTTP, connection-refused/reset (a reset socket is only
+retried for a read) does the same, and a 503 answer to a read is retried too.
+`API_RETRY_DELAYS_MS` (default `2000,4000`) lists the waits in milliseconds
+between attempts. An answered error (for example an HTTP 500) is never retried.
 
 The GitHub poller is a code automation: a run returns at most one `send`, so
 distinct failures are queued in the automation state and handed off one per

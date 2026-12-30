@@ -365,6 +365,7 @@ function runDispatcher(box, server, options = {}) {
   fs.mkdirSync(worktrees, { recursive: true });
   const rendered = renderParameters(command, {
     OPENCODE_SERVER: server.base,
+    API_TRANSPORT: "http",
     DISPATCH_STATE_DIR: box.state,
     DISPATCH_WORKTREE_ROOT: worktrees,
     ...(options.maxRecoveryPrompts === undefined
