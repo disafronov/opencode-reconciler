@@ -624,6 +624,9 @@ const DISPATCH_TIME = { created: 1, busy: 2, idle: 3, updated: 3 };
 const COMPLETED_RESULT = JSON.stringify({ dispatcher: { status: "completed" } });
 const BLOCKER = { mcp: "github", path: "owner/repo", type: "issue", number: 123 };
 const BLOCKED_RESULT = JSON.stringify({ dispatcher: { status: "blocked", blocked: [BLOCKER] } });
+// A session revision (time.updated) newer than DISPATCH_TIME: the session
+// changed since the previous pass inspected it.
+const NEXT_TIME = { created: 1, busy: 2, idle: 3, updated: 9 };
 
 function nudgerApi(overrides = {}, state = {}) {
   const session = { id: DISPATCH_ID, title: "owner/repo#1: work", time: DISPATCH_TIME, outcome: "succeeded", ...state.session };
@@ -909,7 +912,7 @@ test("dispatcher deletes its watcher when the assignment completes", () => {
   const second = runNudger(files, nudgerApi({
     "get /api/experimental/automation": () => ({ data: [watcher] }),
     ["delete /api/experimental/automation/" + watcher.id]: () => { deleted.push(watcher.id); return {}; }
-  }, { messages: resultMessages(COMPLETED_RESULT) }));
+  }, { messages: resultMessages(COMPLETED_RESULT), session: { time: NEXT_TIME } }));
   assert.equal(recoveryCalls(second.calls).length, 0);
   assert.deepEqual(deleted, [watcher.id]);
   assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].status, "completed");
@@ -974,7 +977,7 @@ test("dispatcher ignores a blocked result that is superseded by a wake and new r
   const result = runNudger(files, nudgerApi({
     "get /api/experimental/automation": () => ({ data: [watcher] }),
     ["delete /api/experimental/automation/" + watcher.id]: () => { deleted.push(watcher.id); return {}; }
-  }, { messages }));
+  }, { messages, session: { time: NEXT_TIME } }));
   assert.equal(recoveryCalls(result.calls).length, 0);
   assert.deepEqual(deleted, [watcher.id]);
   assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].status, "completed");
@@ -993,7 +996,7 @@ test("dispatcher nudges when a wake produced no new assistant result", () => {
     { id: "msg_task", type: "user", text: "do work", metadata: { dispatch: true }, time: { created: 1 } }
   ];
   const accept = {["post " + DISPATCH_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })};
-  const result = runNudger(files, nudgerApi(accept, { messages }));
+  const result = runNudger(files, nudgerApi(accept, { messages, session: { time: NEXT_TIME } }));
   assert.equal(recoveryCalls(result.calls).length, 1);
   assert.match(recoveryCalls(result.calls)[0].payload.text, /no assistant reply after the unblock prompt/);
 });
@@ -1001,7 +1004,7 @@ test("dispatcher updates a blocked result with a new blocker list and watcher", 
   const files = new Map();
   runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
   const nextBlocked = JSON.stringify({ dispatcher: { status: "blocked", blocked: [{ mcp: "github", path: "owner/repo", type: "pull_request", number: 9 }] } });
-  const result = runNudger(files, nudgerApi({}, { messages: resultMessages(nextBlocked, { assistantId: "msg_answer2", completed: 7 }) }));
+  const result = runNudger(files, nudgerApi({}, { messages: resultMessages(nextBlocked, { assistantId: "msg_answer2", completed: 7 }), session: { time: NEXT_TIME } }));
   const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
   assert.equal(record.status, "blocked");
   assert.deepEqual(record.blockers, [{ mcp: "github", path: "owner/repo", type: "pull_request", number: 9 }]);
@@ -1118,7 +1121,7 @@ test("dispatcher treats its own wake prompt as an unblock wake, not interactive 
   ];
   const result = runNudger(files, nudgerApi({
     ["post " + DISPATCH_ENDPOINT + "/prompt"]: () => { throw new Error("must not nudge"); }
-  }, { messages }));
+  }, { messages, session: { time: NEXT_TIME } }));
   assert.equal(recoveryCalls(result.calls).length, 0);
   assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].status, "completed");
 });
@@ -1136,7 +1139,7 @@ test("dispatcher nudges when its own wake produced no new assistant result", () 
     { id: "msg_task", type: "user", text: "do work", metadata: { dispatch: true }, time: { created: 1 } }
   ];
   const accept = { ["post " + DISPATCH_ENDPOINT + "/prompt"]: (payload) => ({ data: { id: payload.id } }) };
-  const result = runNudger(files, nudgerApi(accept, { messages }));
+  const result = runNudger(files, nudgerApi(accept, { messages, session: { time: NEXT_TIME } }));
   assert.equal(recoveryCalls(result.calls).length, 1);
   assert.match(recoveryCalls(result.calls)[0].payload.text, /no assistant reply after the unblock prompt/);
 });
@@ -1157,7 +1160,7 @@ test("dispatcher clears the wake marker when a new blocked result arrives", () =
     wake,
     { id: "msg_task", type: "user", text: "do work", metadata: { dispatch: true }, time: { created: 1 } }
   ];
-  const result = runNudger(files, nudgerApi({}, { messages }));
+  const result = runNudger(files, nudgerApi({}, { messages, session: { time: NEXT_TIME } }));
   const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
   assert.equal(record.status, "blocked");
   assert.equal(record.wakeMessageId, undefined);
@@ -1222,6 +1225,34 @@ test("dispatcher rereads a completed session after new activity", () => {
   const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
   assert.equal(record.taskId, "msg_new");
   assert.equal(record.status, "tracking");
+});
+test("dispatcher skips a blocked session whose revision is unchanged", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
+  assert.equal(record.status, "blocked");
+  assert.equal(record.observedUpdated, 3);
+  const again = runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  assert.equal(
+    again.calls.some((call) => call.endpoint.indexOf(DISPATCH_ENDPOINT) === 0),
+    false,
+    "a blocked session whose revision did not change is not read",
+  );
+});
+test("dispatcher rereads a blocked session after new activity", () => {
+  const files = new Map();
+  runNudger(files, nudgerApi({}, { messages: resultMessages(BLOCKED_RESULT) }));
+  const result = runNudger(files, nudgerApi({}, {
+    messages: resultMessages(COMPLETED_RESULT, { assistantId: "msg_answer2", completed: 10 }),
+    session: { time: NEXT_TIME }
+  }));
+  assert.equal(recoveryCalls(result.calls).length, 0);
+  assert.equal(JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID].status, "completed");
+});
+test("dispatcher asks for active sessions once before acting and once before applying a result", () => {
+  const result = runNudger(new Map(), nudgerApi({}, { messages: resultMessages(COMPLETED_RESULT) }));
+  const activeCalls = result.calls.filter((call) => call.endpoint === "/api/session/active").length;
+  assert.equal(activeCalls, 4);
 });
 test("dispatcher zero limit and invalid limit", () => {
   const zero = runNudger(new Map(), nudgerApi(), { NUDGER_MAX_RECOVERY_PROMPTS: "0" });
@@ -1374,7 +1405,7 @@ test("dispatcher resets a blocked assignment when a new task arrives", () => {
     { type: "user", id: "msg_new", text: "new task", metadata: { dispatch: true } }
   ];
   const accept = {["post " + DISPATCH_ENDPOINT + "/prompt"]: p => ({ data: { id: p.id } })};
-  const result = runNudger(files, nudgerApi(accept, { messages: fresh }));
+  const result = runNudger(files, nudgerApi(accept, { messages: fresh, session: { time: NEXT_TIME } }));
   assert.equal(recoveryCalls(result.calls).length, 1);
   const record = JSON.parse(files.get("/state/nudger.json")).sessions[DISPATCH_ID];
   assert.equal(record.taskId, "msg_new");

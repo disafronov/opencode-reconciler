@@ -790,6 +790,9 @@ function reconcileBlockWatchers(skip, inventory) {
       }), "wake prompt", false);
       if (accepted.id !== id) throw new Error("unexpected wake prompt ID");
       record.wakeMessageId = id;
+      // The wake prompt changes the session: make the next recovery pass
+      // inspect it regardless of the previously observed revision.
+      delete record.observedUpdated;
       woke = true;
       save();
       log("woke " + sessionID + " after " + blockerRefs(record));
@@ -1475,12 +1478,13 @@ function recoverSessions(sessions, active, skip) {
     if (actions >= MAX_ACTIONS) break;
     if (!session || typeof session.id !== "string") throw new Error("invalid session inventory");
     if (skip.has(session.id) || !owned(session) || Object.prototype.hasOwnProperty.call(active, session.id)) continue;
-    // A completed or exhausted assignment stays settled until the session
-    // changes: the inventory's time.updated is the cheap signal (a listing
-    // read never boots a Location), so an unchanged session costs no API call
-    // per pass - a pass otherwise rereads every historical session forever.
+    // A settled assignment stays settled, and a blocked one stays waiting,
+    // until the session changes: the inventory's time.updated is the cheap
+    // signal (a listing read never boots a Location), so an unchanged session
+    // costs no API call per pass - a pass otherwise rereads every historical
+    // session forever.
     const settled = records[session.id];
-    if (settled && (settled.status === "completed" || settled.status === "exhausted") &&
+    if (settled && (settled.status === "completed" || settled.status === "exhausted" || settled.status === "blocked") &&
         typeof settled.observedUpdated === "number" &&
         session.time && session.time.updated === settled.observedUpdated) {
       continue;
@@ -1496,7 +1500,6 @@ function recoverSessions(sessions, active, skip) {
     try {
       const current = data(api("get", endpoint), "session", false);
       if (!owned(current) || current.revert) continue;
-      if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
       const inbox = data(api("get", endpoint + "/inbox"), "inbox", true);
       const messages = pages(endpoint + "/message?limit=100&order=desc", isTask);
       const task = messages.find(isTask);
@@ -1571,7 +1574,6 @@ function recoverSessions(sessions, active, skip) {
         continue;
       }
 
-      if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
       const fresh = data(api("get", endpoint), "session", false);
       if (!owned(fresh) || fresh.revert || fresh.time?.busy !== current.time?.busy ||
           fresh.time?.idle !== current.time?.idle || fresh.time?.updated !== current.time?.updated ||
@@ -1586,6 +1588,11 @@ function recoverSessions(sessions, active, skip) {
           const wakeNewer = Boolean(wake && latestAssistant && messages.indexOf(wake) < messages.indexOf(latestAssistant));
           if (record.status === "blocked" && outcome.result.status === "blocked" &&
               record.resultMessageId === outcome.assistantId && !wakeNewer) {
+            const updated = fresh.time && fresh.time.updated;
+            if (typeof updated === "number" && record.observedUpdated !== updated) {
+              record.observedUpdated = updated;
+              save();
+            }
             continue;
           }
           if (Object.prototype.hasOwnProperty.call(activeSessions(), session.id)) continue;
@@ -1607,6 +1614,8 @@ function recoverSessions(sessions, active, skip) {
           record.blockers = outcome.result.blockers;
           record.blockedAtMs = outcome.completedAt;
           record.resultMessageId = outcome.assistantId;
+          const updated = fresh.time && fresh.time.updated;
+          if (typeof updated === "number") record.observedUpdated = updated;
           delete record.pendingPrompt;
           delete record.resultError;
           delete record.wakeMessageId;
@@ -1618,6 +1627,13 @@ function recoverSessions(sessions, active, skip) {
         const wakeNewer = Boolean(wake && latestAssistant && messages.indexOf(wake) < messages.indexOf(latestAssistant));
         if (record.status === "blocked" && latestAssistant && latestAssistant.id === record.resultMessageId &&
             !wakeNewer) {
+          // An unchanged blocked result stays waiting until the session
+          // changes; record the inspected revision for the skip above.
+          const updated = fresh.time && fresh.time.updated;
+          if (typeof updated === "number" && record.observedUpdated !== updated) {
+            record.observedUpdated = updated;
+            save();
+          }
           continue;
         }
         resultError = outcome.error || "invalid dispatcher result";

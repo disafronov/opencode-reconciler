@@ -37,11 +37,12 @@ Anything else is not a state: no result, malformed JSON, validation failure,
 empty/invalid blocker list, failed or interrupted run without a valid result,
 or any other unacceptable outcome -> the model is nudged with a recovery
 prompt naming the problem and showing the expected JSON. Repeated failures
-consume the recovery budget and end in exhaustion/reporting. A `completed` or
-exhausted record remembers the session's `time.updated` revision
+consume the recovery budget and end in exhaustion/reporting. A `completed`,
+exhausted or `blocked` record remembers the session's `time.updated` revision
 (`observedUpdated`); while the session inventory reports the same revision the
-dispatcher does not read the session again. Delivery of a new assignment drops
-that record, and new session activity reopens it for inspection.
+dispatcher does not read the session again. A wake prompt clears that mark so
+the woken session is inspected next pass; delivery of a new assignment drops
+the record, and new session activity reopens it for inspection.
 
 There is no fourth state. `failed`, `interrupted`, waiting for a human,
 unfinished work and invalid output are not dispatcher states: an inactive

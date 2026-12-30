@@ -462,12 +462,15 @@ including pending human questions/forms) are never touched. For inactive
 sessions the turn outcome is ignored: a valid `completed` JSON result stops
 recovery for the assignment, a valid `blocked` result creates dispatcher-owned
 watchers, and any missing or invalid result is nudged. A settled assignment
-(`completed` or `exhausted`) records the session's `time.updated` revision
-(`observedUpdated`) and is not read again while the inventory - whose listing
-does not boot a Location - shows the same revision, so the pass does not reread
-every historical session forever. A newly dispatched assignment drops the
-previous recovery record, and any newer session activity reopens the settled
-session for one inspection.
+(`completed` or `exhausted`) or a blocked one records the session's
+`time.updated` revision (`observedUpdated`) and is not read again while the
+inventory - whose listing does not boot a Location - shows the same revision,
+so the pass does not reread every waiting or historical session forever. A wake
+prompt clears that mark so the woken session is inspected on the next pass; a
+newly dispatched assignment drops the previous recovery record, and any newer
+session activity reopens the session for one inspection. Each inspection asks
+for active sessions once before acting and once before applying a result
+instead of on every step.
 
 ### Dispatcher-owned block watching
 

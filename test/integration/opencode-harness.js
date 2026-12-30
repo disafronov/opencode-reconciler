@@ -116,7 +116,7 @@ function sandbox(t) {
 
 // Write the isolated OpenCode configuration. The only provider is the mock,
 // so no real credential can be reached even by accident.
-function writeConfig(box, providerURL) {
+function writeConfig(box, providerURL, extra = {}) {
   const config = {
     $schema: "https://opencode.ai/config.json",
     model: "mock/mock-chat",
@@ -128,6 +128,7 @@ function writeConfig(box, providerURL) {
         models: { "mock-chat": { name: "Mock Chat" } },
       },
     },
+    ...(extra.mcp === undefined ? {} : { mcp: extra.mcp }),
   };
   fs.mkdirSync(path.join(box.config, "opencode"), { recursive: true });
   fs.writeFileSync(path.join(box.config, "opencode", "opencode.json"), JSON.stringify(config, null, 2) + "\n");

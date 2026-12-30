@@ -34,7 +34,8 @@ unchanged.
 | Piece | What it is |
 |---|---|
 | `opencode-harness.js` | Reusable sandbox: isolated `HOME` and XDG roots, a real server handle (start/stop/crash/restart), an OpenAI-compatible mock provider, API and CLI helpers. |
-| `nudger.test.js` | Dispatcher recovery scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, failed execution, ambiguous admission and pagination. |
+| `nudger.test.js` | Dispatcher recovery scenarios: completion, verification, persistence, exhaustion, new assignments, native wake, failed execution, ambiguous admission, pagination and the central block watcher wake. |
+| `mock-github-mcp.js` | Minimal stdio MCP server exposing `issue_read` for the block watcher scenario; its issue state is read from the file named by `MOCK_GITHUB_STATE`. |
 | `dispatcher.test.js` | Dispatcher scenarios: explicit-ID session creation in a dedicated worktree, prompt delivery with the embedded execution contract, existing legacy worktree reuse, rolling v1 to v2 queue migration and recovery of an inactive session from the shared checkout. |
 | `dispatcher-upgrade.test.js` | Reconciles a legacy Dispatcher and Nudger into one active Dispatcher twice against the real API. |
 | `automation-output.test.js` | Automation state retention: a terminal `done` without new state keeps the previous state. |
