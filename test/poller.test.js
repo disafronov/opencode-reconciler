@@ -105,6 +105,7 @@ function toolsFor(fixture) {
   }
   if (fixture.dismiss !== undefined) {
     github.dismiss_notification = async (request) => {
+      (fixture.calls = fixture.calls || []).push({ tool: "dismiss_notification", request });
       const failures = fixture.dismissFailures || {};
       if ((failures[request.threadID] || 0) > 0) {
         failures[request.threadID] -= 1;
@@ -290,31 +291,64 @@ test("a failed notification listing does not dismiss a pending ack", async () =>
   assert.ok(result.state.notifications.ack["71"]);
 });
 
-test("the notification window rotates past persistent unread noise", async () => {
-  const noisePage = [];
-  for (let index = 0; index < 3; index += 1) {
-    noisePage.push({
-      id: "9" + index,
-      unread: true,
-      reason: "subscribed",
-      updated_at: "2026-12-11T09:00:00Z",
-      subject: { title: "noise " + index, type: "Issue", url: "https://api.github.com/repos/o/r/issues/" + (500 + index) }
-    });
-  }
+test("notification threads are inspected oldest first", async () => {
+  // The API answers newest first; the sweep order is reconstructed locally so
+  // the older activity is queued (and started) before the newer one.
   const fixture = {
-    notifications: [
-      noisePage,
-      [{ id: "80", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 50", type: "Issue", url: "https://api.github.com/repos/o/r/issues/50" } }]
-    ],
-    items: { 50: { number: 50, title: "item 50", html_url: "https://github.com/o/r/issues/50", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } } },
+    notifications: [[
+      { id: "82", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 52", type: "Issue", url: "https://api.github.com/repos/o/r/issues/52" } },
+      { id: "81", unread: true, reason: "assign", updated_at: "2026-12-11T09:00:00Z", subject: { title: "item 51", type: "Issue", url: "https://api.github.com/repos/o/r/issues/51" } }
+    ]],
+    items: {
+      51: { number: 51, title: "item 51", html_url: "https://github.com/o/r/issues/51", updated_at: "2026-12-11T09:00:00Z", comments: 0, user: { login: "human" } },
+      52: { number: 52, title: "item 52", html_url: "https://github.com/o/r/issues/52", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } }
+    },
     dismiss: []
   };
-  const first = await poll(fixture, null);
-  assert.equal(first.state.pending.length, 0);
-  assert.equal(first.state.notifications.page, 2);
-  const second = await poll(fixture, first.state);
-  assert.equal(second.state.pending.length, 1);
-  assert.equal(second.state.pending[0].key, "o/r#50");
+  const result = await poll(fixture, null);
+  assert.deepEqual(result.state.pending.map((entry) => entry.key), ["o/r#51", "o/r#52"]);
+  const reads = (fixture.calls || [])
+    .filter((call) => call.tool === "issue_read" && call.request.method === "get")
+    .map((call) => call.request.issue_number);
+  assert.deepEqual(reads, [51, 52], "the older thread is inspected first");
+});
+
+test("an old read-marker-only thread is swept after actionable work", async () => {
+  // Subscription noise is older than the actionable thread, but sweeping it
+  // costs a call per thread: actionable work must not wait behind it.
+  const fixture = {
+    notifications: [[
+      { id: "90", unread: true, reason: "subscribed", updated_at: "2026-12-10T09:00:00Z", subject: { title: "noise", type: "Issue", url: "https://api.github.com/repos/o/r/issues/500" } },
+      { id: "91", unread: true, reason: "assign", updated_at: "2026-12-11T10:05:00Z", subject: { title: "item 53", type: "Issue", url: "https://api.github.com/repos/o/r/issues/53" } }
+    ]],
+    items: {
+      53: { number: 53, title: "item 53", html_url: "https://github.com/o/r/issues/53", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } }
+    },
+    dismiss: []
+  };
+  const result = await poll(fixture, null);
+  assert.deepEqual(result.state.pending.map((entry) => entry.key), ["o/r#53"]);
+  const tools = (fixture.calls || []).map((call) => call.tool);
+  const readIndex = tools.indexOf("issue_read");
+  const dismissIndex = tools.indexOf("dismiss_notification");
+  assert.ok(readIndex !== -1 && dismissIndex !== -1, "both the read and the sweep ran");
+  assert.ok(readIndex < dismissIndex, "the actionable thread is inspected before the old noise is swept");
+  assert.deepEqual(fixture.dismissed, ["90"]);
+});
+
+test("the notification listing stops at a short page", async () => {
+  const fixture = {
+    notifications: [[
+      { id: "60", unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" }
+    ]],
+    dismiss: []
+  };
+  await poll(fixture, null);
+  assert.deepEqual(
+    (fixture.calls || []).filter((call) => call.tool === "list_notifications").map((call) => [call.request.page, call.request.perPage]),
+    [[1, 50]],
+    "an inbox that fits the page is listed once"
+  );
 });
 
 test("notification-only pending work survives until the dispatcher delivers it", async () => {
@@ -602,11 +636,40 @@ test("poller work limits can be overridden in the deployed payload", async () =>
   const code = renderDefaults(raw.action.code.replace(/\{\{(POLLER_[A-Z_]+):[^}]+\}\}/g, (match, name) => overrides[name] || match));
   const run = new AsyncFunction("tools", "args", "state", code);
   const noise = (id) => ({ id: String(id), unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" });
+  const fixture = {
+    notifications: [[noise(1), noise(2)], [noise(3), noise(4)], [noise(5)]],
+    dismiss: []
+  };
+  const result = await run(toolsFor(fixture), null, null);
+  assert.equal(result.state.notifications.page, undefined, "the pagination cursor is gone");
+  assert.equal(result.state.notifications.pageSize, undefined);
+  assert.deepEqual(
+    fixture.calls.filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]),
+    [[1, 2], [2, 2]],
+    "the page cap bounds the listing"
+  );
+  assert.equal((fixture.dismissed || []).includes("5"), false, "a thread beyond the page cap stays unread for the next run");
+});
+
+test("a second notification page needs budget left for the sweep", async () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
+  const overrides = { POLLER_NOTIFICATION_PAGE_SIZE: "2", POLLER_MAX_NOTIFICATION_PAGES: "2" };
+  const code = renderDefaults(raw.action.code.replace(/\{\{(POLLER_[A-Z_]+):[^}]+\}\}/g, (match, name) => overrides[name] || match));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  const noise = (id) => ({ id: String(id), unread: true, reason: "subscribed", updated_at: "2026-12-11T09:00:00Z" });
   const fixture = { notifications: [[noise(1), noise(2)], [noise(3), noise(4)]], dismiss: [] };
-  const result = await run(toolsFor(fixture), null, { notifications: { page: 9, pageSize: 3 } });
-  assert.equal(result.state.notifications.pageSize, 2);
-  assert.equal(result.state.notifications.page, 3);
-  assert.deepEqual(fixture.calls.filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]), [[1, 2], [2, 2]]);
+  // 9.5 seconds for the first page leave less than the sweep reserve: the
+  // second page is not requested and the uninspected threads stay unread.
+  const result = await withClock((advance) =>
+    run(chargeTools(toolsFor(fixture), () => advance(9500)), null, null)
+  );
+  assert.deepEqual(
+    (fixture.calls || []).filter(c => c.tool === "list_notifications").map(c => [c.request.page, c.request.perPage]),
+    [[1, 2]],
+    "listing stops while the sweep still has a reserve"
+  );
+  assert.equal(result.state.incomplete.reason, "run budget exhausted");
+  assert.equal((fixture.dismissed || []).includes("3"), false, "the unlisted page stays unread");
 });
 
 
@@ -625,9 +688,6 @@ test("empty notification search fallback is opt-in and only applies to an empty 
   // suppresses the search entirely, so an assignment invisible to
   // notifications (already read or dismissed elsewhere) is not discovered.
   assert.equal(nonempty.calls.filter((call) => call.tool === "search_issues").length, 0);
-  const later = await enabled(toolsFor(fixture()), null, { notifications: { page: 2, pageSize: 3 } });
-  assert.equal(later.state.pending.length, 0);
-  assert.equal(later.state.notifications.page, 1);
   const failed = fixture();
   failed.notificationsError = "listing failed";
   assert.equal((await poll(failed, null)).state.pending[0].key, "o/r#71");
@@ -698,7 +758,6 @@ test("an exhausted run budget stops the sweep and keeps the rest for the next ru
   assert.equal(first.state.notifications.ack["102"], undefined, "a deferred thread is not acknowledged");
   assert.equal(first.state.seen["o/r#102"], undefined, "a deferred item is not cached as seen");
   assert.deepEqual(fixture.dismissed, [], "nothing is marked read while its queue is not durable");
-  assert.equal(first.state.notifications.page, 1, "the interrupted window is retried next run");
   assert.equal(first.send, undefined);
 
   // The next run continues where the cut one stopped: the acknowledgement is
@@ -975,7 +1034,7 @@ test("every reaction skipped by the budget is remembered, not just the first", a
   );
 });
 
-test("a deferred last thread still retries the notification window", async () => {
+test("a deferred last thread stays unread and is retried on the next run", async () => {
   const numbers = [121, 122, 123];
   const fixture = {
     notifications: [numbers.map((number) => ({
@@ -1005,7 +1064,11 @@ test("a deferred last thread still retries the notification window", async () =>
   const result = await withClock((advance) =>
     runPoller(chargeTools(toolsFor(fixture), () => advance(2400)), null, null)
   );
-  assert.equal(result.state.notifications.page, 1, "the window is retried even when the deferred thread is last");
+  assert.equal(result.state.notifications.ack["123"], undefined, "a deferred thread is not acknowledged");
+  assert.ok(!result.state.pending.some((entry) => entry.key === "o/r#123"));
+  // The unacknowledged thread is still unread, so the next listing carries it.
+  const second = await poll(fixture, result.state);
+  assert.ok(second.state.pending.some((entry) => entry.key === "o/r#123"));
 });
 
 test("the run budget can be overridden in the deployed payload", async () => {
@@ -1527,6 +1590,8 @@ test("a persisted invitation state is migrated away without losing queued or tra
   assert.deepEqual(result.state.policies, { [policyId]: policyText }, "the queued entry keeps its policy fingerprint");
   assert.deepEqual(result.state.notifications.ack, legacy.notifications.ack, "the notification acknowledgement is kept");
   assert.equal(result.state.notifications.seen["10"], legacy.notifications.seen["10"], "the notification seen stamp is kept");
+  assert.equal("page" in result.state.notifications, false, "the obsolete notification pagination cursor is dropped");
+  assert.equal("pageSize" in result.state.notifications, false, "the obsolete notification page size is dropped");
   assert.ok(result.state.reported["aaaaaaaaaaaaaaaa"], "the delivered report fingerprints are kept");
   assert.equal(result.state.pendingReports.length + (result.send ? 1 : 0), 1, "the queued report is kept or handed off");
 });
@@ -1621,7 +1686,7 @@ test("a backed-off rate limit skips GitHub calls until the retry time", async ()
     const state = {
       pending: [],
       seen: {},
-      notifications: { seen: {}, ack: {}, page: 1, pageSize: 3 },
+      notifications: { seen: {}, ack: {} },
       rateLimit: { attempts: 2, nextAttemptAt: new Date(now + 60 * 1000).toISOString(), lastError: "429" }
     };
     const skipped = await poll(fixture, state);

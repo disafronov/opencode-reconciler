@@ -13,9 +13,13 @@ const MAX_SCAN = 20;
 const INITIAL_SCAN_LOOKBACK_MS = 15 * 60 * 1000;
 // Notification channel (declared early: the listing runs before the search).
 const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_mention"];
-// Keep a pass small: an actionable PR can require six sequential MCP calls.
-const NOTIFICATION_PAGE_SIZE = {{POLLER_NOTIFICATION_PAGE_SIZE:3}};
-const MAX_NOTIFICATION_PAGES = {{POLLER_MAX_NOTIFICATION_PAGES:1}};
+// The GitHub notifications API has no ascending order and always answers newest
+// first, so a pass lists a bounded window (page size and page cap) and orders
+// it locally. A page beyond the first is only requested while this much of the
+// run budget remains for the sweep that will inspect the window.
+const NOTIFICATION_PAGE_SIZE = {{POLLER_NOTIFICATION_PAGE_SIZE:50}};
+const MAX_NOTIFICATION_PAGES = {{POLLER_MAX_NOTIFICATION_PAGES:2}};
+const NOTIFICATION_LISTING_RESERVE_MS = 6000;
 const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
 const SEARCH_ON_EMPTY_NOTIFICATIONS = {{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}} === 1;
 // Upper bound of discovered candidates carried across runs.
@@ -933,13 +937,16 @@ const notificationSeen = { ...(notificationSource.seen || {}) };
 // Threads whose work was queued by an earlier run and only wait for their read
 // marker: { <thread id>: { key, stamp, attempts, lastError? } }.
 const notificationAck = { ...(notificationSource.ack || {}) };
-// Rotating pagination cursor: a fixed first window would let persistent unread
-// noise starve every thread behind it forever. Each run reads a bounded window
-// and advances; a short page wraps back to the newest threads.
-// A page cursor from a previous page size is not meaningful.
-let nextNotificationPage = notificationSource.pageSize === NOTIFICATION_PAGE_SIZE && Number(notificationSource.page) > 0 ? Number(notificationSource.page) : 1;
-const notificationStartPage = nextNotificationPage;
+// The listing starts at the newest thread every run: the window is bounded by
+// the page cap and each page beyond the first only starts while the sweep
+// keeps its budget reserve. A short page ends the inbox, so the common pass is
+// a single list call; the window covers the whole inbox whenever it fits, and
+// the processed threads are marked read, which slides it towards the older
+// threads otherwise.
 let lastNotificationsError = previous.lastNotificationsError || null;
+// Whether at least one page was actually listed in this run: only a successful
+// listing can prove that the inbox is empty.
+let notificationListed = false;
 // The listing happens before the search so a failure falls back to search in
 // the same run instead of the next one. Both tools are needed: list to find
 // the threads, dismiss to acknowledge them. Never mark_all_notifications_read.
@@ -947,12 +954,11 @@ let notificationThreads = null;
 {
   try {
     notificationThreads = [];
-    let page = nextNotificationPage;
-    for (let index = 0; index < MAX_NOTIFICATION_PAGES; index += 1) {
-      if (!hasBudget()) {
-        // The window is incomplete: restart it on the next run.
+    for (let page = 1; page <= MAX_NOTIFICATION_PAGES; page += 1) {
+      if (!hasBudget() || (page > 1 && remainingBudgetMs() < NOTIFICATION_LISTING_RESERVE_MS)) {
+        // The window is incomplete: the uninspected threads stay unread for
+        // the next run.
         markIncomplete(RUN_BUDGET_REASON);
-        nextNotificationPage = notificationStartPage;
         break;
       }
       const pageResult = await githubCall(() =>
@@ -961,19 +967,13 @@ let notificationThreads = null;
       if (pageResult === RATE_LIMITED) {
         // The remaining pages are not retried now: the backoff covers them.
         notificationThreads = null;
-        nextNotificationPage = notificationStartPage;
         runIncomplete = true;
         break;
       }
       const pageItems = notificationItems(pageResult);
+      notificationListed = true;
       notificationThreads.push(...pageItems);
-      if (pageItems.length < NOTIFICATION_PAGE_SIZE) {
-        // The last page: the next run starts over at the newest threads.
-        nextNotificationPage = 1;
-        break;
-      }
-      page += 1;
-      nextNotificationPage = page;
+      if (pageItems.length < NOTIFICATION_PAGE_SIZE) break;
     }
     if (!rateLimitHit) lastNotificationsError = null;
   } catch (err) {
@@ -983,9 +983,9 @@ let notificationThreads = null;
     if (!rateLimitHit) reportFailure("list notifications", err);
   }
 }
-// An empty later page only means the rotating window reached the end.
-// Wait for the next pass to confirm that the inbox itself is empty.
-const emptyNotificationFallback = SEARCH_ON_EMPTY_NOTIFICATIONS && notificationStartPage === 1 &&
+// Only a listed window proves that the inbox is empty; a non-empty one never
+// triggers the fallback even when nothing in it is actionable.
+const emptyNotificationFallback = SEARCH_ON_EMPTY_NOTIFICATIONS && notificationListed &&
   notificationThreads !== null && notificationThreads.length === 0;
 // A rate-limited listing must not trigger the search fallback: the same limit
 // would only fail more calls.
@@ -1428,21 +1428,62 @@ function notificationKind(reason, pull) {
   return pull ? "PR activity" : "issue activity";
 }
 
+// Whether inspecting a listed thread can queue work: an explicit ask, CI
+// activity, or an item the poller already tracks. It mirrors the noise
+// decision in the sweep, so ordering never changes what a thread does - only
+// when it is inspected. Deciding here needs no MCP call.
+function notificationActionable(thread) {
+  if (!thread || thread.unread === false) return false;
+  const threadId = String(thread.id || "");
+  if (!threadId) return false;
+  // Already inspected at this thread state: only its read marker is missing.
+  if (notificationSeen[threadId] === String(thread.updated_at || "")) return false;
+  const reason = String(thread.reason || "");
+  if (reason === "ci_activity" || ACTIONABLE_REASONS.indexOf(reason) !== -1) return true;
+  const target = notificationTarget(thread);
+  if (!target) return false;
+  const key = target.owner + "/" + target.repo + "#" + target.number;
+  return Boolean(trackedKeys[key] || (previous.seen || {})[key]);
+}
+
+// Sweep order of a listed window. The API always answers newest first and
+// cannot sort, so oldest-first is reconstructed here: actionable threads go
+// before the ones that only need a read marker (a backlog of subscription
+// noise must not spend the run budget ahead of an old task), and within each
+// group the oldest activity is first. The thread id breaks exact ties.
+function notificationSweepOrder(threads) {
+  const keyed = threads.map((thread, index) => {
+    const parsed = Date.parse(String((thread && thread.updated_at) || ""));
+    return {
+      thread,
+      index,
+      tier: notificationActionable(thread) ? 0 : 1,
+      // An unparsable stamp is treated as the oldest, like a missing one.
+      age: Number.isFinite(parsed) ? parsed : 0,
+      id: String((thread && thread.id) || "")
+    };
+  });
+  keyed.sort((left, right) =>
+    left.tier - right.tier ||
+    left.age - right.age ||
+    (left.id < right.id ? -1 : left.id > right.id ? 1 : 0) ||
+    left.index - right.index);
+  return keyed.map((item) => item.thread);
+}
+
   if (notificationThreads) {
-    const threads = notificationThreads;
+    const threads = notificationSweepOrder(notificationThreads);
     const listed = {};
-    for (const thread of threads) {
+    for (const thread of notificationThreads) {
       if (thread && thread.id !== undefined && thread.id !== null) listed[String(thread.id)] = thread;
     }
     // Threads acknowledged by this run: the listing still shows them unread.
     const ackedThisRun = {};
-    // A thread was left unprocessed: the window is retried from its first page.
-    let sweepIncomplete = false;
     // An ack recorded by an earlier run is safe to apply: that run's queued
     // state was persisted. It is dismissed only when this listing confirms
     // that no newer event arrived since it was recorded; newer activity is
     // handed back to the main loop first (seen cache reset). A thread outside
-    // the rotating window is left alone until its page comes around.
+    // the listed window is left alone until the listing reaches it again.
     // Unavoidable race: an event arriving between this listing and the dismiss
     // can still be marked read - the queued work is already durable, so
     // nothing is lost, but the marker cannot be atomic with the listing.
@@ -1467,7 +1508,6 @@ function notificationKind(reason, pull) {
         );
         if (dismissed === RATE_LIMITED) {
           runIncomplete = true;
-          sweepIncomplete = true;
           break;
         }
         checkToolSuccess(dismissed);
@@ -1503,7 +1543,6 @@ function notificationKind(reason, pull) {
         );
         if (dismissed === RATE_LIMITED) {
           runIncomplete = true;
-          sweepIncomplete = true;
           return false;
         }
         checkToolSuccess(dismissed);
@@ -1520,13 +1559,11 @@ function notificationKind(reason, pull) {
       if (rateLimitHit) {
         // The remaining threads are left unread for the next run after backoff.
         runIncomplete = true;
-        sweepIncomplete = true;
         break;
       }
       if (!hasBudget()) {
         // The rest stays unread (and unseen).
         markIncomplete(RUN_BUDGET_REASON);
-        sweepIncomplete = true;
         break;
       }
       if (!thread || thread.unread === false) continue;
@@ -1561,7 +1598,6 @@ function notificationKind(reason, pull) {
             );
             if (runResult === RATE_LIMITED) {
               runIncomplete = true;
-              sweepIncomplete = true;
               break;
             }
             const runData = JSON.parse(JSON.stringify(runResult)).workflow_run;
@@ -1577,7 +1613,6 @@ function notificationKind(reason, pull) {
               );
               if (openPrs === RATE_LIMITED) {
                 runIncomplete = true;
-                sweepIncomplete = true;
                 break;
               }
               const pull = (openPrs || []).find((entry) => entry.head && entry.head.ref === branch);
@@ -1597,11 +1632,10 @@ function notificationKind(reason, pull) {
             continue;
           }
         }
-        // Out of budget: the thread is neither queued nor dismissed, and the
-        // window is retried.
+        // Out of budget: the thread is neither queued nor dismissed, so it
+        // stays unread for the next run.
         if (ciDeferred) {
           markIncomplete(RUN_BUDGET_REASON);
-          sweepIncomplete = true;
           continue;
         }
         if (ciKey && queue.get(ciKey)) {
@@ -1614,7 +1648,6 @@ function notificationKind(reason, pull) {
             );
             if (cleared === RATE_LIMITED) {
               runIncomplete = true;
-              sweepIncomplete = true;
               break;
             }
             checkToolSuccess(cleared);
@@ -1650,7 +1683,6 @@ function notificationKind(reason, pull) {
         );
         if (read === RATE_LIMITED) {
           runIncomplete = true;
-          sweepIncomplete = true;
           break;
         }
         issue = read && read.issue ? read.issue : read;
@@ -1688,9 +1720,7 @@ function notificationKind(reason, pull) {
       const status = await trackItem(item, notificationKind(reason, isPull));
       if (status === "deferred") {
         // Out of budget: nothing was queued for this thread, so it must stay
-        // unread and unacknowledged, and the window is retried, for the next
-        // run.
-        sweepIncomplete = true;
+        // unread and unacknowledged for the next run.
         continue;
       }
       if (status === "ignored") {
@@ -1713,9 +1743,6 @@ function notificationKind(reason, pull) {
         await markThreadRead(threadId, threadStamp);
       }
     }
-    // An interrupted sweep retries its window from the first page; the queue
-    // is kept because the run is incomplete.
-    if (sweepIncomplete) nextNotificationPage = notificationStartPage;
     // Forget threads that are no longer listed.
     for (const threadId of Object.keys(notificationSeen)) {
       if (!listed[threadId] && !notificationAck[threadId]) delete notificationSeen[threadId];
@@ -1853,7 +1880,7 @@ const result = fitOutput({
   // candidates it found but could not process yet.
   searchCursor: nextSearchCursor,
   discovered,
-  notifications: { seen: notificationSeen, ack: notificationAck, page: nextNotificationPage, pageSize: NOTIFICATION_PAGE_SIZE },
+  notifications: { seen: notificationSeen, ack: notificationAck },
   lastNotificationsError: lastNotificationsError ? clip(lastNotificationsError, 400) : null,
   reported: report.reported,
   pendingReports: report.pendingReports,

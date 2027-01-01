@@ -142,28 +142,28 @@ migrated nor deleted. The reconciler manages only the system session.
 | Variable | Default | Purpose |
 |---|---|---:|
 | `POLLER_GITHUB_MCP_SERVER` | `github` | Name of the GitHub MCP server used by the poller. |
-| `POLLER_NOTIFICATION_PAGE_SIZE` | 3 | Threads requested per notification page. |
-| `POLLER_MAX_NOTIFICATION_PAGES` | 1 | Notification pages listed per pass. |
+| `POLLER_NOTIFICATION_PAGE_SIZE` | 50 | Threads requested per notification page. |
+| `POLLER_MAX_NOTIFICATION_PAGES` | 2 | Notification pages listed per pass. |
 | `POLLER_RUN_BUDGET_MS` | 15000 | Soft run budget in milliseconds (max 25000; the runtime hard-caps a pass at 30 seconds). |
 
 Optional search fallback: set `POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS=1` to run
-ordinary search polling when a successful notification listing starting at
-page 1 returns zero threads. The default is `0` (disabled). A nonempty listing
-never triggers this fallback, even if all threads are irrelevant; an empty
-later page only resets the cursor. Listing errors still trigger the existing
-search fallback regardless of this setting.
+ordinary search polling when a successful notification listing returns zero
+threads. The default is `0` (disabled). A nonempty listing never triggers this
+fallback, even if all threads are irrelevant. Listing errors still trigger the
+existing search fallback regardless of this setting.
 
 Increasing these limits increases sequential MCP work and can reintroduce
-execution timeouts. A changed notification page size resets the pagination
-cursor.
+execution timeouts. Each listing page beyond the first is only requested while
+enough of the run budget remains for the sweep, so a large limit cannot spend
+the whole pass on listing.
 
 The limits bound the work, they cannot guarantee it fits the runtime's hard
 30 second cap on a code action (a timed-out run persists nothing). The poller
 therefore also enforces a soft run budget: once it is spent, the pass stops
 starting new work and returns its progress instead - inspected items are
-queued and acknowledged, the notification window is retried from its first
-page, the queue is not pruned, an unobserved review epoch or scan cursor is
-kept, and a thread is never acknowledged or marked read before its work is
+queued and acknowledged, uninspected notification threads stay unread for the
+next run, the queue is not pruned, an unobserved review epoch or scan cursor
+is kept, and a thread is never acknowledged or marked read before its work is
 durable. An activity read is only started when the remaining budget can
 plausibly pay for all of its calls; it is then deferred whole, never
 classified from a partial view, and every skipped eyes reaction is remembered
@@ -250,17 +250,30 @@ event that caused it (identity and author) and an explicit dispatch intent.
 The dispatcher never re-classifies a queued entry with the newer mutable `seen`
 cache - a newer bot event must not acknowledge older human work.
 
+The dispatcher drains the queue by the age of the queued activity, not by the
+order the entries were discovered: the work list starts the oldest `stamp`
+first (equal stamps keep the poller and queue order), so the bounded number of
+sessions started per pass goes to the oldest work even when a poller detected
+newer activity first.
+
 The poller resolves actionable notifications through the same queue when the
 GitHub MCP exposes the notification tools. The phase is optional: without
 those tools it falls back to search polling, and a notification is marked read
 only after the run that queued its work persisted its state and only when the
-listing shows no newer activity in that thread. The notification window
-rotates so persistent unread noise cannot starve later threads. Tool results
-are validated: the unwrapped payload and the raw MCP result are both
-understood, and an `isError` envelope is an error, never an empty list or a
-success. Work queued from a notification alone stays in the queue for a
-bounded time (7 days) even after the thread was marked read and while the
-search does not see the item yet, so the dispatcher can still deliver it.
+listing shows no newer activity in that thread. The GitHub notifications API
+has no ascending order and always answers newest first, so the poller lists a
+bounded window (each page stops at a short page, the page cap ends the window)
+and orders it locally: actionable threads before the ones that only need a
+read marker, oldest activity first within each group. A backlog of
+subscription noise therefore never spends the run budget ahead of an older
+task, and the oldest unread work is queued - and dispatched - before newer
+activity. Processed threads are marked read, so the window slides towards the
+older threads whenever the inbox does not fit it. Tool results are validated:
+the unwrapped payload and the raw MCP result are both understood, and an
+`isError` envelope is an error, never an empty list or a success. Work queued
+from a notification alone stays in the queue for a bounded time (7 days) even
+after the thread was marked read and while the search does not see the item
+yet, so the dispatcher can still deliver it.
 
 The dispatcher keeps a ledger (`$DISPATCH_STATE_DIR/runner.json`, by default
 `/home/node/.local/state/runner.json`) mapping `<poller>|<item>` to the last
