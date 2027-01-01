@@ -80,7 +80,7 @@ function render(value) {
         if (name === "POLLER_GITHUB_MCP_SERVER" && !/^[A-Za-z0-9_.-]+$/.test(fromEnv)) {
           throw new Error(name + " must be an MCP server name containing only letters, digits, dots, underscores or hyphens");
         }
-        if (name === "POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS" && !/^[01]$/.test(fromEnv)) {
+        if (["POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS", "POLLER_IGNORE_SEMANTIC_RELEASE_COMMENTS"].includes(name) && !/^[01]$/.test(fromEnv)) {
           throw new Error(name + " must be 0 or 1");
         }
         if (["POLLER_NOTIFICATION_PAGE_SIZE", "POLLER_MAX_NOTIFICATION_PAGES"].includes(name)) {

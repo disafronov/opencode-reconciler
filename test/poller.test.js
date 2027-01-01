@@ -309,6 +309,118 @@ test("an own pull request is tracked and a later human review wakes the worker",
   assert.equal(second.state.pending[0].event.author, "human");
 });
 
+const SEMANTIC_RELEASE = ":tada: This issue has been resolved in version 1.2.3 :tada:\n\n" +
+  "The release is available on [GitHub release](https://github.com/o/r/releases/tag/v1.2.3)\n\n" +
+  "Your **[semantic-release](https://github.com/semantic-release/semantic-release)** bot :package::rocket:";
+
+// An assign notification on a completed item whose latest activity is the
+// semantic-release resolution comment.
+function releaseFixture(options) {
+  const opts = options || {};
+  const comments = opts.comments || [
+    HUMAN,
+    { id: 303, created_at: "2026-12-11T10:20:00Z", user: { login: "disafronov" }, body: SEMANTIC_RELEASE }
+  ];
+  return {
+    notifications: [[{
+      id: "120",
+      unread: true,
+      reason: "assign",
+      updated_at: opts.updated || "2026-12-11T10:20:00Z",
+      subject: { title: "item 60", type: "Issue", url: "https://api.github.com/repos/o/r/issues/60" }
+    }]],
+    items: {
+      60: {
+        number: 60,
+        title: "item 60",
+        html_url: "https://github.com/o/r/issues/60",
+        updated_at: opts.updated || "2026-12-11T10:20:00Z",
+        comments: comments.length,
+        user: { login: "human" },
+        state: opts.state || "closed"
+      }
+    },
+    comments: { 60: comments },
+    dismiss: [],
+    dismissed: []
+  };
+}
+
+function priorReleaseSeen() {
+  return {
+    seen: { "o/r#60": { u: "2026-12-11T10:05:00Z", c: 1, e: "2026-12-11T10:05:00Z|human" } },
+    reviewEpoch: {},
+    pending: [],
+    lastError: null
+  };
+}
+
+// The deployed payload with the opt-in semantic-release filter enabled.
+function pollWithReleaseFilter(fixture, state) {
+  const raw = JSON.parse(fs.readFileSync(path.join(ROOT, "dist", "poller-github.automation.json"), "utf8"));
+  const code = renderDefaults(raw.action.code.replace("{{POLLER_IGNORE_SEMANTIC_RELEASE_COMMENTS:0}}", "1"));
+  const run = new AsyncFunction("tools", "args", "state", code);
+  return run(toolsFor(fixture), null, state);
+}
+
+test("the semantic-release comment filter is opt-in", async () => {
+  // Default: the release note counts as human activity and wakes the worker.
+  const off = await poll(releaseFixture(), priorReleaseSeen());
+  assert.equal(off.state.pending.length, 1);
+  assert.equal(off.state.pending[0].stamp, "2026-12-11T10:20:00Z");
+
+  // Opt-in: the resolution comment on the completed item queues nothing and
+  // the seen stamp moves forward, so the release note is not mistaken for an
+  // invisible change either.
+  const onFixture = releaseFixture();
+  const on = await pollWithReleaseFilter(onFixture, priorReleaseSeen());
+  assert.equal(on.state.pending.length, 0);
+  assert.deepEqual(on.state.seen["o/r#60"], { u: "2026-12-11T10:20:00Z", c: 2, e: "2026-12-11T10:05:00Z|human" });
+  assert.deepEqual(on.state.notifications.ack, {});
+  assert.deepEqual(onFixture.dismissed, ["120"]);
+});
+
+test("the semantic-release filter keeps genuine triggers", async () => {
+  // An open item is never filtered: the release text there is not proof of
+  // completed work, so the trigger stays.
+  const open = releaseFixture({ state: "open" });
+  assert.equal((await pollWithReleaseFilter(open, priorReleaseSeen())).state.pending.length, 1);
+
+  // A human comment after the release note still wakes the worker, and the
+  // queued event is that comment, never the release note.
+  const afterHuman = releaseFixture({
+    updated: "2026-12-11T10:25:00Z",
+    comments: [
+      HUMAN,
+      { id: 303, created_at: "2026-12-11T10:20:00Z", user: { login: "disafronov" }, body: SEMANTIC_RELEASE },
+      { id: 304, created_at: "2026-12-11T10:25:00Z", user: { login: "human" }, body: "please rebase" }
+    ]
+  });
+  const human = await pollWithReleaseFilter(afterHuman, priorReleaseSeen());
+  assert.equal(human.state.pending.length, 1);
+  assert.equal(human.state.pending[0].event.at, "2026-12-11T10:25:00Z");
+  assert.equal(human.state.pending[0].event.author, "human");
+
+  // An unknown bot comment does not match the explicit template.
+  const unknownBot = releaseFixture({
+    comments: [
+      HUMAN,
+      { id: 305, created_at: "2026-12-11T10:20:00Z", user: { login: "some-bot" }, body: "Coverage report attached" }
+    ]
+  });
+  const bot = await pollWithReleaseFilter(unknownBot, priorReleaseSeen());
+  assert.equal(bot.state.pending.length, 1);
+  assert.equal(bot.state.pending[0].event.author, "some-bot");
+
+  // A first sighting whose only activity is the release note only seeds the
+  // seen cache.
+  const seeded = await pollWithReleaseFilter(releaseFixture({
+    comments: [{ id: 303, created_at: "2026-12-11T10:20:00Z", user: { login: "disafronov" }, body: SEMANTIC_RELEASE }]
+  }), null);
+  assert.equal(seeded.state.pending.length, 0);
+  assert.equal(seeded.state.seen["o/r#60"].u, "2026-12-11T10:20:00Z");
+});
+
 test("an own issue notification is not tracked without an explicit ask", async () => {
   const fixture = {
     notifications: [[{

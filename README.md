@@ -145,6 +145,7 @@ migrated nor deleted. The reconciler manages only the system session.
 | `POLLER_NOTIFICATION_PAGE_SIZE` | 50 | Threads requested per notification page. |
 | `POLLER_MAX_NOTIFICATION_PAGES` | 2 | Notification pages listed per pass. |
 | `POLLER_RUN_BUDGET_MS` | 15000 | Soft run budget in milliseconds (max 25000; the runtime hard-caps a pass at 30 seconds). |
+| `POLLER_IGNORE_SEMANTIC_RELEASE_COMMENTS` | 0 | Ignore semantic-release resolution comments on completed items (`1` enables the filter). |
 
 Optional search fallback: set `POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS=1` to run
 ordinary search polling when a successful notification listing returns zero
@@ -156,6 +157,13 @@ Increasing these limits increases sequential MCP work and can reintroduce
 execution timeouts. Each listing page beyond the first is only requested while
 enough of the run budget remains for the sweep, so a large limit cannot spend
 the whole pass on listing.
+
+Semantic-release notes: set `POLLER_IGNORE_SEMANTIC_RELEASE_COMMENTS=1` to keep
+a semantic-release resolution comment ("This issue has been resolved in
+version ..." / "This PR is included in version ...") from waking a worker. The
+filter matches the explicit release template only and applies only to closed
+items, so an open item, a human comment, a review comment or an unknown bot
+comment still triggers work; the default `0` keeps the previous behavior.
 
 The limits bound the work, they cannot guarantee it fits the runtime's hard
 30 second cap on a code action (a timed-out run persists nothing). The poller
