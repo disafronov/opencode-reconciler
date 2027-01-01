@@ -27,6 +27,10 @@ const MAX_NOTIFICATION_PAGES = {{POLLER_MAX_NOTIFICATION_PAGES:2}};
 const NOTIFICATION_LISTING_RESERVE_MS = 6000;
 const MAX_NOTIFICATION_ACK_ATTEMPTS = 10;
 const SEARCH_ON_EMPTY_NOTIFICATIONS = {{POLLER_SEARCH_ON_EMPTY_NOTIFICATIONS:0}} === 1;
+// Automated semantic-release notes on completed items are release bookkeeping,
+// not human activity. Opt-in and narrow: the explicit release template only,
+// and only on closed items so a live trigger is never lost.
+const IGNORE_SEMANTIC_RELEASE_COMMENTS = {{POLLER_IGNORE_SEMANTIC_RELEASE_COMMENTS:0}} === 1;
 // Upper bound of discovered candidates carried across runs.
 const MAX_DISCOVERED = 50;
 // Failure reporting to the system session: a code automation returns at most
@@ -617,6 +621,22 @@ function fitOutput(state) {
   return handed.length ? { state, send: { prompt: reportPrompt(handed) } } : { state };
 }
 
+// The explicit semantic-release success-comment template ("This PR is
+// included in version ..." / "This issue has been resolved in version ...")
+// including the bot credit line. Never a general comment classifier.
+function semanticReleaseComment(body) {
+  const text = String(body || "");
+  return /^:tada: This (?:PR is included|issue has been resolved) in version \S+ :tada:/m.test(text) &&
+    text.indexOf("semantic-release") !== -1;
+}
+
+// A release note is ignored only when the filter is enabled and the item is
+// completed (closed): an open item keeps its trigger.
+function ignoredReleaseComment(item, body) {
+  return IGNORE_SEMANTIC_RELEASE_COMMENTS && Boolean(item) && item.state === "closed" &&
+    semanticReleaseComment(body);
+}
+
 // The bot's own comments, reviews and commits bump updated_at. Wake only when
 // the latest visible activity is someone else's.
 async function latestActivity(item) {
@@ -637,7 +657,12 @@ async function latestActivity(item) {
     }));
     if (thread === RATE_LIMITED) return RATE_LIMITED;
     for (const comment of thread.comments || []) {
-      events.push({ at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "comment" });
+      const event = { at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "comment" };
+      // Kept out of the actionable events, but it still marks the newest raw
+      // activity so the caller can tell a release note from an invisible
+      // change.
+      if (ignoredReleaseComment(item, comment.body)) event.release = true;
+      events.push(event);
     }
   } catch (err) {
     // Fail open: unknown activity keeps the item eligible.
@@ -708,11 +733,19 @@ async function latestActivity(item) {
   }
 
   let latest = null;
+  let newest = null;
   for (const event of events) {
     if (!event.at) continue;
+    // On an exact timestamp tie the real activity wins over a release note.
+    if (!newest || event.at > newest.at || (event.at === newest.at && newest.release && !event.release)) {
+      newest = event;
+    }
+    if (event.release) continue;
     if (!latest || event.at > latest.at) latest = event;
   }
-  return latest;
+  // releaseLatest: the newest activity is an ignored semantic-release note;
+  // `latest` is the newest real activity before it.
+  return { latest, releaseLatest: Boolean(newest && newest.release) };
 }
 
 // Comment mentions are invisible to the GitHub search index (comment text is
@@ -770,7 +803,7 @@ async function hasRecentMention(item, sinceIso, inclusive) {
   );
 }
 
-const fields = ["number", "title", "html_url", "updated_at", "comments", "repository_url", "pull_request", "user"];
+const fields = ["number", "title", "html_url", "updated_at", "comments", "repository_url", "pull_request", "user", "state"];
 const assignedQuery = "assignee:@me is:open -author:" + BOT_LOGIN;
 const reviewQuery = "review-requested:@me is:open -author:" + BOT_LOGIN;
 const authoredQuery = "author:@me is:pr is:open";
@@ -1033,13 +1066,21 @@ async function trackItem(item, kind) {
     return "deferred";
   }
   trackedKeys[key] = true;
-  const latest = await latestActivity(item);
-  if (latest === WORK_DEFERRED || latest === RATE_LIMITED) {
+  const activity = await latestActivity(item);
+  if (activity === WORK_DEFERRED || activity === RATE_LIMITED) {
     // Nothing is cached or queued from a partial activity view.
     markIncomplete(RUN_BUDGET_REASON);
     return "deferred";
   }
+  const latest = activity.latest;
   const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
+  // The newest activity is only an ignored semantic-release note: when the
+  // real activity before it is unchanged, move the seen stamp forward and
+  // queue nothing - the bump must not read as an invisible change.
+  if (activity.releaseLatest && (!old || eventKey === old.e)) {
+    seen[key] = { ...stamp, e: eventKey };
+    return "ignored";
+  }
   if (latest && latest.author === BOT_LOGIN) {
     const invisibleChange = old && eventKey === old.e;
     if (!invisibleChange) {
@@ -1108,6 +1149,7 @@ function discoveredItem(item) {
     updated_at: item.updated_at || "",
     comments: item.comments || 0,
     pull_request: item.pull_request ? true : undefined,
+    state: typeof item.state === "string" ? item.state : undefined,
     // Preserve the server's own type markers so a carried candidate keeps its
     // classification when its URL shape is not recognised.
     type: typeof item.type === "string" ? item.type : undefined,
@@ -1728,6 +1770,7 @@ function notificationSweepOrder(threads) {
         updated_at: issue.updated_at || threadStamp,
         comments: issue.comments || 0,
         user: issue.user,
+        state: typeof issue.state === "string" ? issue.state : undefined,
         pull_request: isPull ? { html_url: htmlUrl } : undefined
       };
       // Whether the search already tracks this item this run (then normal
