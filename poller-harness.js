@@ -899,11 +899,12 @@ async function scenario(name, fixture, state, check) {
     }
   );
 
-  // Rotating pagination: one small page of persistent unread noise per run,
-  // with an actionable thread on page 2. The fixed first window would never
-  // reach it; the cursor does.
+  // A full page of persistent unread noise is followed by the page holding the
+  // actionable thread. The bounded window lists both pages in one run, and the
+  // local order inspects the actionable thread before the read-marker-only
+  // noise instead of spending the run budget on the noise first.
   const noisePage = [];
-  for (let index = 0; index < 3; index += 1) {
+  for (let index = 0; index < 50; index += 1) {
     noisePage.push({
       id: "9" + index,
       unread: true,
@@ -919,23 +920,19 @@ async function scenario(name, fixture, state, check) {
     updated_at: "2026-12-11T10:05:00Z",
     subject: { title: "item 50", type: "Issue", url: "https://api.github.com/repos/o/r/issues/50" }
   };
-  const rotating = {
+  const windowed = {
     notifications: [noisePage, [actionableThread]],
     items: { 50: { number: 50, title: "item 50", html_url: "https://github.com/o/r/issues/50", updated_at: "2026-12-11T10:05:00Z", comments: 0, user: { login: "human" } } },
     dismiss: []
   };
-  const afterFirstWindow = await scenario(
-    "the first notification window cannot see past the noise",
-    rotating,
-    null,
-    (_pending, _sent, state) => (state.notifications.page === 2 ? null : "expected the cursor to advance to page 2")
-  );
   await scenario(
-    "the next notification window reaches the actionable thread",
-    rotating,
-    afterFirstWindow,
-    (pending) =>
-      pending.length === 1 && pending[0].key === "o/r#50" ? null : "expected the actionable thread from page 2"
+    "a full page of unread noise does not hide the actionable thread behind it",
+    windowed,
+    null,
+    (pending, sent, state) =>
+      pending.length === 1 && pending[0].key === "o/r#50" && sent === 1 && state.notifications.page === undefined
+        ? null
+        : "expected the actionable thread from the next page in the same window"
   );
 
   // A notification-only item: the search does not see it yet (index lag, or it

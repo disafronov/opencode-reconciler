@@ -262,6 +262,31 @@ test("a pending entry is delivered even when seen describes a newer bot event", 
   assert.equal(JSON.parse(result.ledgerText).processed[LEDGER_KEY], entry.stamp);
 });
 
+test("the dispatcher starts the oldest queued activity first", (t) => {
+  const box = sandbox();
+  t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
+  // The poller may have detected the subtasks first (the inbox is listed
+  // newest first): the queue drains by the age of the activity, not by the
+  // order the entries were appended.
+  const entries = [
+    item(box, { key: REPO + "#31", number: 31, title: "newest", stamp: "2026-12-14T08:03:00.000Z" }),
+    item(box, { key: REPO + "#32", number: 32, title: "older", stamp: "2026-12-14T08:01:00.000Z" }),
+    item(box, { key: REPO + "#33", number: 33, title: "oldest", stamp: "2026-12-14T07:59:00.000Z" }),
+    item(box, { key: REPO + "#34", number: 34, title: "middle", stamp: "2026-12-14T08:02:00.000Z" })
+  ];
+  const result = run(box, fixture(box, {
+    automations: [{ name: "poller-github", state: { pending: entries } }]
+  }));
+  assert.equal(result.status, 0, result.stderr);
+  // MAX_START bounds the sessions started per pass: the three oldest go first.
+  const started = posts(result)
+    .filter((call) => call.endpoint === "/api/session")
+    .map((call) => call.payload.title);
+  assert.deepEqual(started, ["oldest", "older", "middle"]);
+  const ledger = JSON.parse(result.ledgerText);
+  assert.equal(ledger.processed["poller-github|" + REPO + "#31"], undefined, "the newest entry waits for the next pass");
+});
+
 test("the delivered prompt carries the instruction of the event source", (t) => {
   const box = sandbox();
   t.after(() => fs.rmSync(box.dir, { recursive: true, force: true }));
