@@ -13,6 +13,11 @@ const MAX_SCAN = 20;
 const INITIAL_SCAN_LOOKBACK_MS = 15 * 60 * 1000;
 // Notification channel (declared early: the listing runs before the search).
 const ACTIONABLE_REASONS = ["assign", "mention", "review_requested", "team_mention"];
+// Reasons that do not ask for work by themselves but mark a pull request the
+// bot takes part in: it authored the PR or commented in it. A review or a
+// comment by someone else there still wakes the worker through trackItem;
+// subscription noise on unrelated items stays swept.
+const PARTICIPATING_REASONS = ["author", "comment"];
 // The GitHub notifications API has no ascending order and always answers newest
 // first, so a pass lists a bounded window (page size and page cap) and orders
 // it locally. A page beyond the first is only requested while this much of the
@@ -1428,10 +1433,18 @@ function notificationKind(reason, pull) {
   return pull ? "PR activity" : "issue activity";
 }
 
+// Whether a listed thread is a pull request the bot takes part in: an own pull
+// request or one it commented in. No explicit ask, so only the activity read
+// decides whether there is new human work.
+function notificationParticipating(reason, target) {
+  return Boolean(target && target.pull) && PARTICIPATING_REASONS.indexOf(reason) !== -1;
+}
+
 // Whether inspecting a listed thread can queue work: an explicit ask, CI
-// activity, or an item the poller already tracks. It mirrors the noise
-// decision in the sweep, so ordering never changes what a thread does - only
-// when it is inspected. Deciding here needs no MCP call.
+// activity, a pull request the bot takes part in, or an item the poller
+// already tracks. It mirrors the noise decision in the sweep, so ordering
+// never changes what a thread does - only when it is inspected. Deciding here
+// needs no MCP call.
 function notificationActionable(thread) {
   if (!thread || thread.unread === false) return false;
   const threadId = String(thread.id || "");
@@ -1442,6 +1455,7 @@ function notificationActionable(thread) {
   if (reason === "ci_activity" || ACTIONABLE_REASONS.indexOf(reason) !== -1) return true;
   const target = notificationTarget(thread);
   if (!target) return false;
+  if (notificationParticipating(reason, target)) return true;
   const key = target.owner + "/" + target.repo + "#" + target.number;
   return Boolean(trackedKeys[key] || (previous.seen || {})[key]);
 }
@@ -1665,9 +1679,11 @@ function notificationSweepOrder(threads) {
         continue;
       }
       const key = target.owner + "/" + target.repo + "#" + target.number;
-      // Only explicit asks and items the poller already tracks are dispatched;
-      // arbitrary subscription noise is swept unread -> read without work.
-      if (ACTIONABLE_REASONS.indexOf(reason) === -1 && !trackedKeys[key] && !(previous.seen || {})[key]) {
+      // Only explicit asks, participating pull requests and items the poller
+      // already tracks are inspected; arbitrary subscription noise is swept
+      // unread -> read without work.
+      if (ACTIONABLE_REASONS.indexOf(reason) === -1 && !notificationParticipating(reason, target) &&
+          !trackedKeys[key] && !(previous.seen || {})[key]) {
         await markThreadRead(threadId, threadStamp);
         continue;
       }

@@ -20,7 +20,7 @@ PAYLOAD.action.code = renderDefaults(PAYLOAD.action.code);
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 const runPoller = new AsyncFunction("tools", "args", "state", PAYLOAD.action.code);
 
-const { BOT_LOGIN: BOT } = require("./identity.js");
+const { BOT_LOGIN: BOT, BOT_EMAIL } = require("./identity.js");
 
 // The actual MCP tool result shape: a text block carrying JSON (verified
 // against the official GitHub MCP for notifications), or an isError envelope
@@ -259,6 +259,84 @@ test("subscription noise is never dispatched", async () => {
   const result = await poll(fixture, null);
   assert.equal(result.state.pending.length, 0);
   assert.deepEqual(result.state.notifications.ack, {});
+});
+
+test("an own pull request is tracked and a later human review wakes the worker", async () => {
+  const thread = (reason, updated) => ({
+    id: "110",
+    unread: true,
+    reason,
+    updated_at: updated,
+    subject: { title: "own pull request", type: "PullRequest", url: "https://api.github.com/repos/o/r/pulls/77" }
+  });
+  const fixtures = (reason, updated, reviewed) => ({
+    notifications: [[thread(reason, updated)]],
+    items: {
+      77: {
+        number: 77,
+        title: "own pull request",
+        html_url: "https://github.com/o/r/pull/77",
+        updated_at: updated,
+        comments: 0,
+        user: { login: BOT },
+        pull_request: { html_url: "https://github.com/o/r/pull/77" }
+      }
+    },
+    comments: { 77: [] },
+    reviewsByPr: {
+      77: reviewed
+        ? [{ user: { login: "human" }, state: "CHANGES_REQUESTED", submitted_at: "2026-12-11T10:20:00Z" }]
+        : []
+    },
+    commitsByPr: { 77: [{ author: { email: BOT_EMAIL, date: "2026-12-11T10:04:00Z" } }] },
+    reviewThreadsByPr: { 77: [] },
+    dismiss: [],
+    dismissed: []
+  });
+  // The creation notification only seeds the seen cache: the bot's own commit
+  // must not wake a worker.
+  const created = fixtures("author", "2026-12-11T10:05:00Z", false);
+  const first = await poll(created, null);
+  assert.equal(first.state.pending.length, 0, "an own creation alone queues nothing");
+  assert.ok(first.state.seen["o/r#77"], "the own pull request is tracked");
+  assert.deepEqual(created.dismissed, ["110"], "the creation thread is marked read");
+
+  // A human review on the own pull request is work even though "comment" is
+  // not an explicit ask: without the tracking above it was swept as noise.
+  const second = await poll(fixtures("comment", "2026-12-11T10:20:00Z", true), first.state);
+  assert.deepEqual(second.state.pending.map((entry) => entry.key), ["o/r#77"]);
+  assert.equal(second.state.pending[0].event.source, "review");
+  assert.equal(second.state.pending[0].event.author, "human");
+});
+
+test("an own issue notification is not tracked without an explicit ask", async () => {
+  const fixture = {
+    notifications: [[{
+      id: "111",
+      unread: true,
+      reason: "author",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "own issue", type: "Issue", url: "https://api.github.com/repos/o/r/issues/78" }
+    }]],
+    items: {
+      78: {
+        number: 78,
+        title: "own issue",
+        html_url: "https://github.com/o/r/issues/78",
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 0,
+        user: { login: BOT }
+      }
+    },
+    comments: { 78: [] },
+    dismiss: [],
+    dismissed: []
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 0);
+  assert.deepEqual(result.state.seen, {});
+  assert.deepEqual(result.state.notifications.ack, {});
+  assert.deepEqual(fixture.dismissed, ["111"]);
 });
 
 test("a newer event in an acked thread is queued before it is marked read", async () => {

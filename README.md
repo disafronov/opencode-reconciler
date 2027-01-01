@@ -268,7 +268,10 @@ read marker, oldest activity first within each group. A backlog of
 subscription noise therefore never spends the run budget ahead of an older
 task, and the oldest unread work is queued - and dispatched - before newer
 activity. Processed threads are marked read, so the window slides towards the
-older threads whenever the inbox does not fit it. Tool results are validated:
+older threads whenever the inbox does not fit it. A pull request the bot
+authored or commented in is tracked from its `author`/`comment` notification,
+so a later human review or comment there wakes the worker instead of being
+swept as subscription noise. Tool results are validated:
 the unwrapped payload and the raw MCP result are both understood, and an
 `isError` envelope is an error, never an empty list or a success. Work queued
 from a notification alone stays in the queue for a bounded time (7 days) even
