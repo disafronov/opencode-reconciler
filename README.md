@@ -517,7 +517,10 @@ treated the same way. Ownership is compared on canonical (`realpath`)
 directories and revalidated right before a removal. A worktree that is dirty,
 has unpushed commits or has live processes inside it is kept - processes are
 never killed - and removal uses `git worktree remove` without `--force`, so git
-itself refuses a worktree that changed after the check.
+itself refuses a worktree that changed after the check. Git also refuses any
+worktree that ever initialised a submodule, even a clean one; for that refusal
+only, the dispatcher re-runs the keep checks and retries the removal with
+`--force`, so a clean submodule worktree does not leak forever.
 
 Dispatcher checks for recovery on every pass, even without a poller. It skips
 sessions removed or dispatched in the same pass. It inspects dispatcher-owned

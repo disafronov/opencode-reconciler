@@ -10,7 +10,8 @@
 // lifecycle"): a complete paginated inventory with strict cursor and entry
 // validation, fail-closed inventory handling, canonical ownership
 // revalidation right before a removal, preservation of dirty, unpushed and
-// live worktrees, and removal without killing or forcing.
+// live worktrees, and removal without killing - forcing only a clean worktree
+// git refuses solely because it initialised a submodule.
 "use strict";
 
 const assert = require("node:assert/strict");
@@ -261,6 +262,30 @@ test("dispatcher preserves a worktree with live processes and never kills them",
   assert.equal(child.signalCode, null, "cleanup must never signal worktree processes");
 });
 
+// Add a repository submodule at mod/ and re-anchor origin/main so fresh
+// worktrees contain it. The submodule is a local repository: no network.
+function addSubmodule(box) {
+  const source = path.join(box.root, "submodule-source");
+  fs.mkdirSync(source, { recursive: true });
+  fs.writeFileSync(path.join(source, "README.md"), "submodule\n");
+  h.git(source, ["init", "-b", "main"]);
+  h.git(source, ["config", "user.name", "Dispatch Test"]);
+  h.git(source, ["config", "user.email", "dispatch-test@example.com"]);
+  h.git(source, ["add", "."]);
+  h.git(source, ["commit", "-m", "init"]);
+  h.git(box.repo, ["-c", "protocol.file.allow=always", "submodule", "add", source, "mod"]);
+  h.git(box.repo, ["commit", "-m", "add submodule"]);
+  h.git(box.repo, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+}
+
+// A worktree whose submodule was initialised, like a session that ran the
+// repository's own setup in its checkout.
+function initializedSubmoduleWorktree(box, branch) {
+  const worktree = h.addWorktree(box, branch);
+  h.git(worktree, ["-c", "protocol.file.allow=always", "submodule", "update", "--init"]);
+  return worktree;
+}
+
 // --- removal -------------------------------------------------------------
 
 test("dispatcher removes a clean orphan without forcing", (t) => {
@@ -276,7 +301,7 @@ test("dispatcher removes a clean orphan without forcing", (t) => {
   assert.equal(registered.includes(worktree), false, "git no longer registers the removed worktree");
 });
 
-test("dispatcher never force-removes a worktree", (t) => {
+test("dispatcher does not force-remove a normal clean orphan", (t) => {
   const box = h.sandbox(t);
   h.addWorktree(box, "issue-no-force");
   // Record every git invocation the dispatcher makes.
@@ -293,6 +318,43 @@ test("dispatcher never force-removes a worktree", (t) => {
   const removals = calls.filter((call) => call.includes("worktree remove"));
   assert.equal(removals.length, 1, "the clean orphan is removed");
   assert.equal(removals[0].includes("--force"), false, "removal must not force");
+});
+
+test("dispatcher removes a clean orphan worktree with initialised submodules", (t) => {
+  const box = h.sandbox(t);
+  addSubmodule(box);
+  const worktree = initializedSubmoduleWorktree(box, "issue-submodule");
+  assert.equal(h.git(worktree, ["status", "--porcelain"]).trim(), "", "the fixture worktree is clean");
+  h.setControl(box, { sessions: { "": { data: [h.systemSession()] } } });
+  // Record every git invocation the dispatcher makes.
+  const log = path.join(box.root, "git.log");
+  const realGit = require("node:child_process").execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const wrapper = path.join(box.bin, "git");
+  fs.writeFileSync(wrapper, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + JSON.stringify(log) + "\nexec " + JSON.stringify(realGit) + " \"$@\"\n", { mode: 0o755 });
+
+  const out = run(box);
+
+  assert.equal(fs.existsSync(worktree), false, "a clean submodule worktree is still cleaned up");
+  assert.match(out, /orphan worktree removed/);
+  assert.doesNotMatch(out, /orphan worktree remove failed/);
+  const removals = fs.readFileSync(log, "utf8").split("\n").filter((call) => call.includes("worktree remove"));
+  assert.equal(removals.length, 2, "git refuses the plain removal, then the forced retry succeeds");
+  assert.equal(removals[0].includes("--force"), false, "the first attempt never forces");
+  assert.equal(removals[1].includes("--force"), true, "only the submodule refusal is retried with force");
+});
+
+test("dispatcher preserves a worktree whose submodule has uncommitted changes", (t) => {
+  const box = h.sandbox(t);
+  addSubmodule(box);
+  const worktree = initializedSubmoduleWorktree(box, "issue-submodule-dirty");
+  fs.writeFileSync(path.join(worktree, "mod", "notes.txt"), "submodule work in progress\n");
+  h.setControl(box, { sessions: { "": { data: [h.systemSession()] } } });
+
+  const out = run(box);
+
+  assert.ok(fs.existsSync(path.join(worktree, "mod", "notes.txt")), "submodule work must survive cleanup");
+  assert.match(out, /kept \(dirty\)/);
+  assert.doesNotMatch(out, /orphan worktree remove failed/);
 });
 
 // --- provisioning --------------------------------------------------------
