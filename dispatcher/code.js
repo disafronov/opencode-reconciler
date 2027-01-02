@@ -451,10 +451,37 @@ function keepReason(worktree) {
   return "";
 }
 
+// git refuses to remove a worktree that ever initialised a submodule
+// ("working trees containing submodules cannot be moved or removed") even
+// when the worktree and its submodules are clean. keepReason already proved
+// the worktree disposable; re-check it right before the single forced retry,
+// so a worktree that changed in the meantime is still kept and never forced.
+// Returns the keep reason when the removal must not proceed, or "" once the
+// worktree is removed.
+const SUBMODULE_REMOVE_REFUSAL = "working trees containing submodules cannot be moved or removed";
+
+function removeWorktree(repo, worktree) {
+  // stderr is captured (it carries the refusal text) instead of inherited, so
+  // the expected submodule refusal is not echoed to the service journal.
+  const options = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] };
+  try {
+    execFileSync("git", ["-C", repo, "worktree", "remove", worktree], options);
+    return "";
+  } catch (err) {
+    const message = String(err && err.message ? err.message : err);
+    if (message.indexOf(SUBMODULE_REMOVE_REFUSAL) === -1) throw err;
+  }
+  const reason = keepReason(worktree);
+  if (reason) return reason;
+  execFileSync("git", ["-C", repo, "worktree", "remove", "--force", worktree], options);
+  return "";
+}
+
 // Remove worktrees no session owns. The pass holds the worktree lock, so no
 // provisioning runs concurrently. A complete inventory, a canonical ownership
 // comparison, an ownership revalidation and a final keep check make the
-// removal safe; `git worktree remove` (never --force) is the last guard, and
+// removal safe; `git worktree remove` (never --force, except the submodule
+// refusal retried by removeWorktree after re-checking) is the last guard, and
 // processes are never killed: a worktree with live processes is kept.
 function cleanupOrphanWorktrees(inventory) {
   if (!inventory.ok) {
@@ -499,8 +526,13 @@ function cleanupOrphanWorktrees(inventory) {
       continue;
     }
     try {
-      execFileSync("git", ["-C", worktree.repo, "worktree", "remove", worktree.path], { encoding: "utf8" });
-      log("orphan worktree removed: " + worktree.path);
+      const removalReason = removeWorktree(worktree.repo, worktree.path);
+      if (removalReason) {
+        log("orphan worktree kept (" + removalReason + "): " + worktree.path);
+        if (/unreadable/.test(removalReason)) reportFailure("inspect orphan worktree", removalReason, worktree.path);
+      } else {
+        log("orphan worktree removed: " + worktree.path);
+      }
     } catch (err) {
       log("orphan worktree remove failed: " + worktree.path + ": " + (err.message || err));
       reportFailure("remove orphan worktree", err, worktree.path);
@@ -1015,7 +1047,10 @@ function provisionWorktree(repo, entry, sessionID) {
         // A process, or an unreadable status/history/process list, is unknown
         // safety: never start a new agent there.
         if (reason) throw new Error("legacy worktree is not safe to adopt (" + reason + "); deferring: " + legacy);
-        execFileSync("git", ["-C", repo, "worktree", "remove", legacy], { encoding: "utf8" });
+        const removalReason = removeWorktree(repo, legacy);
+        if (removalReason) {
+          throw new Error("legacy worktree is not safe to remove (" + removalReason + "); deferring: " + legacy);
+        }
         log("removed clean legacy worktree: " + legacy);
       }
     }
