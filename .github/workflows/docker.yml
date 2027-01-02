@@ -1,4 +1,5 @@
 ---
+# SPDX-License-Identifier: Apache-2.0
 name: "Docker"
 
 "on":
@@ -16,21 +17,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  validate:
+  prepare:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-latest
+    runs-on: ${{ (github.event.repository.private && vars.RUNNER_LABEL) || 'ubuntu-latest' }}
     permissions: {}
     outputs:
       aliases: ${{ steps.aliases.outputs.tags }}
-      pr-head-short-sha: ${{ steps.pr-head.outputs.sha }}
+      image: ${{ steps.metadata.outputs.image }}
+      tags: ${{ steps.metadata.outputs.tags }}
+      labels: ${{ steps.metadata.outputs.labels }}
+      flavor: ${{ steps.metadata.outputs.flavor }}
     steps:
-      - name: Shorten PR head SHA
-        id: pr-head
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: echo "sha=${SHA:0:7}" >> "$GITHUB_OUTPUT"
       - name: Validate release tag
         if: github.event_name == 'push'
         shell: bash
@@ -41,6 +38,26 @@ jobs:
             echo "::error::Invalid release tag: $TAG"
             exit 1
           fi
+
+      - name: Prepare build metadata
+        id: metadata
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          {
+            echo "image=${IMAGE,,}"
+            echo "flavor=latest=false"
+            echo "labels=${SHA:+image.pr.head.sha=$SHA}"
+            echo 'tags<<EOF'
+            echo "type=ref,event=pr,suffix=-${SHA:0:7}"
+            echo "type=ref,event=pr,suffix=-$RUN_NUMBER.$RUN_ATTEMPT"
+            echo 'type=semver,pattern={{version}}'
+            echo EOF
+          } >> "$GITHUB_OUTPUT"
 
       - name: Select floating tags
         id: aliases
@@ -69,9 +86,10 @@ jobs:
               print(f"tags={json.dumps(aliases)}", file=output)
           PY
 
-  docker:
-    name: Docker
-    needs: validate
+  docker-upstream:
+    name: Docker (upstream)
+    if: ${{ !github.event.repository.private || vars.RUNNER_LABEL == '' }}
+    needs: prepare
     uses: docker/github-builder/.github/workflows/build.yml@v1
     permissions:
       contents: read
@@ -80,39 +98,92 @@ jobs:
     with:
       output: image
       push: true
-      # Both platforms are built by default; set the repository variable
-      # DISABLE_ARM64 to true for repositories whose base image has no arm64
-      # manifest.
+      # Preserve upstream platform selection.
       platforms: ${{ vars.DISABLE_ARM64 == 'true' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
       cache: true
       cache-mode: max
       set-meta-labels: true
-      meta-labels: |
-        ${{ github.event.pull_request.head.sha && format('image.pr.head.sha={0}', github.event.pull_request.head.sha) || '' }}
-      meta-images: ghcr.io/${{ github.repository }}
-      meta-flavor: |
-        latest=false
-      meta-tags: |
-        type=ref,event=pr,suffix=-${{ needs.validate.outputs.pr-head-short-sha }}
-        type=ref,event=pr,suffix=-${{ github.run_number }}.${{ github.run_attempt }}
-        type=semver,pattern={{version}}
+      meta-labels: ${{ needs.prepare.outputs.labels }}
+      meta-images: ${{ needs.prepare.outputs.image }}
+      meta-flavor: ${{ needs.prepare.outputs.flavor }}
+      meta-tags: ${{ needs.prepare.outputs.tags }}
     secrets:
       registry-auths: |
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+  docker-local:
+    name: Docker (local)
+    if: ${{ github.event.repository.private && vars.RUNNER_LABEL != '' }}
+    needs: prepare
+    runs-on: ${{ vars.RUNNER_LABEL }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.ref }}
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Login to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        env:
+          DOCKER_METADATA_PR_HEAD_SHA: "true"
+        with:
+          images: ${{ needs.prepare.outputs.image }}
+          flavor: ${{ needs.prepare.outputs.flavor }}
+          tags: ${{ needs.prepare.outputs.tags }}
+          labels: ${{ needs.prepare.outputs.labels }}
+      - name: Cache Docker layers
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/.buildx-cache
+          key: ${{ runner.os }}-local-amd64-buildx-${{ github.event.pull_request.head.sha || github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-local-amd64-buildx-
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: mode=min,version=v1
+          sbom: false
+          cache-from: |
+            type=local,src=${{ runner.temp }}/.buildx-cache
+            type=registry,ref=${{ needs.prepare.outputs.image }}:latest
+          cache-to: |
+            type=local,mode=max,dest=${{ runner.temp }}/.buildx-cache,reset=true
+            type=inline
+
   reconcile:
     name: Reconcile ${{ matrix.tag }}
-    needs: [validate, docker]
-    if: needs.validate.outputs.aliases != '[]'
-    runs-on: ubuntu-latest
+    needs: [prepare, docker-upstream, docker-local]
+    if: >-
+      ${{ !cancelled() && needs.prepare.result == 'success' &&
+          needs.prepare.outputs.aliases != '[]' &&
+          ((needs.docker-upstream.result == 'success' && needs.docker-local.result == 'skipped') ||
+           (needs.docker-local.result == 'success' && needs.docker-upstream.result == 'skipped')) }}
+    runs-on: ${{ (github.event.repository.private && vars.RUNNER_LABEL) || 'ubuntu-latest' }}
     permissions:
       packages: write
     strategy:
       fail-fast: false
       matrix:
-        tag: ${{ fromJSON(needs.validate.outputs.aliases) }}
+        tag: ${{ fromJSON(needs.prepare.outputs.aliases) }}
     concurrency:
       group: docker-reconcile-${{ matrix.tag }}
       cancel-in-progress: false
@@ -135,7 +206,7 @@ jobs:
       - name: Reconcile floating tag
         shell: bash
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
+          IMAGE: ${{ needs.prepare.outputs.image }}
           ALIAS: ${{ matrix.tag }}
         run: |
           python3 - <<'PY'
