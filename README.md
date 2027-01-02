@@ -175,7 +175,7 @@ is kept, and a thread is never acknowledged or marked read before its work is
 durable. An activity read is only started when the remaining budget can
 plausibly pay for all of its calls; it is then deferred whole, never
 classified from a partial view, and every skipped eyes reaction is remembered
-on its queue entry and retried. Discovery rotates across passes - the search
+in the state's marker list and retried. Discovery rotates across passes - the search
 channels resume where the previous pass stopped - so sustained latency cannot
 starve one channel forever. When a pass leaves work deferred, it records an
 explicit `state.incomplete` marker (`reason`, readable `message`, `at`,
@@ -194,6 +194,38 @@ within the run budget, and an item at the cursor boundary is skipped without
 another MCP read unless its comment count changed. Retained state migrates a
 legacy `lastPoll` watermark into the per-scope cursors without dropping queued
 or cached work.
+
+### Acknowledgement markers
+
+The eyes reaction is the only GitHub-visible sign that the poller picked a
+maintainer's activity up; the Dispatcher adds none, and there is no webhook, so
+the marker appears on a poller pass (every five minutes), not immediately.
+
+The marker goes on the comment that caused the wake - a conversation comment by
+its `comment_id`, an inline review comment by the id in its
+`#discussion_r<id>` anchor - and on every conversation comment written since
+the previous pass, so several comments between two passes are all
+acknowledged. When the trigger is a review, a commit, a review request or an
+item without activity yet, the marker goes on the item itself. The bot's own
+activity is never acknowledged.
+
+The trigger is the newest activity, but the bot's own reply must not swallow a
+human comment that arrived before it (an active worker answers before the next
+pass runs). The poller therefore keeps the newest event it handled as a
+watermark in `seen` and looks back for human activity after it: a comment
+hidden behind the bot's own reply still wakes the work and is acknowledged on
+that comment. A state written before the watermark existed behaves like a
+first sighting.
+
+Review-thread comments come back with a string `author` and no `id`/`user`
+fields (`pull_request_read` `get_review_comments`), unlike issue comments; both
+shapes are normalized here and in the comment scan. Without that the bot's own
+inline replies looked human and an inline mention had no comment to react to.
+
+Markers are kept in `state.reactions` (bounded to 50, oldest dropped), not on
+the queue entry: the Dispatcher may acknowledge and prune the entry before the
+next pass applies a marker the budget skipped. An entry left with
+`reactionPending` by an older build is migrated into the list once.
 
 Residual limitation: a single MCP call has no timeout of its own and cannot be
 cancelled from Code Mode, so the hard cap can still kill a pass inside one
@@ -411,9 +443,9 @@ bytes:
 
 - the policy is stored once, not once per entry (v3);
 - carried discovery candidates keep only the fields `trackItem` reads back;
-- delivered-report fingerprints and the dedup/notification caches are bounded
-  (oldest activity first) and a failure backlog is handed off in combined
-  prompts instead of being dropped;
+- delivered-report fingerprints, the dedup/notification caches and the
+  acknowledgement marker list are bounded (oldest activity first) and a failure
+  backlog is handed off in combined prompts instead of being dropped;
 - the queue applies backpressure: a pass that cannot persist a new entry
   defers the item (no seen stamp, no queue entry, no notification
   acknowledgement) and retries it after the Dispatcher drained work.

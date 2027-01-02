@@ -109,6 +109,10 @@ const SEEN_BUDGET_BYTES = 6000;
 const DISCOVERED_BUDGET_BYTES = 3000;
 const REPORTED_BUDGET_BYTES = 2500;
 const NOTIFICATION_BUDGET_BYTES = 4000;
+// Upper bound of acknowledgement markers kept across passes. A marker is
+// best-effort: the oldest one is dropped when a backlog of skipped passes
+// grows past this cap.
+const MAX_PENDING_REACTIONS = 50;
 
 // How much of the run budget is left, and whether anything may still start.
 function remainingBudgetMs() {
@@ -517,6 +521,10 @@ function trimCappedSections(state) {
   // Entries used by this pass are evicted last: dropping them would cost a
   // re-inspection (and a re-queue of the same stamp) on the very next run.
   trimMapTo(state.seen, SEEN_BUDGET_BYTES, (entry, key) => (trackedKeys[key] ? "~" : "") + ((entry && entry.u) || ""));
+  // The oldest markers go first: they are best-effort and never block work.
+  if (state.reactions.length > MAX_PENDING_REACTIONS) {
+    state.reactions.splice(0, state.reactions.length - MAX_PENDING_REACTIONS);
+  }
   trimMapTo(state.notifications.seen, NOTIFICATION_BUDGET_BYTES / 2, (stamp) => stamp);
   trimMapTo(state.notifications.ack, NOTIFICATION_BUDGET_BYTES / 2, (record) => record && record.stamp);
   trimMapTo(state.reported, REPORTED_BUDGET_BYTES, (at) => at);
@@ -550,6 +558,7 @@ function fitOutput(state) {
   state.reported = object(state.reported);
   state.pendingReports = array(state.pendingReports);
   state.discovered = array(state.discovered);
+  state.reactions = array(state.reactions);
   state.notifications = object(state.notifications);
   state.notifications.seen = object(state.notifications.seen);
   state.notifications.ack = object(state.notifications.ack);
@@ -576,6 +585,11 @@ function fitOutput(state) {
     }
     if (allowHandoff && state.pendingReports.length > 0) return handoffReport(state, handed);
     if (dropOldest(state.notifications.ack, (record) => record && record.stamp)) return true;
+    // Markers are best-effort acknowledgements: losing one never costs work.
+    if (state.reactions.length > 0) {
+      state.reactions.shift();
+      return true;
+    }
     if (dropOldest(state.seen, (entry, key) => (trackedKeys[key] ? "~" : "") + ((entry && entry.u) || ""))) return true;
     // Timing telemetry is optional: drop it before failing the pass.
     if (state.lastRunStartedAt !== undefined || state.lastRunDurationMs !== undefined ||
@@ -637,8 +651,81 @@ function ignoredReleaseComment(item, body) {
     semanticReleaseComment(body);
 }
 
+// Activity events name their author in two shapes: `issue_read` returns issue
+// and PR conversation comments with a `user` object, while the
+// `get_review_comments` threads carry a plain `author` login. Both are
+// normalized here so the bot filter sees the same login either way.
+function commentAuthor(entry) {
+  if (!entry || typeof entry !== "object") return null;
+  if (entry.user && typeof entry.user.login === "string" && entry.user.login) return entry.user.login;
+  if (typeof entry.author === "string" && entry.author) return entry.author;
+  return null;
+}
+
+// A review-thread comment carries no `id` field: its numeric id is the
+// `#discussion_r<id>` anchor of `html_url`. A server that does expose `id`
+// wins. No id means the marker can only go on the item itself.
+function reviewCommentId(comment) {
+  if (!comment || typeof comment !== "object") return null;
+  if (Number.isInteger(comment.id)) return comment.id;
+  const match = /#discussion_r(\d+)/.exec(String(comment.html_url || ""));
+  return match ? Number(match[1]) : null;
+}
+
+// The dedup identity of an activity event: its timestamp and author. It is
+// the watermark a pass stores in `seen` once it handled the event.
+function eventKeyOf(event) {
+  return event ? event.at + "|" + (event.author || "") : "";
+}
+
+// Whether an event appeared after the watermark the previous pass handled. A
+// timestamp tie is not new: every event of that second was already visible to
+// the pass that stored the watermark.
+function eventIsFresh(event, watermark) {
+  if (!event || !watermark) return false;
+  const marker = String(watermark).split("|")[0];
+  return event.at > marker && eventKeyOf(event) !== watermark;
+}
+
+// Put the eyes marker on the comment that caused the work, or on the item
+// itself when the trigger was not an ordinary comment (a review, a commit or
+// an item without any activity yet). Best effort: one tool call.
+async function applyReaction(target) {
+  const key = typeof target.key === "string" ? target.key : "";
+  const hash = key.lastIndexOf("#");
+  const repo = hash > 0 ? key.slice(0, hash) : "";
+  const parts = repo.split("/");
+  const number = Number(key.slice(hash + 1));
+  if (parts.length !== 2 || !Number.isInteger(number) || number <= 0) return null;
+  if (target.commentId && target.source === "comment") {
+    return githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
+      owner: parts[0],
+      repo: parts[1],
+      issue_number: number,
+      comment_id: target.commentId,
+      reaction: "eyes"
+    }));
+  }
+  if (target.commentId && target.source === "review_comment") {
+    return githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_reply_to_pull_request_comment({
+      owner: parts[0],
+      repo: parts[1],
+      commentId: target.commentId,
+      reaction: "eyes"
+    }));
+  }
+  return githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
+    owner: parts[0],
+    repo: parts[1],
+    issue_number: number,
+    reaction: "eyes"
+  }));
+}
+
 // The bot's own comments, reviews and commits bump updated_at. Wake only when
-// the latest visible activity is someone else's.
+// the latest visible activity is someone else's. `latest` is the newest real
+// activity, `actionable` the same stream without the bot's own events, and
+// `releaseLatest` tells that the newest raw activity is an ignored release note.
 async function latestActivity(item) {
   const parts = repoOf(item).split("/");
   if (parts.length !== 2) return null;
@@ -657,7 +744,7 @@ async function latestActivity(item) {
     }));
     if (thread === RATE_LIMITED) return RATE_LIMITED;
     for (const comment of thread.comments || []) {
-      const event = { at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "comment" };
+      const event = { at: comment.created_at || "", author: commentAuthor(comment), id: comment.id, source: "comment" };
       // Kept out of the actionable events, but it still marks the newest raw
       // activity so the caller can tell a release note from an invisible
       // change.
@@ -681,7 +768,7 @@ async function latestActivity(item) {
       }));
       if (reviews === RATE_LIMITED) return RATE_LIMITED;
       for (const review of reviews || []) {
-        events.push({ at: review.submitted_at || "", author: review.user ? review.user.login : null, source: "review" });
+        events.push({ at: review.submitted_at || "", author: commentAuthor(review), source: "review" });
       }
     } catch (err) {
       // Fail open.
@@ -701,7 +788,12 @@ async function latestActivity(item) {
       if (threads === RATE_LIMITED) return RATE_LIMITED;
       for (const thread of threads.review_threads || []) {
         for (const comment of thread.comments || []) {
-          events.push({ at: comment.created_at || "", author: comment.user ? comment.user.login : null, id: comment.id, source: "review_comment" });
+          events.push({
+            at: comment.created_at || "",
+            author: commentAuthor(comment),
+            id: reviewCommentId(comment),
+            source: "review_comment"
+          });
         }
       }
     } catch (err) {
@@ -734,6 +826,7 @@ async function latestActivity(item) {
 
   let latest = null;
   let newest = null;
+  const actionable = [];
   for (const event of events) {
     if (!event.at) continue;
     // On an exact timestamp tie the real activity wins over a release note.
@@ -741,11 +834,15 @@ async function latestActivity(item) {
       newest = event;
     }
     if (event.release) continue;
-    if (!latest || event.at > latest.at) latest = event;
+    // On a tie the event that can be reacted to directly (a comment carrying
+    // an id) wins over a review or a commit of the same second.
+    if (!latest || event.at > latest.at || (event.at === latest.at && !latest.id && event.id)) latest = event;
+    if (event.author !== BOT_LOGIN) actionable.push(event);
   }
-  // releaseLatest: the newest activity is an ignored semantic-release note;
-  // `latest` is the newest real activity before it.
-  return { latest, releaseLatest: Boolean(newest && newest.release) };
+  // `latest`: the newest real activity (it may be the bot's own);
+  // `actionable`: the same stream without the bot's own activity;
+  // `releaseLatest`: the newest raw activity is an ignored semantic-release note.
+  return { latest, actionable, releaseLatest: Boolean(newest && newest.release) };
 }
 
 // Comment mentions are invisible to the GitHub search index (comment text is
@@ -769,7 +866,7 @@ async function hasRecentMention(item, sinceIso, inclusive) {
     }));
     if (thread === RATE_LIMITED) return RATE_LIMITED;
     for (const comment of thread.comments || []) {
-      events.push({ at: comment.created_at || "", by: comment.user ? comment.user.login : "", body: comment.body || "" });
+      events.push({ at: comment.created_at || "", by: commentAuthor(comment) || "", body: comment.body || "" });
     }
   } catch (err) {
     // Fail open: the window is retried on the next run.
@@ -788,7 +885,7 @@ async function hasRecentMention(item, sinceIso, inclusive) {
       if (threads === RATE_LIMITED) return RATE_LIMITED;
       for (const thread of threads.review_threads || []) {
         for (const comment of thread.comments || []) {
-          events.push({ at: comment.created_at || "", by: comment.user ? comment.user.login : "", body: comment.body || "" });
+          events.push({ at: comment.created_at || "", by: commentAuthor(comment) || "", body: comment.body || "" });
         }
       }
     } catch (err) {
@@ -911,6 +1008,44 @@ function reconcileTicketType(item) {
 // resurrect the acknowledged entries for one more run.
 previous.pending = queue.all();
 
+// ---- acknowledgement markers ----------------------------------------------
+// The eyes reaction is the only GitHub-visible sign that the poller picked an
+// activity up. Markers live in a state list of their own instead of on the
+// queue entry: the dispatcher may acknowledge (and the next pass prune) the
+// entry before the marker was applied, and the marker must survive that.
+const reactions = [];
+const reactionKeys = {};
+function reactionIdentity(key, commentId, source) {
+  return key + "|" + (commentId || "") + "|" + (source || "");
+}
+function rememberReaction(key, commentId, source) {
+  const marker = commentId || null;
+  const origin = marker ? (source || null) : null;
+  const id = reactionIdentity(key, marker, origin);
+  if (reactionKeys[id]) return;
+  reactionKeys[id] = true;
+  reactions.push({ key, commentId: marker, source: origin });
+  while (reactions.length > MAX_PENDING_REACTIONS) {
+    const dropped = reactions.shift();
+    delete reactionKeys[reactionIdentity(dropped.key, dropped.commentId, dropped.source)];
+  }
+}
+for (const marker of Array.isArray(previous.reactions) ? previous.reactions : []) {
+  if (marker && typeof marker.key === "string" && marker.key) {
+    rememberReaction(marker.key, marker.commentId, marker.source);
+  }
+}
+// An older build kept a deferred marker on the pending entry itself; carry it
+// over once, then forget the field.
+for (const entry of previous.pending || []) {
+  if (entry && entry.reactionPending) {
+    if (typeof entry.key === "string" && entry.key) {
+      rememberReaction(entry.key, entry.commentId || null, entry.commentSource || null);
+    }
+    delete entry.reactionPending;
+  }
+}
+
 // The machine-readable result of this pass, published as the last output line:
 // the runtime's own wrapper (a delivery target) and every diagnostic precede
 // it, and the dispatcher reads the last valid JSON line. Only the state the dispatcher
@@ -955,6 +1090,7 @@ if (Number.isFinite(backoffUntilMs) && backoffUntilMs > Date.now()) {
     policies: policyState(previous.pending),
     queueBudget: queue.budget,
     pending: previous.pending,
+    reactions,
     rateLimit: previousRateLimit,
     reported: report.reported,
     pendingReports: report.pendingReports,
@@ -1073,22 +1209,36 @@ async function trackItem(item, kind) {
     return "deferred";
   }
   const latest = activity.latest;
-  const eventKey = latest ? latest.at + "|" + (latest.author || "") : "";
+  const eventKey = eventKeyOf(latest);
+  // The newest event the previous pass handled: everything at or before it is
+  // accounted for. A state written before the watermark existed has none.
+  const watermark = old && typeof old.e === "string" ? old.e : "";
+  // Human activity since the watermark. The bot's own reply can be newer than
+  // the comment that asked for work (an active worker answered before this
+  // pass ran): that comment is still the trigger and must not be swallowed.
+  const fresh = old ? activity.actionable.filter((event) => eventIsFresh(event, watermark)) : [];
+  let trigger = latest && latest.author !== BOT_LOGIN ? latest : null;
+  for (const event of fresh) {
+    if (!trigger || event.at > trigger.at) trigger = event;
+  }
   // The newest activity is only an ignored semantic-release note: when the
   // real activity before it is unchanged, move the seen stamp forward and
   // queue nothing - the bump must not read as an invisible change.
-  if (activity.releaseLatest && (!old || eventKey === old.e)) {
+  if (activity.releaseLatest && (!old || eventKey === watermark) && fresh.length === 0) {
     seen[key] = { ...stamp, e: eventKey };
     return "ignored";
   }
-  if (latest && latest.author === BOT_LOGIN) {
-    const invisibleChange = old && eventKey === old.e;
+  if (!trigger && latest && latest.author === BOT_LOGIN) {
+    const invisibleChange = old && eventKey === watermark;
     if (!invisibleChange) {
       seen[key] = { ...stamp, e: eventKey };
       return "ignored";
     }
   }
   const repo = repoOf(item);
+  // The event that caused the queueing. The dispatcher dispatches the entry
+  // as it is and the marker goes on this event (or on the item).
+  const wake = trigger || latest;
   const entry = {
     key,
     number: item.number,
@@ -1099,12 +1249,10 @@ async function trackItem(item, kind) {
     repo,
     kind,
     author: item.user && item.user.login ? item.user.login : "",
-    // The event that caused the queueing; the reaction goes on it when it is
-    // a comment, and the dispatcher dispatches the entry as it is.
-    event: latest ? { at: latest.at, author: latest.author, id: latest.id || null, source: latest.source || null } : null,
+    event: wake ? { at: wake.at, author: wake.author, id: wake.id || null, source: wake.source || null } : null,
     dispatch: true,
-    commentId: latest && latest.id ? latest.id : null,
-    commentSource: latest ? latest.source || null : null,
+    commentId: wake && wake.id ? wake.id : null,
+    commentSource: wake ? wake.source || null : null,
     // The session starts in its repository directory (the deployment layout).
     directory: repo.indexOf("/") === -1 || repo.indexOf("unknown/") === 0
       ? "/srv"
@@ -1122,6 +1270,19 @@ async function trackItem(item, kind) {
     console.log("queue full; deferring " + key);
     markIncomplete(QUEUE_BUDGET_REASON);
     return "deferred";
+  }
+  // Record the acknowledgement markers before the dispatcher can deliver the
+  // entry: every fresh conversation comment of this wake and the trigger
+  // itself (its comment when it is one, the item otherwise). The bot's own
+  // activity is never acknowledged.
+  if (!wake || wake.author !== BOT_LOGIN) {
+    for (const event of fresh) {
+      if (event.source === "comment" && event.id) rememberReaction(key, event.id, "comment");
+    }
+    if (!wake) rememberReaction(key, null, null);
+    else if (wake.id && wake.source === "comment") rememberReaction(key, wake.id, "comment");
+    else if (wake.id && wake.source === "review_comment") rememberReaction(key, wake.id, "review_comment");
+    else rememberReaction(key, null, null);
   }
   seen[key] = { ...stamp, e: eventKey };
   console.log("queued " + key + " stamp=" + stamp.u + " kind=" + kind);
@@ -1256,6 +1417,7 @@ if (error) {
     // The admission budget is published so the dispatcher reports queue pressure
     // against the real number instead of a copy.
     queueBudget: queue.budget,
+    reactions,
     scan,
     lastError: clip(error, 400),
     rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
@@ -1432,6 +1594,8 @@ for (const item of reviews) {
     markIncomplete(QUEUE_BUDGET_REASON);
     continue;
   }
+  // A review request has no comment to mark: the marker goes on the item.
+  rememberReaction(key, null, null);
 }
 
 // ---- notifications --------------------------------------------------------
@@ -1847,68 +2011,35 @@ for (const entry of previous.pending || []) previousByKey[entry.key] = entry;
 queue.retain((entry, key) => Boolean(allowed[key] || retained[key] || (runIncomplete && previousByKey[key])));
 const pending = queue.all();
 
-// Mark newly queued items with an eyes reaction so the maintainer can see
-// that the bot picked them up. Best effort: a failed call never blocks.
-for (const entry of pending) {
-  // React once per activity stamp, not only when the item first appears. A
-  // marker left by an earlier cut pass retries a reaction the budget skipped.
-  const before = previousByKey[entry.key];
-  if (before && before.stamp === entry.stamp && !entry.reactionPending) continue;
-  // The bot's own activity is not an acknowledgement target. The entry's own
-  // event decides, never the newer seen cache.
-  if (entry.event && entry.event.author === BOT_LOGIN) continue;
-  const parts = entry.repo.split("/");
-  if (parts.length !== 2) continue;
+// Apply the acknowledgement markers collected for this pass and the ones left
+// over by earlier passes. Best effort: a failed call never blocks the queue,
+// and a marker the budget skipped stays in the state for the next pass.
+const remainingReactions = [];
+for (let index = 0; index < reactions.length; index += 1) {
+  const marker = reactions[index];
   if (!hasBudget()) {
-    // Remember every skipped marker, not just the first: the persisted stamp
-    // would otherwise hide them from all later passes. Each is retried.
-    entry.reactionPending = true;
+    // Keep every unprocessed marker, not just the first: the persisted
+    // watermark would otherwise hide them from all later passes.
+    remainingReactions.push(...reactions.slice(index));
     markIncomplete(RUN_BUDGET_REASON);
-    continue;
+    break;
   }
   try {
-    let reactionResult;
-    if (entry.commentId && entry.commentSource === "comment") {
-      // React on the comment that caused the work, not only on the item.
-      reactionResult = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
-        owner: parts[0],
-        repo: parts[1],
-        issue_number: entry.number,
-        comment_id: entry.commentId,
-        reaction: "eyes"
-      }));
-    } else if (entry.commentId && entry.commentSource === "review_comment") {
-      reactionResult = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_reply_to_pull_request_comment({
-        owner: parts[0],
-        repo: parts[1],
-        commentId: entry.commentId,
-        reaction: "eyes"
-      }));
-    } else {
-      reactionResult = await githubCall(() => tools["{{POLLER_GITHUB_MCP_SERVER:github}}"].add_issue_comment({
-        owner: parts[0],
-        repo: parts[1],
-        issue_number: entry.number,
-        reaction: "eyes"
-      }));
-    }
+    const reactionResult = await applyReaction(marker);
     if (reactionResult === RATE_LIMITED) {
-      // The marker is optional and retried after the backoff. Mark every
-      // skipped entry: once rate limited the gate short-circuits the rest
-      // without making another call.
-      entry.reactionPending = true;
+      // The marker is optional and retried after the backoff. Once rate
+      // limited the gate short-circuits the rest without making another call.
+      remainingReactions.push(...reactions.slice(index));
       runIncomplete = true;
-      continue;
+      break;
     }
   } catch (err) {
     // The marker is optional; the queue is not.
     const message = String(err && err.message ? err.message : err);
-    console.error("reaction failed for " + entry.key + ": " + message);
+    console.error("reaction failed for " + marker.key + ": " + message);
     // A 404 is a deleted comment; anything else is a real API failure.
-    if (!/404|not found/i.test(message)) reportFailure("add reaction", message, entry.key);
+    if (!/404|not found/i.test(message)) reportFailure("add reaction", message, marker.key);
   }
-  // Attempted either way: the marker exists only for a skipped attempt.
-  delete entry.reactionPending;
 }
 
 const incomplete = incompleteMarker();
@@ -1931,6 +2062,8 @@ const result = fitOutput({
   seen,
   reviewEpoch,
   pending,
+  // Markers the budget did not let this pass apply.
+  reactions: remainingReactions,
   lastError: null,
   rateLimit: rateLimitStateFor(previousRateLimit, rateLimitHit),
   // Per-scope updated_at cursors of the incremental comment scan.

@@ -223,6 +223,170 @@ test("the eyes reaction follows the queued event, not the seen cache", async () 
   assert.equal(fixture.reactions[0].comment_id, HUMAN.id);
 });
 
+test("a human mention is not swallowed by the bot reply that follows it", async () => {
+  // An active worker answers before the next pass: the bot's own reply is the
+  // newest event, but the human comment right before it still asks for work
+  // and must be acknowledged on that comment.
+  const agentComment = { id: 501, created_at: "2026-12-11T10:00:00Z", user: { login: "github-actions[bot]" } };
+  const mention = { id: 502, created_at: "2026-12-11T10:15:00Z", user: { login: "human" }, body: "@" + BOT + " stop" };
+  const reply = { id: 503, created_at: "2026-12-11T10:17:00Z", user: { login: BOT }, body: "ack" };
+  const fixture = () => ({
+    assigned: [item(91, { pr: true, updated: "2026-12-11T10:17:00Z", comments: 3 })],
+    comments: { 91: [agentComment, mention, reply] }
+  });
+  const previous = {
+    // The previous pass handled the PR-Agent comment and recorded it as seen.
+    seen: { "o/r#91": { u: "2026-12-11T10:00:00Z", c: 1, e: "2026-12-11T10:00:00Z|github-actions[bot]" } },
+    pending: []
+  };
+  const first = fixture();
+  const result = await poll(first, previous);
+  assert.equal(result.state.pending.length, 1, "the hidden human mention wakes");
+  const entry = result.state.pending[0];
+  assert.equal(entry.stamp, "2026-12-11T10:17:00Z");
+  assert.deepEqual(entry.event, { at: "2026-12-11T10:15:00Z", author: "human", id: 502, source: "comment" });
+  assert.deepEqual(
+    (first.reactions || []).map((reaction) => reaction.comment_id),
+    [502],
+    "the marker lands on the comment that asked for work"
+  );
+  assert.equal(result.state.seen["o/r#91"].e, "2026-12-11T10:17:00Z|" + BOT, "the watermark moves past the bot reply");
+
+  // The handled mention is never queued or reacted to a second time.
+  const second = fixture();
+  const again = await poll(second, result.state);
+  assert.equal(again.state.pending.length, 1);
+  assert.equal(again.state.pending[0].stamp, entry.stamp);
+  assert.deepEqual(second.reactions || [], []);
+});
+
+test("every new human comment since the previous pass is acknowledged", async () => {
+  const firstComment = { id: 601, created_at: "2026-12-11T10:05:00Z", user: { login: "human" } };
+  const secondComment = { id: 602, created_at: "2026-12-11T10:10:00Z", user: { login: "human" } };
+  const thirdComment = { id: 603, created_at: "2026-12-11T10:12:00Z", user: { login: "human" }, body: "@" + BOT + " now" };
+  const first = await poll({
+    assigned: [item(5, { updated: "2026-12-11T10:05:00Z", comments: 1 })],
+    comments: { 5: [firstComment] }
+  }, null);
+  assert.equal(first.state.pending.length, 1);
+
+  const fixture = {
+    assigned: [item(5, { updated: "2026-12-11T10:12:00Z", comments: 3 })],
+    comments: { 5: [firstComment, secondComment, thirdComment] }
+  };
+  await poll(fixture, first.state);
+  assert.deepEqual(
+    (fixture.reactions || []).map((reaction) => reaction.comment_id),
+    [602, 603],
+    "both comments written between the passes get the marker, the acknowledged one does not again"
+  );
+});
+
+test("a mention in an inline review comment wakes and is acknowledged on the comment", async () => {
+  // The real get_review_comments shape: a string `author` and the numeric id
+  // only inside the `#discussion_r<id>` anchor.
+  const fixture = {
+    assigned: [item(92, { pr: true, updated: "2026-12-11T10:15:00Z", comments: 0 })],
+    comments: { 92: [] },
+    reviewThreadsByPr: {
+      92: [{
+        id: "PRRT_kwDO_test",
+        comments: [{
+          author: "human",
+          created_at: "2026-12-11T10:15:00Z",
+          html_url: "https://github.com/o/r/pull/92#discussion_r777",
+          body: "@" + BOT + " please fix"
+        }]
+      }]
+    }
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 1);
+  assert.equal(result.state.pending[0].event.source, "review_comment");
+  assert.equal(result.state.pending[0].event.author, "human");
+  assert.equal(result.state.pending[0].event.id, 777, "the id comes from the discussion anchor");
+  const reactions = fixture.reactions || [];
+  assert.equal(reactions.length, 1);
+  assert.equal(reactions[0].commentId, 777);
+  assert.equal(reactions[0].reaction, "eyes");
+});
+
+test("a review submitted with an inline comment is acknowledged on the comment", async () => {
+  // A submitted review and its inline comment can share the second: the
+  // comment wins, so the marker lands on the comment instead of the item.
+  const fixture = {
+    assigned: [item(94, { pr: true, updated: "2026-12-11T10:20:00Z", comments: 0 })],
+    comments: { 94: [] },
+    reviewsByPr: {
+      94: [{ user: { login: "human" }, state: "COMMENTED", submitted_at: "2026-12-11T10:20:00Z", body: "see inline" }]
+    },
+    reviewThreadsByPr: {
+      94: [{
+        comments: [{
+          author: "human",
+          created_at: "2026-12-11T10:20:00Z",
+          html_url: "https://github.com/o/r/pull/94#discussion_r555",
+          body: "@" + BOT + " fix this"
+        }]
+      }]
+    }
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 1);
+  assert.equal(result.state.pending[0].event.source, "review_comment");
+  const reactions = fixture.reactions || [];
+  assert.equal(reactions.length, 1);
+  assert.equal(reactions[0].commentId, 555);
+});
+
+test("a bot inline review reply is not human activity", async () => {
+  const fixture = {
+    assigned: [item(93, { pr: true, updated: "2026-12-11T10:15:00Z", comments: 1 })],
+    comments: { 93: [{ id: 611, created_at: "2026-12-11T10:00:00Z", user: { login: "human" } }] },
+    reviewThreadsByPr: {
+      93: [{
+        comments: [{
+          author: BOT,
+          created_at: "2026-12-11T10:15:00Z",
+          html_url: "https://github.com/o/r/pull/93#discussion_r778",
+          body: "fixed"
+        }]
+      }]
+    }
+  };
+  const result = await poll(fixture, null);
+  assert.equal(result.state.pending.length, 0, "the bot's own inline reply queues nothing");
+  assert.deepEqual(fixture.reactions || [], []);
+});
+
+test("a mention in an inline review comment is found by the scan", async () => {
+  const fixture = {
+    recentlyUpdated: [item(4, { pr: true, updated: "2026-12-11T10:05:00Z", comments: 0 })],
+    comments: { 4: [] },
+    reviewThreadsByPr: {
+      4: [{
+        comments: [{
+          author: "human",
+          created_at: "2026-12-11T10:05:00Z",
+          html_url: "https://github.com/o/r/pull/4#discussion_r900",
+          body: "@" + BOT + " take a look"
+        }]
+      }]
+    }
+  };
+  const result = await poll(fixture, {
+    seen: {},
+    reviewEpoch: {},
+    pending: [],
+    lastPoll: "2026-12-11T09:00:00Z"
+  });
+  assert.equal(result.state.pending.length, 1, "the inline mention wakes");
+  assert.equal(result.state.pending[0].event.source, "review_comment");
+  assert.equal(result.state.pending[0].event.id, 900);
+  const reactions = fixture.reactions || [];
+  assert.equal(reactions.length, 1);
+  assert.equal(reactions[0].commentId, 900);
+});
 
 test("a notification queues the item and is marked read only on the next run", async () => {
   const fixture = {
@@ -1210,9 +1374,9 @@ test("every reaction skipped by the budget is remembered, not just the first", a
     runPoller(chargeTools(toolsFor(firstFixture), () => advance(2600)), null, null)
   );
   assert.deepEqual(
-    first.state.pending.filter((entry) => entry.reactionPending).map((entry) => entry.key),
+    (first.state.reactions || []).map((target) => target.key),
     ["o/r#111", "o/r#112"],
-    "every eligible skipped entry is marked"
+    "every marker skipped by the budget is remembered in the state"
   );
 
   const secondFixture = fixture();
@@ -1220,7 +1384,60 @@ test("every reaction skipped by the budget is remembered, not just the first", a
   assert.deepEqual(
     (secondFixture.reactions || []).map((reaction) => reaction.issue_number).sort(),
     [111, 112, 113],
-    "the remembered reactions are applied on the next run"
+    "the remembered markers are applied on the next run"
+  );
+});
+
+test("a deferred marker survives the dispatcher acknowledgement of its entry", async () => {
+  const fixture = () => ({
+    notifications: [[{
+      id: "130",
+      unread: true,
+      reason: "assign",
+      updated_at: "2026-12-11T10:05:00Z",
+      subject: { title: "item 9", type: "Issue", url: "https://api.github.com/repos/o/r/issues/9" }
+    }]],
+    items: {
+      9: {
+        number: 9,
+        title: "item 9",
+        html_url: "https://github.com/o/r/issues/9",
+        updated_at: "2026-12-11T10:05:00Z",
+        comments: 1,
+        user: { login: "human" }
+      }
+    },
+    comments: { 9: [{ id: 801, created_at: "2026-12-11T10:05:00Z", user: { login: "human" } }] },
+    dismiss: [],
+    dismissed: []
+  });
+  // 5 seconds per call: the thread is read and queued, the marker is deferred.
+  const firstFixture = fixture();
+  const first = await withClock((advance) =>
+    runPoller(chargeTools(toolsFor(firstFixture), () => advance(5000)), null, null)
+  );
+  assert.deepEqual((firstFixture.reactions || []), [], "nothing was applied in the cut pass");
+  assert.equal(first.state.pending.length, 1);
+  assert.deepEqual(first.state.reactions, [{ key: "o/r#9", commentId: 801, source: "comment" }]);
+  const entry = first.state.pending[0];
+
+  // The dispatcher delivers and acknowledges the entry before the next poller
+  // pass: the entry is pruned, the marker lives in its own state list.
+  const secondFixture = {
+    notifications: [],
+    dismiss: [],
+    automations: [{
+      name: "dispatcher",
+      lastOutput: dispatcherOutput({ "poller-github": { [entry.key]: entry.stamp } })
+    }]
+  };
+  const second = await poll(secondFixture, first.state);
+  assert.deepEqual(second.state.pending, [], "the acknowledged entry leaves the queue");
+  assert.deepEqual(second.state.reactions, [], "the applied marker leaves the state");
+  assert.deepEqual(
+    (secondFixture.reactions || []).map((reaction) => reaction.comment_id),
+    [801],
+    "the marker is applied even though its queue entry is gone"
   );
 });
 

@@ -493,6 +493,62 @@ async function scenario(name, fixture, state, check) {
   );
 
   const quietFixture = { assigned: [], reactions: [] };
+  // An active worker answered before the pass ran: the bot's reply is the
+  // newest event, the human mention before it is still the trigger.
+  const shadowedFixture = {
+    assigned: [item(7, { pr: true, updated: "2026-12-11T10:17:00Z", comments: 3 })],
+    comments: {
+      7: [
+        { id: 701, created_at: "2026-12-11T10:00:00Z", user: { login: "github-actions[bot]" } },
+        { id: 702, created_at: "2026-12-11T10:15:00Z", user: { login: "human" }, body: "@" + BOT + " stop" },
+        { id: 703, created_at: "2026-12-11T10:17:00Z", user: { login: BOT }, body: "ack" }
+      ]
+    }
+  };
+  await scenario(
+    "a human mention behind a bot reply wakes and is acknowledged on the comment",
+    shadowedFixture,
+    {
+      seen: { "o/r#7": { u: "2026-12-11T10:00:00Z", c: 1, e: "2026-12-11T10:00:00Z|github-actions[bot]" } },
+      reviewEpoch: {},
+      pending: [],
+      lastError: null
+    },
+    (pending, sent) => {
+      const reaction = (shadowedFixture.reactions || [])[0];
+      return sent === 1 && pending[0].event.author === "human" && reaction && reaction.comment_id === 702
+        ? null
+        : "expected a wake with the marker on comment 702";
+    }
+  );
+
+  // The real get_review_comments shape carries a string `author` and the id
+  // only inside the `#discussion_r<id>` anchor.
+  const reviewCommentShapeFixture = {
+    assigned: [item(8, { pr: true, updated: "2026-12-11T10:15:00Z", comments: 0 })],
+    reviewThreadsByPr: {
+      8: [{
+        comments: [{
+          author: "human",
+          created_at: "2026-12-11T10:15:00Z",
+          html_url: "https://github.com/o/r/pull/8#discussion_r808",
+          body: "@" + BOT + " fix this"
+        }]
+      }]
+    }
+  };
+  await scenario(
+    "an inline review-comment mention reacts on that comment",
+    reviewCommentShapeFixture,
+    null,
+    (pending, sent) => {
+      const reaction = (reviewCommentShapeFixture.reviewReactions || [])[0];
+      return sent === 1 && reaction && reaction.commentId === 808 && reaction.reaction === "eyes"
+        ? null
+        : "expected the eyes reaction on review comment 808";
+    }
+  );
+
   await scenario(
     "no wake means no reaction",
     quietFixture,
